@@ -79,9 +79,11 @@ impl ExeInfo {
         let mut file = File::open(path)?;
         let mut contents = Vec::new();
         file.read_to_end(&mut contents)?;
+        eprintln!("DEBUG: from_file({}) read {} bytes", path, contents.len());
         Self::from_buf(&contents)
     }
     pub fn from_buf(buf: &[u8]) -> Result<Self> {
+        eprintln!("DEBUG: from_buf received {} bytes", buf.len());
         ElfInfo::new(buf).map(ExeInfo::Elf)
     }
     pub fn stack_reserve(&self) -> u64 {
@@ -96,7 +98,14 @@ impl ExeInfo {
     }
     pub fn entrypoint(&self) -> Offset {
         match self {
-            ExeInfo::Elf(elf) => Offset::from(elf.entrypoint_va()),
+            // Return the entry point as an offset from the base VA
+            // This allows the loader to calculate the actual entry point
+            // as load_addr + entrypoint_offset
+            ExeInfo::Elf(elf) => {
+                let base_va = elf.get_base_va();
+                let entry_va = elf.entrypoint_va();
+                Offset::from(entry_va - base_va)
+            }
         }
     }
     pub fn loaded_size(&self) -> usize {

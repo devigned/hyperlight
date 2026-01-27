@@ -17,7 +17,7 @@ limitations under the License.
 use std::any::type_name;
 use std::ffi::c_void;
 use std::io::Error;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ptr::null_mut;
 use std::sync::{Arc, RwLock};
 
@@ -93,12 +93,28 @@ macro_rules! generate_writer {
 pub struct HostMapping {
     ptr: *mut u8,
     size: usize,
+    /// The page size used for guard pages. This may differ from PAGE_SIZE_USIZE
+    /// on platforms like macOS where the system page size is 16KB.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    guard_page_size: usize,
+    /// The originally requested memory size. On macOS with 16KB pages,
+    /// the actual allocation may be larger due to page alignment.
+    #[cfg(target_os = "macos")]
+    requested_size: usize,
     #[cfg(target_os = "windows")]
     handle: HANDLE,
 }
 
 impl Drop for HostMapping {
     #[cfg(target_os = "linux")]
+    fn drop(&mut self) {
+        use libc::munmap;
+
+        unsafe {
+            munmap(self.ptr as *mut c_void, self.size);
+        }
+    }
+    #[cfg(target_os = "macos")]
     fn drop(&mut self) {
         use libc::munmap;
 
@@ -383,6 +399,94 @@ impl ExclusiveSharedMemory {
             region: Arc::new(HostMapping {
                 ptr: addr as *mut u8,
                 size: total_size,
+                guard_page_size: PAGE_SIZE_USIZE,
+            }),
+        })
+    }
+
+    /// Create a new region of shared memory with the given minimum
+    /// size in bytes. The region will be surrounded by guard pages.
+    ///
+    /// Return `Err` if shared memory could not be allocated.
+    /// This implementation is for macOS using mmap (similar to Linux).
+    #[cfg(target_os = "macos")]
+    #[instrument(skip_all, parent = Span::current(), level= "Trace")]
+    pub fn new(min_size_bytes: usize) -> Result<Self> {
+        use libc::{
+            MAP_ANONYMOUS, MAP_FAILED, MAP_SHARED, PROT_NONE, PROT_READ, PROT_WRITE,
+            c_int, mmap, mprotect, off_t, size_t, sysconf, _SC_PAGESIZE,
+        };
+
+        use crate::error::HyperlightError::{MemoryRequestTooBig, MmapFailed, MprotectFailed};
+
+        if min_size_bytes == 0 {
+            return Err(new_error!("Cannot create shared memory with size 0"));
+        }
+
+        // On macOS (especially Apple Silicon), the system page size is 16KB
+        // We must use the system page size for mprotect operations
+        let host_page_size = unsafe { sysconf(_SC_PAGESIZE) } as usize;
+
+        let total_size = min_size_bytes
+            .checked_add(2 * host_page_size) // guard page around the memory
+            .ok_or_else(|| new_error!("Memory required for sandbox exceeded usize::MAX"))?;
+
+        // Round up to host page size
+        let total_size = (total_size + host_page_size - 1) & !(host_page_size - 1);
+
+        if total_size % host_page_size != 0 {
+            return Err(new_error!(
+                "shared memory must be a multiple of {}",
+                host_page_size
+            ));
+        }
+
+        // usize and isize are guaranteed to be the same size, and
+        // isize::MAX should be positive, so this cast should be safe.
+        if total_size > isize::MAX as usize {
+            return Err(MemoryRequestTooBig(total_size, isize::MAX as usize));
+        }
+
+        // allocate the memory
+        // Note: macOS doesn't have MAP_NORESERVE, so we omit it
+        let addr = unsafe {
+            mmap(
+                null_mut(),
+                total_size as size_t,
+                PROT_READ | PROT_WRITE,
+                MAP_ANONYMOUS | MAP_SHARED,
+                -1 as c_int,
+                0 as off_t,
+            )
+        };
+        if addr == MAP_FAILED {
+            log_then_return!(MmapFailed(Error::last_os_error().raw_os_error()));
+        }
+
+        // protect the guard pages
+
+        let res = unsafe { mprotect(addr, host_page_size, PROT_NONE) };
+        if res != 0 {
+            return Err(MprotectFailed(Error::last_os_error().raw_os_error()));
+        }
+        let res = unsafe {
+            mprotect(
+                (addr as *const u8).add(total_size - host_page_size) as *mut c_void,
+                host_page_size,
+                PROT_NONE,
+            )
+        };
+        if res != 0 {
+            return Err(MprotectFailed(Error::last_os_error().raw_os_error()));
+        }
+
+        Ok(Self {
+            #[allow(clippy::arc_with_non_send_sync)]
+            region: Arc::new(HostMapping {
+                ptr: addr as *mut u8,
+                size: total_size,
+                guard_page_size: host_page_size,
+                requested_size: min_size_bytes,
             }),
         })
     }
@@ -636,7 +740,7 @@ pub trait SharedMemory {
     /// need to be marked as `unsafe` because doing anything with this
     /// pointer itself requires `unsafe`.
     fn base_addr(&self) -> usize {
-        self.region().ptr as usize + PAGE_SIZE_USIZE
+        self.region().ptr as usize + self.guard_page_size()
     }
 
     /// Return the base address of the host mapping of this region as
@@ -651,7 +755,29 @@ pub trait SharedMemory {
     /// The returned size does not include the size of the surrounding
     /// guard pages.
     fn mem_size(&self) -> usize {
-        self.region().size - 2 * PAGE_SIZE_USIZE
+        // On macOS, return the originally requested size, since the actual
+        // allocation may be larger due to 16KB page alignment.
+        #[cfg(target_os = "macos")]
+        {
+            self.region().requested_size
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.region().size - 2 * self.guard_page_size()
+        }
+    }
+
+    /// Return the size of the guard pages used in this mapping.
+    /// This may differ from PAGE_SIZE_USIZE on platforms with larger page sizes (e.g., macOS).
+    fn guard_page_size(&self) -> usize {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.region().guard_page_size
+        }
+        #[cfg(target_os = "windows")]
+        {
+            PAGE_SIZE_USIZE
+        }
     }
 
     /// Return the raw base address of the host mapping, including the

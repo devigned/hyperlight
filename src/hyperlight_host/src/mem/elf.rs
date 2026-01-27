@@ -112,6 +112,16 @@ impl ElfInfo {
     pub(crate) fn new(bytes: &[u8]) -> Result<Self> {
         let elf = Elf::parse(bytes)?;
         let relocs = elf.dynrels.iter().chain(elf.dynrelas.iter()).collect();
+        
+        // Debug: print program headers
+        eprintln!("DEBUG ELF: {} program headers, bytes len = {}:", elf.program_headers.len(), bytes.len());
+        for (i, phdr) in elf.program_headers.iter().enumerate() {
+            eprintln!("  {}: type={:#x} vaddr={:#x} memsz={:#x} flags={:#x}", 
+                i, phdr.p_type, phdr.p_vaddr, phdr.p_memsz, phdr.p_flags);
+        }
+        // Also print first 16 bytes for sanity check
+        eprintln!("DEBUG ELF: First 16 bytes: {:02x?}", &bytes[0..16]);
+        
         if !elf
             .program_headers
             .iter()

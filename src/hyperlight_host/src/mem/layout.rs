@@ -381,7 +381,7 @@ impl SandboxMemoryLayout {
     }
 
     #[instrument(skip_all, parent = Span::current(), level= "Trace")]
-    pub(super) fn get_guest_stack_size(&self) -> usize {
+    pub(crate) fn get_guest_stack_size(&self) -> usize {
         self.stack_size
     }
 
@@ -454,7 +454,7 @@ impl SandboxMemoryLayout {
 
     /// Get the offset to the top of the stack in guest memory
     #[instrument(skip_all, parent = Span::current(), level= "Trace")]
-    pub(super) fn get_top_of_user_stack_offset(&self) -> usize {
+    pub(crate) fn get_top_of_user_stack_offset(&self) -> usize {
         self.guest_user_stack_buffer_offset
     }
 
