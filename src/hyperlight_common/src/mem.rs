@@ -14,9 +14,19 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+/// The page size used for virtual memory operations in the guest.
+/// This is 4KB (0x1000) on all platforms to maintain guest binary compatibility.
 pub const PAGE_SHIFT: u64 = 12;
 pub const PAGE_SIZE: u64 = 1 << 12;
 pub const PAGE_SIZE_USIZE: usize = 1 << 12;
+
+/// The host page size used for memory mapping and alignment.
+/// On macOS (especially Apple Silicon), the system page size is 16KB.
+/// On other platforms, it's typically 4KB.
+#[cfg(target_os = "macos")]
+pub const HOST_PAGE_SIZE: usize = 16384; // 16KB on macOS
+#[cfg(not(target_os = "macos"))]
+pub const HOST_PAGE_SIZE: usize = PAGE_SIZE_USIZE;
 
 /// A memory region in the guest address space
 #[derive(Debug, Clone, Copy)]

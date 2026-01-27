@@ -28,12 +28,22 @@ use guest_function::register::GuestFunctionRegister;
 use guest_logger::init_logger;
 use hyperlight_common::flatbuffer_wrappers::guest_error::ErrorCode;
 use hyperlight_common::mem::HyperlightPEB;
-#[cfg(feature = "mem_profile")]
+#[cfg(all(feature = "mem_profile", target_arch = "x86_64"))]
 use hyperlight_common::outb::OutBAction;
 use hyperlight_guest::exit::{halt, write_abort};
 use hyperlight_guest::guest_handle::handle::GuestHandle;
 use log::LevelFilter;
 use spin::Once;
+
+// MMIO debug for aarch64 (temporary)
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+pub fn mmio_debug(ch: u8) {
+    unsafe {
+        core::ptr::write_volatile(0xFEE0_0000 as *mut u32, 103);  // PORT = DebugPrint
+        core::ptr::write_volatile(0xFEE0_0004 as *mut u32, ch as u32);  // DATA = char
+    }
+}
 
 // === Modules ===
 #[cfg(target_arch = "x86_64")]
@@ -53,12 +63,13 @@ pub mod guest_function {
 pub mod guest_logger;
 pub mod host_comm;
 pub mod memory;
+#[cfg(target_arch = "x86_64")]
 pub mod paging;
 
 // Globals
-#[cfg(feature = "mem_profile")]
+#[cfg(all(feature = "mem_profile", target_arch = "x86_64"))]
 struct ProfiledLockedHeap<const ORDER: usize>(LockedHeap<ORDER>);
-#[cfg(feature = "mem_profile")]
+#[cfg(all(feature = "mem_profile", target_arch = "x86_64"))]
 unsafe impl<const ORDER: usize> alloc::alloc::GlobalAlloc for ProfiledLockedHeap<ORDER> {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
         let addr = unsafe { self.0.alloc(layout) };
@@ -111,10 +122,10 @@ unsafe impl<const ORDER: usize> alloc::alloc::GlobalAlloc for ProfiledLockedHeap
 }
 
 // === Globals ===
-#[cfg(not(feature = "mem_profile"))]
+#[cfg(not(all(feature = "mem_profile", target_arch = "x86_64")))]
 #[global_allocator]
 pub(crate) static HEAP_ALLOCATOR: LockedHeap<32> = LockedHeap::<32>::empty();
-#[cfg(feature = "mem_profile")]
+#[cfg(all(feature = "mem_profile", target_arch = "x86_64"))]
 #[global_allocator]
 pub(crate) static HEAP_ALLOCATOR: ProfiledLockedHeap<32> =
     ProfiledLockedHeap(LockedHeap::<32>::empty());
@@ -181,8 +192,8 @@ static INIT: Once = Once::new();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn entrypoint(peb_address: u64, seed: u64, ops: u64, max_log_level: u64) {
-    // Save the guest start TSC for tracing
-    #[cfg(feature = "trace_guest")]
+    // Save the guest start TSC for tracing (x86_64 only)
+    #[cfg(all(feature = "trace_guest", target_arch = "x86_64"))]
     let guest_start_tsc = hyperlight_guest_tracing::invariant_tsc::read_tsc();
 
     if peb_address == 0 {
@@ -190,65 +201,93 @@ pub extern "C" fn entrypoint(peb_address: u64, seed: u64, ops: u64, max_log_leve
     }
 
     INIT.call_once(|| {
-        unsafe {
-            GUEST_HANDLE = GuestHandle::init(peb_address as *mut HyperlightPEB);
-            #[allow(static_mut_refs)]
-            let peb_ptr = GUEST_HANDLE.peb().unwrap();
-
-            let srand_seed = (((peb_address << 8) ^ (seed >> 4)) >> 32) as u32;
-
-            // Set the seed for the random number generator for C code using rand;
-            srand(srand_seed);
-
-            // This static is to make it easier to implement the __chkstk function in assembly.
-            // It also means that should we change the layout of the struct in the future, we
-            // don't have to change the assembly code.
-            MIN_STACK_ADDRESS = (*peb_ptr).guest_stack.min_user_stack_address;
-
-            #[cfg(target_arch = "x86_64")]
-            {
-                // Setup GDT and IDT
-                load_gdt();
-                load_idt();
-            }
-
-            let heap_start = (*peb_ptr).guest_heap.ptr as usize;
-            let heap_size = (*peb_ptr).guest_heap.size as usize;
-            #[cfg(not(feature = "mem_profile"))]
-            let heap_allocator = &HEAP_ALLOCATOR;
-            #[cfg(feature = "mem_profile")]
-            let heap_allocator = &HEAP_ALLOCATOR.0;
-            heap_allocator
-                .try_lock()
-                .expect("Failed to access HEAP_ALLOCATOR")
-                .init(heap_start, heap_size);
-
-            OS_PAGE_SIZE = ops as u32;
-
-            (*peb_ptr).guest_function_dispatch_ptr = dispatch_function as usize as u64;
-
-            // set up the logger
-            let max_log_level = LevelFilter::iter()
-                .nth(max_log_level as usize)
-                .expect("Invalid log level");
-            init_logger(max_log_level);
-
-            // It is important that all the tracing events are produced after the tracing is initialized.
-            #[cfg(feature = "trace_guest")]
-            if max_log_level != LevelFilter::Off {
-                hyperlight_guest_tracing::init_guest_tracing(guest_start_tsc);
-            }
-
-            #[cfg(feature = "macros")]
-            for registration in __private::GUEST_FUNCTION_INIT {
-                registration();
-            }
-
-            hyperlight_main();
-        }
+        do_init(peb_address, seed, ops, max_log_level);
     });
 
     halt();
+}
+
+#[inline(never)]
+fn do_init(peb_address: u64, seed: u64, ops: u64, max_log_level: u64) {
+    // Save the guest start TSC for tracing (x86_64 only)
+    #[cfg(all(feature = "trace_guest", target_arch = "x86_64"))]
+    let guest_start_tsc = hyperlight_guest_tracing::invariant_tsc::read_tsc();
+
+    unsafe {
+        GUEST_HANDLE = GuestHandle::init(peb_address as *mut HyperlightPEB);
+        #[allow(static_mut_refs)]
+        let peb_ptr = GUEST_HANDLE.peb().unwrap();
+
+        let srand_seed = (((peb_address << 8) ^ (seed >> 4)) >> 32) as u32;
+
+        // Set the seed for the random number generator for C code using rand;
+        srand(srand_seed);
+
+        // This static is to make it easier to implement the __chkstk function in assembly.
+        // It also means that should we change the layout of the struct in the future, we
+        // don't have to change the assembly code.
+        MIN_STACK_ADDRESS = (*peb_ptr).guest_stack.min_user_stack_address;
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Setup GDT and IDT
+            load_gdt();
+            load_idt();
+        }
+
+        let heap_start = (*peb_ptr).guest_heap.ptr as usize;
+        let heap_size = (*peb_ptr).guest_heap.size as usize;
+        #[cfg(not(all(feature = "mem_profile", target_arch = "x86_64")))]
+        let heap_allocator = &HEAP_ALLOCATOR;
+        #[cfg(all(feature = "mem_profile", target_arch = "x86_64"))]
+        let heap_allocator = &HEAP_ALLOCATOR.0;
+
+        heap_allocator
+            .try_lock()
+            .expect("Failed to access HEAP_ALLOCATOR")
+            .init(heap_start, heap_size);
+
+        OS_PAGE_SIZE = ops as u32;
+
+        (*peb_ptr).guest_function_dispatch_ptr = dispatch_function as usize as u64;
+
+        // set up the logger
+        let max_log_level = LevelFilter::iter()
+            .nth(max_log_level as usize)
+            .expect("Invalid log level");
+        init_logger(max_log_level);
+
+        // It is important that all the tracing events are produced after the tracing is initialized.
+        // Tracing is only supported on x86_64 due to TSC dependency.
+        #[cfg(all(feature = "trace_guest", target_arch = "x86_64"))]
+        if max_log_level != LevelFilter::Off {
+            hyperlight_guest_tracing::init_guest_tracing(guest_start_tsc);
+        }
+
+        #[cfg(feature = "macros")]
+        {
+            let slice = __private::GUEST_FUNCTION_INIT.static_slice();
+            #[cfg(target_arch = "aarch64")]
+            {
+                mmio_debug(b'*');  // Starting function registration
+                mmio_debug(b'0' + (slice.len() / 10) as u8);  // Number of functions (tens)
+                mmio_debug(b'0' + (slice.len() % 10) as u8);  // Number of functions (ones)
+            }
+            for registration in slice {
+                registration();
+                #[cfg(target_arch = "aarch64")]
+                mmio_debug(b'.');  // One function registered
+            }
+            #[cfg(target_arch = "aarch64")]
+            mmio_debug(b'+');  // All functions registered
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        mmio_debug(b'M');  // Before hyperlight_main
+        hyperlight_main();
+        #[cfg(target_arch = "aarch64")]
+        mmio_debug(b'E');  // After hyperlight_main
+    }
 }
 
 #[cfg(feature = "macros")]

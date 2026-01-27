@@ -16,33 +16,35 @@ limitations under the License.
 
 #![no_std]
 
-/// Expose invariant TSC module
+/// Expose invariant TSC module (x86_64 only)
+#[cfg(target_arch = "x86_64")]
 pub mod invariant_tsc;
 
 /// Defines internal guest state
-#[cfg(feature = "trace")]
+#[cfg(all(feature = "trace", target_arch = "x86_64"))]
 mod state;
 
 /// Defines guest tracing Subscriber
-#[cfg(feature = "trace")]
+#[cfg(all(feature = "trace", target_arch = "x86_64"))]
 mod subscriber;
 
 /// Defines a type to iterate over spans/events fields
-#[cfg(feature = "trace")]
+#[cfg(all(feature = "trace", target_arch = "x86_64"))]
 mod visitor;
 
 /// Type to get the relevant information from the internal state
 /// and expose it to the host
-#[cfg(feature = "trace")]
+#[cfg(all(feature = "trace", target_arch = "x86_64"))]
 pub use state::TraceBatchInfo;
-#[cfg(feature = "trace")]
+#[cfg(all(feature = "trace", target_arch = "x86_64"))]
 pub use trace::{
     end_trace, flush, init_guest_tracing, is_trace_enabled, new_call, reset, serialized_data,
 };
 
 /// This module is gated because some of these types are also used on the host, but we want
 /// only the guest to allocate and allow the functionality intended for the guest.
-#[cfg(feature = "trace")]
+/// Also gated to x86_64 only due to TSC dependency.
+#[cfg(all(feature = "trace", target_arch = "x86_64"))]
 mod trace {
     extern crate alloc;
     use alloc::sync::{Arc, Weak};

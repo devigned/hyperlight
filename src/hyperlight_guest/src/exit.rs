@@ -14,18 +14,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+#[cfg(target_arch = "x86_64")]
 use core::arch::asm;
 use core::ffi::{CStr, c_char};
 
 use hyperlight_common::outb::OutBAction;
 use tracing::instrument;
 
+#[cfg(target_arch = "aarch64")]
+use hyperlight_common::mmio::{HYPERLIGHT_MMIO_DATA, HYPERLIGHT_MMIO_HALT, HYPERLIGHT_MMIO_PORT};
+
 /// Halt the execution of the guest and returns control to the host.
 /// Halt is generally called for a successful completion of the guest's work,
 /// this means we can instrument it as a trace point because the trace state
 /// shall not be locked at this point (we are not in an exception context).
 #[inline(never)]
-#[instrument(skip_all, level = "Trace")]
+#[cfg_attr(target_arch = "x86_64", instrument(skip_all, level = "Trace"))]
 pub fn halt() {
     #[cfg(all(feature = "trace_guest", target_arch = "x86_64"))]
     {
@@ -37,7 +41,16 @@ pub fn halt() {
         hyperlight_guest_tracing::flush();
     }
 
-    unsafe { asm!("hlt", options(nostack)) };
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        asm!("hlt", options(nostack))
+    };
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        // On aarch64, we use a write to a special MMIO address to signal halt
+        core::ptr::write_volatile(HYPERLIGHT_MMIO_HALT as *mut u32, 0);
+    }
 }
 
 /// Exits the VM with an Abort OUT action and code 0.
@@ -142,9 +155,16 @@ pub(crate) unsafe fn out32(port: u16, val: u32) {
             };
         }
     }
-    #[cfg(not(all(feature = "trace_guest", target_arch = "x86_64")))]
+    #[cfg(all(not(feature = "trace_guest"), target_arch = "x86_64"))]
     unsafe {
         asm!("out dx, eax", in("dx") port, in("eax") val, options(preserves_flags, nomem, nostack));
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        // On aarch64, we use MMIO writes instead of I/O port instructions.
+        // Write the port first, then the data - host will see the data write as the trigger.
+        core::ptr::write_volatile(HYPERLIGHT_MMIO_PORT as *mut u32, port as u32);
+        core::ptr::write_volatile(HYPERLIGHT_MMIO_DATA as *mut u32, val);
     }
 }
 

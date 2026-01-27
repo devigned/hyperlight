@@ -38,3 +38,26 @@ pub mod resource;
 
 /// cbindgen:ignore
 pub mod func;
+
+/// MMIO addresses used for guest-to-host communication on aarch64.
+/// On x86_64, I/O ports are used instead. On aarch64, we use memory-mapped I/O
+/// to a trapped address region that causes VM exits.
+pub mod mmio {
+    /// Base address for Hyperlight MMIO region (must not overlap with guest memory).
+    /// This address is set just below 4GB boundary to avoid conflict with guest memory
+    /// while staying within a reasonable physical address range for HVF.
+    /// Guest memory typically starts at lower addresses (e.g., 0x200000).
+    pub const HYPERLIGHT_MMIO_BASE: u64 = 0xFEE0_0000;
+
+    /// MMIO address for the port/action field (4 bytes).
+    pub const HYPERLIGHT_MMIO_PORT: u64 = HYPERLIGHT_MMIO_BASE;
+
+    /// MMIO address for the data field (4 bytes).
+    pub const HYPERLIGHT_MMIO_DATA: u64 = HYPERLIGHT_MMIO_BASE + 4;
+
+    /// MMIO address for halt signal (writing here halts the VM).
+    pub const HYPERLIGHT_MMIO_HALT: u64 = HYPERLIGHT_MMIO_BASE + 8;
+
+    /// Size of the MMIO region in bytes.
+    pub const HYPERLIGHT_MMIO_SIZE: u64 = 0x1000; // 4KB page
+}
