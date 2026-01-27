@@ -17,7 +17,10 @@ limitations under the License.
 use log::LevelFilter;
 
 use crate::Result;
+#[cfg(not(hvf))]
 use crate::hypervisor::regs::{CommonFpu, CommonRegisters, CommonSpecialRegisters};
+#[cfg(hvf)]
+use crate::hypervisor::regs::{Aarch64FpuRegisters, Aarch64Registers, Aarch64SystemRegisters};
 use crate::mem::memory_region::MemoryRegion;
 
 /// HyperV-on-linux functionality
@@ -25,6 +28,14 @@ use crate::mem::memory_region::MemoryRegion;
 pub(crate) mod hyperv_linux;
 #[cfg(target_os = "windows")]
 pub(crate) mod hyperv_windows;
+
+/// Apple Hypervisor.framework functionality (macOS on Apple Silicon)
+#[cfg(hvf)]
+pub(crate) mod hvf;
+
+/// Exclusive monitor emulation for HVF (macOS on Apple Silicon)
+#[cfg(hvf)]
+pub(crate) mod hvf_exclusive;
 
 /// GDB debugging support
 #[cfg(gdb)]
@@ -58,6 +69,8 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 #[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(hvf)]
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(any(kvm, mshv3))]
 use std::time::Duration;
 
@@ -89,7 +102,10 @@ pub(crate) enum HyperlightExit {
 }
 
 /// Trait for single-vCPU VMs. Provides a common interface for basic VM operations.
-/// Abstracts over differences between KVM, MSHV and WHP implementations.
+/// Abstracts over differences between KVM, MSHV, WHP, and HVF implementations.
+///
+/// Note: On x86_64 platforms, use the standard register methods (regs, set_regs, etc.).
+/// On aarch64/HVF, these methods return errors - use HvfVm's aarch64-specific methods instead.
 pub(crate) trait Hypervisor: Debug + Send {
     /// Map memory region into this VM
     ///
@@ -108,24 +124,57 @@ pub(crate) trait Hypervisor: Debug + Send {
     /// Note: this function should not emit any traces or spans as it is called after guest span is setup
     fn run_vcpu(&mut self) -> Result<HyperlightExit>;
 
-    /// Get regs
+    // x86_64 register methods - on aarch64, these return errors
+    // Use architecture-specific methods on the concrete VM type instead.
+
+    /// Get regs (x86_64 only)
+    #[cfg(not(hvf))]
     #[allow(dead_code)]
     fn regs(&self) -> Result<CommonRegisters>;
-    /// Set regs
+    /// Set regs (x86_64 only)
+    #[cfg(not(hvf))]
     fn set_regs(&self, regs: &CommonRegisters) -> Result<()>;
-    /// Get fpu regs
+    /// Get fpu regs (x86_64 only)
+    #[cfg(not(hvf))]
     #[allow(dead_code)]
     fn fpu(&self) -> Result<CommonFpu>;
-    /// Set fpu regs
+    /// Set fpu regs (x86_64 only)
+    #[cfg(not(hvf))]
     fn set_fpu(&self, fpu: &CommonFpu) -> Result<()>;
-    /// Get special regs
+    /// Get special regs (x86_64 only)
+    #[cfg(not(hvf))]
     #[allow(dead_code)]
     fn sregs(&self) -> Result<CommonSpecialRegisters>;
-    /// Set special regs
+    /// Set special regs (x86_64 only)
+    #[cfg(not(hvf))]
     fn set_sregs(&self, sregs: &CommonSpecialRegisters) -> Result<()>;
 
-    /// xsave
-    #[cfg(crashdump)]
+    // aarch64 register methods (HVF only)
+
+    /// Get aarch64 general-purpose registers (aarch64/HVF only)
+    #[cfg(hvf)]
+    #[allow(dead_code)]
+    fn aarch64_regs(&self) -> Result<Aarch64Registers>;
+    /// Set aarch64 general-purpose registers (aarch64/HVF only)
+    #[cfg(hvf)]
+    fn set_aarch64_regs(&self, regs: &Aarch64Registers) -> Result<()>;
+    /// Get aarch64 system registers (aarch64/HVF only)
+    #[cfg(hvf)]
+    #[allow(dead_code)]
+    fn aarch64_sys_regs(&self) -> Result<Aarch64SystemRegisters>;
+    /// Set aarch64 system registers (aarch64/HVF only)
+    #[cfg(hvf)]
+    fn set_aarch64_sys_regs(&self, regs: &Aarch64SystemRegisters) -> Result<()>;
+    /// Get aarch64 FPU/SIMD registers (aarch64/HVF only)
+    #[cfg(hvf)]
+    #[allow(dead_code)]
+    fn aarch64_fpu(&self) -> Result<Aarch64FpuRegisters>;
+    /// Set aarch64 FPU/SIMD registers (aarch64/HVF only)
+    #[cfg(hvf)]
+    fn set_aarch64_fpu(&self, fpu: &Aarch64FpuRegisters) -> Result<()>;
+
+    /// xsave (x86_64 only)
+    #[cfg(all(crashdump, not(hvf)))]
     fn xsave(&self) -> Result<Vec<u8>>;
 
     /// Get partition handle

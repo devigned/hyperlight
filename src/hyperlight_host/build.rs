@@ -100,8 +100,9 @@ fn main() -> Result<()> {
     // You should never use #[cfg(feature = "kvm")] or #[cfg(feature = "mshv3")] in the codebase.
     cfg_aliases::cfg_aliases! {
         gdb: { all(feature = "gdb", debug_assertions) },
-        kvm: { all(feature = "kvm", target_os = "linux") },
-        mshv3: { all(feature = "mshv3", target_os = "linux") },
+        kvm: { all(feature = "kvm", target_os = "linux", target_arch = "x86_64") },
+        mshv3: { all(feature = "mshv3", target_os = "linux", target_arch = "x86_64") },
+        hvf: { all(target_os = "macos", target_arch = "aarch64") },
         crashdump: { all(feature = "crashdump") },
         // print_debug feature is aliased with debug_assertions to make it only available in debug-builds.
         print_debug: { all(feature = "print_debug", debug_assertions) },

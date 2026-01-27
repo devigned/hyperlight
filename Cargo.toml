@@ -23,6 +23,7 @@ members = [
 exclude = [
     "src/tests/rust_guests/dummyguest",
     "src/tests/rust_guests/simpleguest",
+    "src/tests/rust_guests/simpleguest_aarch64",
     "src/tests/rust_guests/witguest",
 ]
 
