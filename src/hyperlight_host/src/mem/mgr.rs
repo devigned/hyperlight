@@ -327,7 +327,6 @@ impl SandboxMemoryManager<ExclusiveSharedMemory> {
         let guest_blob_mem_flags = guest_blob.map(|b| b.permissions);
 
         let loaded_size = exe_info.loaded_size();
-        eprintln!("DEBUG: exe_info.loaded_size() = {:#x} ({} bytes)", loaded_size, loaded_size);
         
         let layout = SandboxMemoryLayout::new(
             cfg,

@@ -79,11 +79,9 @@ impl ExeInfo {
         let mut file = File::open(path)?;
         let mut contents = Vec::new();
         file.read_to_end(&mut contents)?;
-        eprintln!("DEBUG: from_file({}) read {} bytes", path, contents.len());
         Self::from_buf(&contents)
     }
     pub fn from_buf(buf: &[u8]) -> Result<Self> {
-        eprintln!("DEBUG: from_buf received {} bytes", buf.len());
         ElfInfo::new(buf).map(ExeInfo::Elf)
     }
     pub fn stack_reserve(&self) -> u64 {

@@ -307,20 +307,8 @@ impl HvfVm {
         let pc = self.vcpu.get_reg(Reg::PC)
             .map_err(|e| new_error!("Failed to get PC for exclusive HVC: {:?}", e))?;
         
-        // DEBUG: Log the PC to determine if it's before or after the HVC
-        static HVC_DEBUG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let hvc_num = HVC_DEBUG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if hvc_num < 20 || hvc_num == 12 {
-            // Read instruction at PC and PC-4
-            let instr_at_pc = self.read_guest_mem(pc, 4).unwrap_or(0) as u32;
-            let instr_at_pc_minus_4 = self.read_guest_mem(pc.saturating_sub(4), 4).unwrap_or(0) as u32;
-            eprintln!("[HVC #{} DEBUG] PC={:#x} instr@PC={:#x} instr@(PC-4)={:#x}", 
-                hvc_num, pc, instr_at_pc, instr_at_pc_minus_4);
-        }
-        
-        // Check: HVC is 0xD4000002 for HVC #0, but for our encoded HVCs it varies
-        // If PC points AT the HVC, we need to advance it
-        let hvc_pc = pc - 4;  // Assuming PC is AFTER the HVC
+        // HVC advances PC by 4, so the HVC instruction was at PC-4
+        let hvc_pc = pc - 4;
         
         // Decode from the immediate  
         let op = (imm >> 10) & 0x3F;
@@ -382,9 +370,6 @@ impl HvfVm {
     
     /// Emulate a load-exclusive operation (LDXR, LDAXR, etc.)
     fn emulate_load(&mut self, rn: u8, rt: u8, size: u32, _acquire: bool) -> Result<HyperlightExit> {
-        static LOAD_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let load_num = LOAD_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        
         let addr = self.read_guest_reg(rn)?;
         let value = self.read_guest_mem(addr, size)?;
         
@@ -393,29 +378,6 @@ impl HvfVm {
         
         // Write value to destination register
         self.write_guest_reg(rt, value)?;
-        
-        if load_num >= 3 && load_num < 10 {
-            // For allocator loads, also show lock byte current state and free lists
-            let lock_byte = self.read_guest_mem(0x780f0, 1).unwrap_or(99);
-            let x2 = self.vcpu.get_reg(Reg::X2).unwrap_or(0);
-            eprintln!("[LOAD #{}] addr={:#x} value={} lock_byte={} size(x2)={}", load_num, addr, value, lock_byte, x2);
-            
-            // Show free lists for the 984-byte allocation
-            if load_num == 5 {
-                eprintln!("  Free lists before alloc #5:");
-                for i in 0..17 {
-                    let ptr = self.read_guest_mem(0x780f0 + 8 + i * 8, 8).unwrap_or(0);
-                    if ptr != 0 {
-                        eprintln!("    [{}] = {:#x}", i, ptr);
-                    }
-                }
-            }
-        } else if load_num < 3 {
-            eprintln!("[LOAD #{}] addr={:#x} value={:#x}", load_num, addr, value);
-        }
-        
-        // Don't enable single-step - try without it
-        // self.single_step_after_store = true;
         
         // PC already points past the HVC instruction
         Ok(HyperlightExit::Retry())
@@ -426,31 +388,12 @@ impl HvfVm {
         let addr = self.read_guest_reg(rn)?;
         let new_value = self.read_guest_reg(rt)?;
         
-        // Track store for debugging
-        static STORE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let store_num = STORE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        
-        if store_num == 5 {
-            eprintln!("[STORE #5 PARAMS] rn={} rt={} rs={} size={}", rn, rt, rs, size);
-        }
-        
         // Check reservation and perform CAS
         let status = if let Some(expected) = self.exclusive_monitor.check_reservation(addr, size as u64) {
             let current = self.read_guest_mem(addr, size)?;
             if current == expected {
                 // Store succeeds - write the new value
                 self.write_guest_mem(addr, new_value, size)?;
-                if store_num < 10 {
-                    eprintln!("[STORE #{}] SUCCESS addr={:#x}", store_num, addr);
-                }
-                // After STORE #5, trace PC and key registers
-                if store_num == 5 {
-                    let pc = self.vcpu.get_reg(Reg::PC).unwrap_or(0);
-                    let x0 = self.vcpu.get_reg(Reg::X0).unwrap_or(0);
-                    let x2 = self.vcpu.get_reg(Reg::X2).unwrap_or(0);
-                    let x8 = self.vcpu.get_reg(Reg::X8).unwrap_or(0);
-                    eprintln!("  After STORE #5: PC={:#x} x0={:#x} x2={} x8={:#x}", pc, x0, x2, x8);
-                }
                 0u64 // Success
             } else {
                 1u64 // Failure - value changed
@@ -464,9 +407,6 @@ impl HvfVm {
         
         // Write status to status register
         self.write_guest_reg(rs, status)?;
-        
-        // Don't enable single-step - try without it
-        // self.single_step_after_store = true;
         
         // PC already points past the HVC instruction
         Ok(HyperlightExit::Retry())
@@ -657,13 +597,6 @@ impl HvfVm {
         }
 
         // Debug: show pending regions
-        eprintln!("DEBUG: {} pending memory regions:", self.pending_regions.len());
-        for (i, r) in self.pending_regions.iter().enumerate() {
-            eprintln!("  Region {}: guest {:#x}-{:#x}, host {:#x}-{:#x}", 
-                i, r.guest_region.start, r.guest_region.end,
-                r.host_region.start, r.host_region.end);
-        }
-
         // Find the overall range of memory
         let guest_start = self.pending_regions.iter()
             .map(|r| r.guest_region.start)
@@ -722,8 +655,6 @@ impl HvfVm {
         // Patch exclusive load/store instructions only in executable regions
         for (guest_region, host_region) in executable_regions {
             let region_size = guest_region.end - guest_region.start;
-            eprintln!("Scanning executable region: guest {:#x}-{:#x} ({} bytes)", 
-                guest_region.start, guest_region.end, region_size);
             self.patch_exclusive_instructions_in_memory(
                 guest_region.start as u64,
                 host_region.start,
@@ -736,12 +667,6 @@ impl HvfVm {
         let cpacr = self.vcpu.get_sys_reg(SysReg::CPACR_EL1).unwrap_or(0);
         let new_cpacr = cpacr | (0b11 << 20); // FPEN bits [21:20] = 0b11 enables FP/SIMD at EL0/EL1
         let _ = self.vcpu.set_sys_reg(SysReg::CPACR_EL1, new_cpacr);
-        eprintln!("[HVF] Enabled FP/SIMD: CPACR_EL1={:#x} -> {:#x}",
-            cpacr, self.vcpu.get_sys_reg(SysReg::CPACR_EL1).unwrap_or(0));
-        
-        // Debug: print initial SP
-        let sp_el0 = self.vcpu.get_sys_reg(SysReg::SP_EL0).unwrap_or(0);
-        eprintln!("[HVF] Initial SP_EL0={:#x} (aligned={})", sp_el0, sp_el0 % 16 == 0);
 
         Ok(())
     }
@@ -762,19 +687,10 @@ impl HvfVm {
         // Patch the instructions
         let patches = patch_exclusive_instructions(code_slice, 0);
         
-        // Debug: print patch summary
-        eprintln!("Patched {} exclusive instructions:", patches.len());
-        for patch in patches.iter() {
+        // Store patch info for runtime lookup
+        for patch in patches.into_iter() {
             let guest_pc = guest_base + patch.offset as u64;
-            let op_type = if patch.decoded.size == 0 { 
-                "CLREX".to_string()
-            } else if patch.decoded.is_load {
-                format!("LDXR{} ({}b)", if patch.decoded.is_acquire_release {"A"} else {""}, patch.decoded.size)
-            } else {
-                format!("STXR{} ({}b)", if patch.decoded.is_acquire_release {"L"} else {""}, patch.decoded.size)
-            };
-            eprintln!("  {:#x}: {} orig={:#x}", guest_pc, op_type, patch.original);
-            self.exclusive_patches.insert(guest_pc, patch.clone());
+            self.exclusive_patches.insert(guest_pc, patch);
         }
         
         Ok(())
@@ -809,87 +725,7 @@ impl Hypervisor for HvfVm {
         self.interrupt_handle.set_running();
 
         // Run vCPU - this will block until an exit condition
-        static RUN_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let run_num = RUN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        
-        if run_num < 20 || run_num % 1000 == 0 {
-            let pc = self.vcpu.get_reg(Reg::PC).unwrap_or(0);
-            eprintln!("[RUN #{}] PC={:#x}", run_num, pc);
-        }
-        
-        // For all runs, track execution time to see if instructions actually execute
-        let debug_exec = {
-            let exec_time_before = self.vcpu.get_exec_time().unwrap_or(0);
-            let pc = self.vcpu.get_reg(Reg::PC).unwrap_or(0);
-            
-            eprintln!("[RUN #{}] Starting at PC={:#x}, exec_time_ns={}", run_num, pc, exec_time_before);
-            
-            // For RUN #18 (first run after STORE #5), dump extra state
-            if run_num == 18 {
-                eprintln!("  [RUN #18] Extra state dump before vcpu.run():");
-                let cpsr = self.vcpu.get_reg(Reg::CPSR).unwrap_or(0);
-                eprintln!("    CPSR={:#x}", cpsr);
-                
-                // Check if there are any pending exceptions
-                let esr = self.vcpu.get_sys_reg(SysReg::ESR_EL1).unwrap_or(0);
-                let elr = self.vcpu.get_sys_reg(SysReg::ELR_EL1).unwrap_or(0);
-                let far = self.vcpu.get_sys_reg(SysReg::FAR_EL1).unwrap_or(0);
-                eprintln!("    ESR_EL1={:#x} ELR_EL1={:#x} FAR_EL1={:#x}", esr, elr, far);
-                
-                // Instruction at PC
-                let instr = self.read_guest_mem(pc, 4).unwrap_or(0) as u32;
-                eprintln!("    Instruction at PC: {:#x}", instr);
-                
-                // Key registers
-                let w10 = self.vcpu.get_reg(Reg::X10).unwrap_or(999) as u32;
-                eprintln!("    W10={}", w10);
-                
-                // Also dump the next few instructions
-                for i in 0..5 {
-                    let addr = pc + i * 4;
-                    let inst = self.read_guest_mem(addr, 4).unwrap_or(0) as u32;
-                    eprintln!("    {:#x}: {:#x}", addr, inst);
-                }
-            }
-            
-            // Note: Single-step workaround is now handled in emulate_store()
-            // After each successful exclusive store, we enable single-step for ONE instruction,
-            // then disable it in the SOFTWARE_STEP handler. This is much faster than
-            // stepping every instruction.
-            
-            Some((std::time::Instant::now(), exec_time_before))
-        };
-        
-        // For RUN #30+, spawn a watchdog thread
-        let watchdog_handle = if run_num == 30 {
-            let handle = std::thread::spawn(move || {
-                for i in 1..=10 {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    eprintln!("  [WATCHDOG] {} seconds elapsed, vcpu.run() still blocking...", i);
-                }
-            });
-            Some(handle)
-        } else {
-            None
-        };
-        
         let result = self.vcpu.run();
-        
-        // Drop watchdog handle (thread will continue but that's OK)
-        drop(watchdog_handle);
-        
-        if let Some((start, exec_before)) = debug_exec {
-            let elapsed = start.elapsed();
-            let exec_after = self.vcpu.get_exec_time().unwrap_or(0);
-            let pc = self.vcpu.get_reg(Reg::PC).unwrap_or(0);
-            let instructions_executed = exec_after.saturating_sub(exec_before);
-            eprintln!("[RUN #{}] Returned after {:?}, exec_time_ns_delta={}, PC={:#x}", 
-                run_num, elapsed, instructions_executed, pc);
-        }
-        
-        // Log exit info for all runs
-        let exit_info = self.vcpu.get_exit_info();
-        eprintln!("[RUN #{} EXIT] reason={:?}", run_num, exit_info.reason);
         
         self.interrupt_handle.clear_running();
 
@@ -913,13 +749,6 @@ impl Hypervisor for HvfVm {
                         let fault_addr = exit_info.exception.physical_address;
                         
                         let (ec, iss) = Self::parse_esr(syndrome);
-                        
-                        // Debug: log all exceptions for runs 50+
-                        if run_num >= 50 && run_num < 60 || run_num >= 1010 && run_num < 1020 {
-                            let pc = self.vcpu.get_reg(Reg::PC).unwrap_or(0);
-                            eprintln!("  [RUN #{}] EXCEPTION: EC={:#x} ISS={:#x} syndrome={:#x} fault_addr={:#x} PC={:#x}", 
-                                run_num, ec, iss, syndrome, fault_addr, pc);
-                        }
 
                         match ec {
                             exception_class::DATA_ABORT_LOWER_EL |
