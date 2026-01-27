@@ -28,6 +28,9 @@ dummyguest_source := "src/tests/rust_guests/dummyguest/target/x86_64-hyperlight-
 witguest_source := "src/tests/rust_guests/witguest/target/x86_64-hyperlight-none"
 rust_guests_bin_dir := "src/tests/rust_guests/bin"
 
+# macOS codesigning with hypervisor entitlement
+entitlements_plist := root / "dev/entitlements.plist"
+
 ################
 ### BUILDING ###
 ################
@@ -39,6 +42,22 @@ alias cg := build-and-move-c-guests
 build target=default-target:
     {{ cargo-cmd }} build --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }}
 
+# codesign a binary with hypervisor entitlement (macOS only, no-op on other platforms)
+[private]
+codesign-binary binary:
+    {{ if os() == "macos" { "codesign --sign - --entitlements " + entitlements_plist + " --deep --force " + binary + " 2>/dev/null || true" } else { "true" } }}
+
+# codesign all test binaries for macOS HVF support
+[private]
+codesign-tests target=default-target:
+    {{ if os() == "macos" { "./dev/codesign-hvf.sh tests " + target + " " + entitlements_plist } else { "true" } }}
+
+# codesign all example binaries for macOS HVF support
+[private]
+codesign-examples target=default-target:
+    {{ if os() == "macos" { "./dev/codesign-hvf.sh examples " + target + " " + entitlements_plist } else { "true" } }}
+
+# build testing guest binaries
 # build testing guest binaries
 guests: build-and-move-rust-guests build-and-move-c-guests
 
@@ -46,19 +65,47 @@ witguest-wit:
     cargo install --locked wasm-tools
     cd src/tests/rust_guests/witguest && wasm-tools component wit guest.wit -w -o interface.wasm
 
-build-rust-guests target=default-target features="": (witguest-wit)
+# aarch64 guest source and destination paths
+simpleguest_aarch64_source := "src/tests/rust_guests/simpleguest_aarch64/target/aarch64-unknown-none"
+
+# Build aarch64 rust guest (for macOS HVF)
+build-rust-guests-aarch64 target=default-target:
+    cd src/tests/rust_guests/simpleguest_aarch64 && cargo +nightly build -Z build-std=core,alloc --profile={{ if target == "debug" { "dev" } else { target } }}
+
+# Move aarch64 guests to bin directory
+@move-rust-guests-aarch64 target=default-target:
+    mkdir -p {{ rust_guests_bin_dir }}/{{ target }}
+    cp {{ simpleguest_aarch64_source }}/{{ target }}/simpleguest_aarch64 {{ rust_guests_bin_dir }}/{{ target }}/
+
+# Build and move aarch64 guests for both debug and release
+build-and-move-rust-guests-aarch64: (build-rust-guests-aarch64 "debug") (move-rust-guests-aarch64 "debug") (build-rust-guests-aarch64 "release") (move-rust-guests-aarch64 "release")
+
+# Build x86_64 rust guests (Linux/Windows only)
+build-rust-guests-x86 target=default-target features="": (witguest-wit)
     cargo install --locked cargo-hyperlight
     cd src/tests/rust_guests/simpleguest && cargo hyperlight build {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} 
     cd src/tests/rust_guests/dummyguest && cargo hyperlight build {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} 
     cd src/tests/rust_guests/witguest && cargo hyperlight build {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F " + features } }} --profile={{ if target == "debug" { "dev" } else { target } }}
 
-@move-rust-guests target=default-target:
+build-rust-guests target=default-target features="":
+    {{ if os() == "macos" { "just build-rust-guests-aarch64 " + target } else { "just build-rust-guests-x86 " + target + " '" + features + "'" } }}
+
+@move-rust-guests-x86 target=default-target:
     cp {{ simpleguest_source }}/{{ target }}/simpleguest* {{ rust_guests_bin_dir }}/{{ target }}/
     cp {{ dummyguest_source }}/{{ target }}/dummyguest* {{ rust_guests_bin_dir }}/{{ target }}/
     cp {{ witguest_source }}/{{ target }}/witguest* {{ rust_guests_bin_dir }}/{{ target }}/
 
+move-rust-guests target=default-target:
+    {{ if os() == "macos" { "just move-rust-guests-aarch64 " + target } else { "just move-rust-guests-x86 " + target } }}
+
 build-and-move-rust-guests: (build-rust-guests "debug") (move-rust-guests "debug") (build-rust-guests "release") (move-rust-guests "release")
-build-and-move-c-guests: (build-c-guests "debug") (move-c-guests "debug") (build-c-guests "release") (move-c-guests "release")
+
+# C guests are x86_64 only - skip on macOS (aarch64)
+build-and-move-c-guests:
+    {{ if os() == "macos" { "echo 'Skipping C guests on macOS (x86_64 only)'" } else { "just _build-and-move-c-guests-impl" } }}
+
+[private]
+_build-and-move-c-guests-impl: (build-c-guests "debug") (move-c-guests "debug") (build-c-guests "release") (move-c-guests "release")
 
 clean: clean-rust
 
@@ -133,6 +180,9 @@ like-ci config=default-target hypervisor="kvm":
     @# Run Rust examples - linux
     {{ if os() == "linux" { "just run-rust-examples-linux " + config + " " + if hypervisor == "mshv3" { "mshv3" } else { "kvm" } } else { "" } }}
 
+    @# Run Rust examples - macOS
+    {{ if os() == "macos" { "just run-rust-examples " + config } else { "" } }}
+
     @# Run Rust Gdb tests
     just test-rust-gdb-debugging {{ config }} {{ if hypervisor == "mshv3" { "mshv3" } else { "kvm" } }} 
 
@@ -145,15 +195,24 @@ like-ci config=default-target hypervisor="kvm":
     @# Run benchmarks
     {{ if config == "release" { "just bench-ci main " + if hypervisor == "mshv3" { "mshv3" } else { "kvm" } } else { "" } }}
 
-# runs all tests
-test target=default-target features="": (test-unit target features) (test-isolated target features) (test-integration "rust" target features) (test-integration "c" target features) (test-doc target features)
+# runs all tests (C tests skipped on macOS)
+test target=default-target features="": (test-unit target features) (test-isolated target features) (test-integration "rust" target features) (test-integration-c-if-supported target features) (test-doc target features)
+
+# Integration tests for C guests (skip on macOS - no C guests for aarch64)
+test-integration-c-if-supported target=default-target features="":
+    {{ if os() == "macos" { "echo 'Skipping C guest integration tests on macOS (x86_64 only)'" } else { "just test-integration c " + target + " '" + features + "'" } }}
 
 # runs unit tests
 test-unit target=default-target features="":
+    {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F init-paging," + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} --lib --no-run
+    just codesign-tests {{ target }}
     {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F init-paging," + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} --lib
 
 # runs tests that requires being run separately, for example due to global state
 test-isolated target=default-target features="" :
+    {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F init-paging," + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib --no-run
+    {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F init-paging," + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --test integration_test --no-run
+    just codesign-tests {{ target }}
     {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F init-paging," + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- sandbox::uninitialized::tests::test_trace_trace --exact --ignored
     {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F init-paging," + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- sandbox::uninitialized::tests::test_log_trace --exact --ignored
     {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F init-paging," + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- sandbox::initialized_multi_use::tests::create_1000_sandboxes --exact --ignored
@@ -164,6 +223,11 @@ test-isolated target=default-target features="" :
     {{ cargo-cmd }} test {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F function_call_metrics,init-paging," + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} -p hyperlight-host --lib -- metrics::tests::test_metrics_are_emitted --exact 
 # runs integration tests. Guest can either be "rust" or "c"
 test-integration guest target=default-target features="":
+    @# Build integration tests first (for codesigning on macOS)
+    {{if os() == "windows" { "$env:" } else { "" } }}GUEST="{{guest}}"{{if os() == "windows" { ";" } else { "" } }} {{ cargo-cmd }} test --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} --test integration_test --no-run {{ if features =="" {" --features executable_heap"} else {"--features executable_heap," + features} }}
+    {{if os() == "windows" { "$env:" } else { "" } }}GUEST="{{guest}}"{{if os() == "windows" { ";" } else { "" } }} {{ cargo-cmd }} test -p hyperlight-host {{ if features =="" {''} else if features=="no-default-features" {"--no-default-features" } else {"--no-default-features -F init-paging," + features } }} --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} --test '*' --no-run
+    just codesign-tests {{ target }}
+    
     @# run execute_on_heap test with feature "executable_heap" on and off
     {{if os() == "windows" { "$env:" } else { "" } }}GUEST="{{guest}}"{{if os() == "windows" { ";" } else { "" } }} {{ cargo-cmd }} test --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} --test integration_test execute_on_heap {{ if features =="" {" --features executable_heap"} else {"--features executable_heap," + features} }} -- --ignored
     {{if os() == "windows" { "$env:" } else { "" } }}GUEST="{{guest}}"{{if os() == "windows" { ";" } else { "" } }} {{ cargo-cmd }} test --profile={{ if target == "debug" { "dev" } else { target } }} {{ target-triple-flag }} --test integration_test execute_on_heap {{ if features =="" {""} else {"--features " + features} }} -- --ignored
@@ -294,6 +358,12 @@ verify-msrv:
 #####################
 
 run-rust-examples target=default-target features="":
+    @# Build examples first
+    {{ cargo-cmd }} build --profile={{ if target == "debug" { "dev" } else { target } }}  {{ target-triple-flag }} --examples {{ if features =="" {''} else { "--features " + features } }}
+    {{ cargo-cmd }} build --profile={{ if target == "debug" { "dev" } else { target } }}  {{ target-triple-flag }} --examples {{ if features =="" {"--features function_call_metrics"} else {"--features function_call_metrics," + features} }}
+    @# Codesign for macOS HVF
+    just codesign-examples {{ target }}
+    @# Run examples
     {{ cargo-cmd }} run --profile={{ if target == "debug" { "dev" } else { target } }}  {{ target-triple-flag }} --example metrics {{ if features =="" {''} else { "--features " + features } }}
     {{ cargo-cmd }} run --profile={{ if target == "debug" { "dev" } else { target } }}  {{ target-triple-flag }} --example metrics {{ if features =="" {"--features function_call_metrics"} else {"--features function_call_metrics," + features} }}
     {{ cargo-cmd }} run --profile={{ if target == "debug" { "dev" } else { target } }}  {{ target-triple-flag }} --example logging {{ if features =="" {''} else { "--features " + features } }}
