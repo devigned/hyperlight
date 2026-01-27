@@ -66,7 +66,13 @@ pub fn rust_guest_as_pathbuf(guest: &str) -> PathBuf {
 
 /// Get a fully qualified OS-specific path to the simpleguest elf binary
 pub fn simple_guest_as_string() -> Result<String> {
-    let buf = rust_guest_as_pathbuf("simpleguest");
+    // Use aarch64 guest on macOS aarch64
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let guest_name = "simpleguest_aarch64";
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let guest_name = "simpleguest";
+
+    let buf = rust_guest_as_pathbuf(guest_name);
     buf.to_str()
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow!("couldn't convert simple guest PathBuf to string"))

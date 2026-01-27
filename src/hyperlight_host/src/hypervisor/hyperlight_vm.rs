@@ -32,7 +32,10 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use super::WindowsInterruptHandle;
 #[cfg(gdb)]
 use super::gdb::{DebugCommChannel, DebugMsg, DebugResponse, DebuggableVm, VcpuStopReason, arch};
+#[cfg(not(hvf))]
 use super::regs::{CommonFpu, CommonRegisters};
+#[cfg(hvf)]
+use super::regs::{Aarch64Registers, Aarch64SystemRegisters};
 use crate::HyperlightError::{ExecutionCanceledByHost, NoHypervisorFound};
 #[cfg(not(gdb))]
 use crate::hypervisor::Hypervisor;
@@ -46,6 +49,9 @@ use crate::hypervisor::hyperv_linux::MshvVm;
 use crate::hypervisor::hyperv_windows::WhpVm;
 #[cfg(kvm)]
 use crate::hypervisor::kvm::KvmVm;
+#[cfg(hvf)]
+use crate::hypervisor::hvf::HvfVm;
+#[cfg(not(hvf))]
 use crate::hypervisor::regs::CommonSpecialRegisters;
 #[cfg(target_os = "windows")]
 use crate::hypervisor::wrappers::HandleWrapper;
@@ -123,6 +129,8 @@ impl HyperlightVm {
             Some(HypervisorType::Kvm) => Box::new(KvmVm::new()?),
             #[cfg(mshv3)]
             Some(HypervisorType::Mshv) => Box::new(MshvVm::new()?),
+            #[cfg(hvf)]
+            Some(HypervisorType::Hvf) => Box::new(HvfVm::new()?),
             #[cfg(target_os = "windows")]
             Some(HypervisorType::Whp) => Box::new(WhpVm::new(handle, raw_size)?),
             None => return Err(NoHypervisorFound()),
@@ -137,10 +145,20 @@ impl HyperlightVm {
         #[cfg(target_os = "windows")]
         vm.complete_initial_memory_setup();
 
-        #[cfg(feature = "init-paging")]
+        // Set up initial special registers (paging, etc.)
+        // On x86_64, this sets up page tables and segment registers
+        // On aarch64/HVF, this sets up translation tables and system registers
+        #[cfg(all(feature = "init-paging", not(hvf)))]
         vm.set_sregs(&CommonSpecialRegisters::standard_64bit_defaults(_pml4_addr))?;
-        #[cfg(not(feature = "init-paging"))]
+        #[cfg(all(not(feature = "init-paging"), not(hvf)))]
         vm.set_sregs(&CommonSpecialRegisters::standard_real_mode_defaults())?;
+        #[cfg(hvf)]
+        {
+            // On aarch64, set up system registers for 64-bit execution
+            // Note: pml4_addr is actually the translation table base for aarch64
+            let sys_regs = Aarch64SystemRegisters::standard_defaults(_pml4_addr, 0);
+            vm.set_aarch64_sys_regs(&sys_regs)?;
+        }
         let rsp_gp = GuestPtr::try_from(RawPtr::from(rsp))?;
 
         #[cfg(any(kvm, mshv3))]
@@ -164,6 +182,15 @@ impl HyperlightVm {
             sig_rt_min_offset: config.get_interrupt_vcpu_sigrtmin_offset(),
             dropped: AtomicBool::new(false),
         });
+
+        #[cfg(hvf)]
+        let interrupt_handle: Arc<dyn InterruptHandleImpl> = {
+            // For HVF, we need to get the interrupt handle from the VM
+            // Cast vm to HvfVm to access get_interrupt_handle()
+            // Since we just created it, we know it's an HvfVm
+            use super::hvf::HvfInterruptHandle;
+            Arc::new(HvfInterruptHandle::new())
+        };
 
         #[cfg(target_os = "windows")]
         let interrupt_handle: Arc<dyn InterruptHandleImpl> = Arc::new(WindowsInterruptHandle {
@@ -229,20 +256,39 @@ impl HyperlightVm {
             None => get_max_log_level().into(),
         };
 
-        let regs = CommonRegisters {
-            rip: self.entrypoint,
-            rsp: self.orig_rsp.absolute()?,
+        // Set up initial registers based on architecture
+        #[cfg(not(hvf))]
+        {
+            let regs = CommonRegisters {
+                rip: self.entrypoint,
+                rsp: self.orig_rsp.absolute()?,
 
-            // function args
-            rdi: peb_addr.into(),
-            rsi: seed,
-            rdx: page_size.into(),
-            rcx: guest_max_log_level,
-            rflags: 1 << 1,
+                // function args (x86_64 calling convention)
+                rdi: peb_addr.into(),
+                rsi: seed,
+                rdx: page_size.into(),
+                rcx: guest_max_log_level,
+                rflags: 1 << 1,
 
-            ..Default::default()
-        };
-        self.vm.set_regs(&regs)?;
+                ..Default::default()
+            };
+            self.vm.set_regs(&regs)?;
+        }
+
+        #[cfg(hvf)]
+        {
+            // aarch64 calling convention: X0-X7 for arguments
+            let mut regs = Aarch64Registers::new();
+            regs.pc = self.entrypoint;
+            regs.sp = self.orig_rsp.absolute()?;
+            regs.x[0] = peb_addr.into();      // X0: peb_address
+            regs.x[1] = seed;                  // X1: seed
+            regs.x[2] = page_size.into();      // X2: page_size (ops in original)
+            regs.x[3] = guest_max_log_level;   // X3: max_log_level
+            // PSTATE: EL1, interrupts masked, no flags
+            regs.pstate = 0x3c4; // EL1h, D/A/I/F masked
+            self.vm.set_aarch64_regs(&regs)?;
+        }
 
         self.run(
             mem_mgr,
@@ -323,17 +369,28 @@ impl HyperlightVm {
         host_funcs: &Arc<Mutex<FunctionRegistry>>,
         #[cfg(gdb)] dbg_mem_access_fn: Arc<Mutex<SandboxMemoryManager<HostSharedMemory>>>,
     ) -> Result<()> {
-        // set RIP and RSP, reset others
-        let regs = CommonRegisters {
-            rip: dispatch_func_addr.into(),
-            rsp: self.orig_rsp.absolute()?,
-            rflags: 1 << 1,
-            ..Default::default()
-        };
-        self.vm.set_regs(&regs)?;
+        // set instruction pointer and stack pointer, reset others
+        #[cfg(not(hvf))]
+        {
+            let regs = CommonRegisters {
+                rip: dispatch_func_addr.into(),
+                rsp: self.orig_rsp.absolute()?,
+                rflags: 1 << 1,
+                ..Default::default()
+            };
+            self.vm.set_regs(&regs)?;
+            // reset fpu
+            self.vm.set_fpu(&CommonFpu::default())?;
+        }
 
-        // reset fpu
-        self.vm.set_fpu(&CommonFpu::default())?;
+        #[cfg(hvf)]
+        {
+            let mut regs = Aarch64Registers::new();
+            regs.pc = dispatch_func_addr.into();
+            regs.sp = self.orig_rsp.absolute()?;
+            regs.pstate = 0x3c4; // EL1h, D/A/I/F masked
+            self.vm.set_aarch64_regs(&regs)?;
+        }
 
         self.run(
             mem_mgr,

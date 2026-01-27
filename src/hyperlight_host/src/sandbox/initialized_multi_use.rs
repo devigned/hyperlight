@@ -17,8 +17,10 @@ limitations under the License.
 use std::collections::HashSet;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::linux::fs::MetadataExt;
+#[cfg(target_os = "macos")]
+use std::os::darwin::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

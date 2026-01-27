@@ -114,7 +114,19 @@ pub(crate) fn set_up_hypervisor_partition(
         GuestPtr::try_from(rsp_raw)
     }?;
     #[cfg(not(feature = "init-paging"))]
-    let rsp_ptr = GuestPtr::try_from(Offset::from(0))?;
+    let rsp_ptr = {
+        // Calculate RSP without page tables - stack is at the same relative position
+        // Stack pointer = stack_offset + stack_size - reserved_space
+        // Note: We round down to 16-byte alignment because ARM64 ABI requires 16-byte
+        // aligned stack for SIMD instructions (str q0, [sp] etc.)
+        let stack_top = mgr.layout.get_top_of_user_stack_offset() as u64
+            + SandboxMemoryLayout::BASE_ADDRESS as u64
+            + mgr.layout.get_guest_stack_size() as u64;
+        // Reserve 0x28 bytes (40 bytes = 5 × 8 for arguments/frame) and align to 16 bytes
+        let rsp_u64 = (stack_top - 0x28) & !0xF; // Round down to 16-byte boundary
+        let rsp_raw = RawPtr::from(rsp_u64);
+        GuestPtr::try_from(rsp_raw)
+    }?;
     let regions = mgr.layout.get_memory_regions(&mgr.shared_mem)?;
     let base_ptr = GuestPtr::try_from(Offset::from(0))?;
     let pml4_ptr = {

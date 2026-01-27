@@ -132,14 +132,16 @@ where
         mem_size: u64,
         regions: &mut [MemoryRegion],
     ) -> Result<u64> {
-        let rsp: u64 = self.layout.get_top_of_user_stack_offset() as u64
+        let stack_top: u64 = self.layout.get_top_of_user_stack_offset() as u64
             + SandboxMemoryLayout::BASE_ADDRESS as u64
-            + self.layout.stack_size as u64
-            // TODO: subtracting 0x28 was a requirement for MSVC. It should no longer be
-            // necessary now, but, for some reason, without this, the `multiple_parameters`
-            // test from `sandbox_host_tests` fails. We should investigate this further.
-            // See issue #498 for more details.
-            - 0x28;
+            + self.layout.stack_size as u64;
+        // TODO: subtracting 0x28 was a requirement for MSVC. It should no longer be
+        // necessary now, but, for some reason, without this, the `multiple_parameters`
+        // test from `sandbox_host_tests` fails. We should investigate this further.
+        // See issue #498 for more details.
+        // Note: We round down to 16-byte alignment for ARM64 ABI compatibility.
+        // ARM64 requires 16-byte aligned stack for SIMD instructions (str q0, [sp] etc.)
+        let rsp: u64 = (stack_top - 0x28) & !0xF;
 
         self.shared_mem.with_exclusivity(|shared_mem| {
             // Create PDL4 table with only 1 PML4E
@@ -324,9 +326,12 @@ impl SandboxMemoryManager<ExclusiveSharedMemory> {
         let guest_blob_size = guest_blob.map(|b| b.data.len()).unwrap_or(0);
         let guest_blob_mem_flags = guest_blob.map(|b| b.permissions);
 
+        let loaded_size = exe_info.loaded_size();
+        eprintln!("DEBUG: exe_info.loaded_size() = {:#x} ({} bytes)", loaded_size, loaded_size);
+        
         let layout = SandboxMemoryLayout::new(
             cfg,
-            exe_info.loaded_size(),
+            loaded_size,
             usize::try_from(cfg.get_stack_size(&exe_info))?,
             usize::try_from(cfg.get_heap_size(&exe_info))?,
             guest_blob_size,

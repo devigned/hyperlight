@@ -21,6 +21,8 @@ use std::sync::OnceLock;
 use crate::hypervisor::hyperv_linux;
 #[cfg(kvm)]
 use crate::hypervisor::kvm;
+#[cfg(hvf)]
+use crate::hypervisor::hvf;
 
 static AVAILABLE_HYPERVISOR: OnceLock<Option<HypervisorType>> = OnceLock::new();
 
@@ -50,6 +52,10 @@ pub fn get_available_hypervisor() -> &'static Option<HypervisorType> {
                 } else {
                     None
                 }
+            } else if #[cfg(hvf)] {
+                // On macOS with Apple Silicon, HVF is always available
+                // (as long as the binary has the hypervisor entitlement)
+                Some(HypervisorType::Hvf)
             } else if #[cfg(target_os = "windows")] {
                 use crate::hypervisor::hyperv_windows;
 
@@ -74,12 +80,15 @@ pub(crate) enum HypervisorType {
     #[cfg(mshv3)]
     Mshv,
 
+    #[cfg(hvf)]
+    Hvf,
+
     #[cfg(target_os = "windows")]
     Whp,
 }
 
 // Compiler error if no hypervisor type is available
-#[cfg(not(any(kvm, mshv3, target_os = "windows")))]
+#[cfg(not(any(kvm, mshv3, hvf, target_os = "windows")))]
 compile_error!(
-    "No hypervisor type is available for the current platform. Please enable either the `kvm` or `mshv3` cargo feature."
+    "No hypervisor type is available for the current platform. Please enable either the `kvm` or `mshv3` cargo feature, or build on macOS/Windows."
 );
