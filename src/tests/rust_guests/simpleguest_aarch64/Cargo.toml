@@ -1,0 +1,17 @@
+[package]
+name = "simpleguest_aarch64"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Note: We use the "macros" feature for automatic guest function registration.
+# The linker script sets the base address to 0x5000 to match Hyperlight's
+# guest code load address, so function pointers in linkme slices are correct.
+hyperlight-guest-bin = { path = "../../../hyperlight_guest_bin", default-features = false, features = ["macros"] }
+hyperlight-guest = { path = "../../../hyperlight_guest" }
+hyperlight-common = { path = "../../../hyperlight_common", default-features = false }
+log = "0.4"
+tracing = { version = "0.1", default-features = false }
+
+[features]
+default = []

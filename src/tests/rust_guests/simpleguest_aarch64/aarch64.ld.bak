@@ -1,0 +1,59 @@
+/* aarch64 linker script for Hyperlight guests */
+ENTRY(entrypoint)
+
+/* Program header control - prevent header segment from being loadable */
+PHDRS
+{
+    text PT_LOAD FLAGS(5);    /* r-x */
+    rodata PT_LOAD FLAGS(4);  /* r-- */
+    data PT_LOAD FLAGS(6);    /* rw- */
+}
+
+SECTIONS
+{
+    /* Start at VA 0x5000 - this is the guest code load address used by Hyperlight.
+       The page tables occupy 0x0-0x4FFF, so guest code starts at 0x5000.
+       This matches the load_addr computed by SandboxMemoryLayout::get_total_page_table_size().
+       Without this offset, function pointers in data sections (like linkme distributed slices)
+       would contain incorrect addresses since the ELF has no relocation information. */
+    . = 0x5000;
+
+    .text : {
+        *(.text .text.*)
+    } :text
+
+    .rodata : {
+        *(.rodata .rodata.*)
+    } :rodata
+
+    /* linkme marker section - just needs valid empty boundaries */
+    .linkm2_GUEST_FUNCTION_INIT : {
+        __start_linkm2_GUEST_FUNCTION_INIT = .;
+        KEEP(*(linkm2_GUEST_FUNCTION_INIT))
+        __stop_linkm2_GUEST_FUNCTION_INIT = .;
+    } :rodata
+
+    .data : {
+        *(.data .data.*)
+    } :data
+
+    /* linkme distributed slices need special handling.
+       The start/stop symbols must bracket the section contents. */
+    .linkme_GUEST_FUNCTION_INIT : {
+        __start_linkme_GUEST_FUNCTION_INIT = .;
+        KEEP(*(SORT_BY_NAME(.linkme_GUEST_FUNCTION_INIT*)))
+        KEEP(*(SORT_BY_NAME(linkme_GUEST_FUNCTION_INIT*)))
+        __stop_linkme_GUEST_FUNCTION_INIT = .;
+    } :data
+
+    .bss : {
+        *(.bss .bss.*)
+        *(COMMON)
+    } :data
+
+    /DISCARD/ : {
+        *(.eh_frame)
+        *(.comment)
+        *(.note*)
+    }
+}
