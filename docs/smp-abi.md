@@ -61,14 +61,16 @@ the scratch reservation. For two through eight vCPUs the host can bind
 one G2H queue per vCPU and one BSP H2G queue. Ring access and payload
 copies use separate windows. Host clones of a window serialize their
 access. Unrestricted scratch handles cannot access bytes until the
-last window drops. This excludes other host accesses, not guest
-instructions. Binding queues does not start a vCPU.
+last window drops. The experimental KVM backend takes a guest permit
+for every run. Guest permits exclude host window access. A conflicting
+copy or entry returns an error. Binding queues does not start a vCPU.
 
 The host epoch gate closes admission before it selects running vCPUs
 to kick. A callback remains active until it returns, even if all runs
 have stopped. Drain waits for each worker to release its queue, then
 reserves the original scratch mapping. An outstanding payload chain
-prevents that reservation. KVM entry does not use this gate yet.
+prevents that reservation. The KVM hardware fixture runs through the
+gate. Public sandbox construction still rejects SMP.
 
 ### Actions and MMIO
 

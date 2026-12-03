@@ -3,6 +3,8 @@
 
 use std::sync::{Arc, LazyLock};
 
+mod smp;
+
 use hyperlight_common::outb::VmAction;
 #[cfg(gdb)]
 use kvm_bindings::kvm_guest_debug;

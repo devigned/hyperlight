@@ -131,6 +131,10 @@ pub enum SharedMemoryError {
     #[error("Invalid scratch window")]
     InvalidScratchWindow,
 
+    /// Guest execution and host window access cannot overlap.
+    #[error("Guest execution conflicts with host scratch access")]
+    ScratchAccessConflict,
+
     /// An error was encountered when trying to convert a slice of raw
     /// bytes into some logical data
     #[error("Error reading slice {0}")]
@@ -1386,7 +1390,42 @@ const PARTITIONED: u8 = 2;
 struct HostWindow {
     bytes: Range<usize>,
     access: parking_lot::Mutex<()>,
+    runs: Arc<ScratchRuns>,
     _reservation: Arc<ScratchLeaseToken>,
+}
+
+/// Positive counts are guest entries. Negative counts are host copies.
+#[derive(Debug, Default)]
+struct ScratchRuns(std::sync::atomic::AtomicIsize);
+
+struct ScratchUse<'a>(&'a ScratchRuns, isize);
+
+impl Drop for ScratchUse<'_> {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(self.1, Ordering::AcqRel);
+    }
+}
+
+impl ScratchRuns {
+    fn enter(&self, delta: isize) -> Result<ScratchUse<'_>> {
+        let mut n = self.0.load(Ordering::Acquire);
+        loop {
+            if n != 0 && n.signum() != delta {
+                return Err(SharedMemoryError::ScratchAccessConflict);
+            }
+            let next = n
+                .checked_add(delta)
+                .ok_or(SharedMemoryError::ScratchAccessConflict)?;
+            match self
+                .0
+                .compare_exchange_weak(n, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(current) => n = current,
+            }
+        }
+        Ok(ScratchUse(self, delta))
+    }
 }
 
 enum AccessGuard<'a> {
@@ -1395,6 +1434,7 @@ enum AccessGuard<'a> {
     },
     Window {
         _guard: parking_lot::MutexGuard<'a, ()>,
+        _host: ScratchUse<'a>,
     },
 }
 
@@ -1412,6 +1452,17 @@ impl Drop for ScratchLeaseToken {
 }
 
 impl HostSharedMemory {
+    /// Authorize VM entry on the mapping reserved by this window.
+    #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+    pub(crate) fn with_partition_run<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
+        let window = self
+            .window
+            .as_ref()
+            .ok_or(SharedMemoryError::InvalidScratchWindow)?;
+        let _guest = window.runs.enter(1)?;
+        Ok(f())
+    }
+
     /// Partition the mapping once. Each window and its clones share one lock.
     pub(crate) fn partition(
         &self,
@@ -1437,6 +1488,7 @@ impl HostSharedMemory {
         let _guard = self.lock.try_write()?;
         token.0.store(PARTITIONED, Ordering::Release);
         let token = Arc::new(token);
+        let runs = Arc::<ScratchRuns>::default();
         Ok(windows
             .iter()
             .map(|bytes| Self {
@@ -1445,6 +1497,7 @@ impl HostSharedMemory {
                 window: Some(Arc::new(HostWindow {
                     bytes: bytes.clone(),
                     access: parking_lot::Mutex::new(()),
+                    runs: runs.clone(),
                     _reservation: token.clone(),
                 })),
             })
@@ -1462,6 +1515,7 @@ impl HostSharedMemory {
             }
             return Ok(AccessGuard::Window {
                 _guard: window.access.lock(),
+                _host: window.runs.enter(-1)?,
             });
         }
         let guard = self.lock.try_read()?;
@@ -2295,6 +2349,39 @@ mod tests {
             .partition(host.acquire_scratch_lease().unwrap(), &ranges)
             .unwrap();
         assert_eq!(windows[0].read::<u8>(0).unwrap(), 5);
+    }
+
+    #[test]
+    fn peer_guest_runs_exclude_host_window_access() {
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let windows = host
+            .partition(host.acquire_scratch_lease().unwrap(), &[0..16, 16..32])
+            .unwrap();
+        windows[0]
+            .with_partition_run(|| {
+                windows[1]
+                    .with_partition_run(|| {
+                        assert!(matches!(
+                            windows[0].read::<u16>(0),
+                            Err(SharedMemoryError::ScratchAccessConflict)
+                        ));
+                    })
+                    .unwrap();
+                assert!(matches!(
+                    windows[1].write(16, 7u32),
+                    Err(SharedMemoryError::ScratchAccessConflict)
+                ));
+            })
+            .unwrap();
+        let _copy = windows[0].access(0, 4).unwrap();
+        assert!(matches!(
+            windows[1].with_partition_run(|| ()),
+            Err(SharedMemoryError::ScratchAccessConflict)
+        ));
+        windows[1].write(16, 7u32).unwrap();
     }
 
     #[test]

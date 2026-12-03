@@ -18,8 +18,16 @@ enum Phase {
     InExit,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ParkExit {
+    Woken,
+    Deadline,
+    Closed,
+}
+
 struct State {
     closed: bool,
+    wakes: u8,
     workers: Box<[Phase]>,
 }
 
@@ -53,6 +61,7 @@ impl Epoch {
             scratch: scratch.scratch_reservation(),
             state: Mutex::new(State {
                 closed: false,
+                wakes: 0,
                 workers: vec![Phase::Idle; count].into_boxed_slice(),
             }),
             changed: Condvar::new(),
@@ -78,6 +87,17 @@ impl Epoch {
         state.closed = true;
         self.changed.notify_all();
         state.running()
+    }
+
+    /// Remember a wake that races an AP's park.
+    pub(crate) fn wake(&self, id: usize) -> Result<()> {
+        let mut state = self.state.lock();
+        if state.closed || id == 0 || state.workers.get(id).is_none() {
+            return Err(new_error!("cannot wake vCPU {id}"));
+        }
+        state.wakes |= 1 << id;
+        self.changed.notify_all();
+        Ok(())
     }
 
     /// Retry a nonblocking, vCPU-targeted kick until all runs exit or time expires.
@@ -143,6 +163,31 @@ impl Drop for Cycle<'_> {
 }
 
 impl<L> Worker<'_, L> {
+    /// Wait after retiring a park exit. Closing admission takes precedence.
+    pub(crate) fn wait_parked(&self, deadline: Option<Instant>) -> Result<ParkExit> {
+        let Admission { epoch, id } = self.admission;
+        let mut state = epoch.state.lock();
+        if id == 0 || state.workers[id] != Phase::Admitted {
+            return Err(new_error!("vCPU {id} cannot park"));
+        }
+        while !state.closed && state.wakes & (1 << id) == 0 {
+            if let Some(deadline) = deadline {
+                if epoch.changed.wait_until(&mut state, deadline).timed_out() {
+                    break;
+                }
+            } else {
+                epoch.changed.wait(&mut state);
+            }
+        }
+        if state.closed {
+            Ok(ParkExit::Closed)
+        } else if state.wakes & (1 << id) != 0 {
+            state.wakes &= !(1 << id);
+            Ok(ParkExit::Woken)
+        } else {
+            Ok(ParkExit::Deadline)
+        }
+    }
     /// Publish InRun before entry. The backend must keep kicking a selected
     /// target until it leaves InRun, including the interval before the ioctl.
     pub(crate) fn cycle<T, R>(
@@ -184,6 +229,27 @@ mod tests {
 
     use super::*;
     use crate::mem::shared_mem::ExclusiveSharedMemory;
+
+    #[test]
+    fn park_consumes_a_pending_wake_and_stops_on_close() {
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let epoch = Epoch::new(2, &host).unwrap();
+        let ap = epoch.admit(1, ()).unwrap();
+        assert!(epoch.wake(0).is_err());
+        assert!(epoch.wake(2).is_err());
+        epoch.wake(1).unwrap();
+        assert_eq!(ap.wait_parked(None).unwrap(), ParkExit::Woken);
+        assert_eq!(
+            ap.wait_parked(Some(Instant::now())).unwrap(),
+            ParkExit::Deadline
+        );
+        epoch.close();
+        assert_eq!(ap.wait_parked(None).unwrap(), ParkExit::Closed);
+        assert!(epoch.wake(1).is_err());
+    }
 
     #[test]
     fn unwind_closes_entry_and_releases_admission() {
