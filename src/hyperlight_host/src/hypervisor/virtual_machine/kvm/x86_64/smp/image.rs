@@ -29,6 +29,8 @@ pub(super) enum Privatization {
 }
 
 pub(super) struct Image {
+    #[cfg(test)]
+    pub(super) elf_sha256: [u8; 32],
     template: ReadonlySharedMemory,
     /// Sealed baseline behind `template` under [`Privatization::HostCow`].
     baseline: Option<std::fs::File>,
@@ -42,6 +44,38 @@ pub(super) struct Image {
 }
 
 impl Image {
+    #[cfg(test)]
+    pub(super) fn check_resume_registers(
+        &self,
+        s: &crate::hypervisor::regs::CommonSpecialRegisters,
+    ) -> Result<()> {
+        let expected = crate::hypervisor::regs::CommonSpecialRegisters::standard_64bit_defaults(0);
+        if s.cr0 != expected.cr0
+            || s.cr4 != expected.cr4
+            || s.efer != expected.efer
+            || s.cs.l != 1
+            || s.cs.dpl != 0
+            || s.cs.present != 1
+            || s.ss.dpl != 0
+            || s.ds.dpl != 0
+        {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "unsupported long-mode register state",
+            });
+        }
+        self.check_table_range(s.gdt.base, s.gdt.limit.into())?;
+        self.check_table_range(s.idt.base, s.idt.limit.into())?;
+        self.check_table_range(s.tr.base, s.tr.limit.into())?;
+        for segment in [s.cs, s.ds, s.es, s.fs, s.gs, s.ss, s.ldt] {
+            if segment.base != 0 && !self.contains(segment.base, true, false) {
+                return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                    reason: "vCPU segment references memory outside the image",
+                });
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn check_table_range(&self, base: u64, limit: u64) -> Result<()> {
         let end = base
@@ -80,7 +114,12 @@ impl Image {
                 &mut page,
                 self.layout.get_pt_base_scratch_offset() + n * PAGE_SIZE,
             )?;
-            for (a, b) in original.as_chunks::<8>().0.iter().zip(page.as_chunks::<8>().0) {
+            for (a, b) in original
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(page.as_chunks::<8>().0)
+            {
                 // Hardware can set accessed and dirty bits on present entries.
                 let mask = if a[0] & 1 == 1 { 0x60 } else { 0 };
                 if a[0] & !mask != b[0] & !mask || a[1..] != b[1..] {
@@ -110,6 +149,8 @@ impl Image {
                 "SMP boot requires a little-endian x86-64 ELF executable"
             ));
         }
+        #[cfg(test)]
+        let elf_sha256 = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
         let mut elf = ElfInfo::new(bytes)?;
         let count = config.get_num_vcpus();
         if !(2..=8).contains(&count) {
@@ -195,6 +236,8 @@ impl Image {
         };
         let tables = Self::build_tables(&layout, &segments, base)?;
         Ok(Self {
+            #[cfg(test)]
+            elf_sha256,
             template,
             baseline,
             segments,
@@ -440,6 +483,54 @@ impl Image {
     pub(super) fn baseline(&self) -> Option<&std::fs::File> {
         self.baseline.as_ref()
     }
+
+    #[cfg(test)]
+    pub(super) fn checkpoint_bytes(&self) -> &[u8] {
+        self.template.as_slice()
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_checkpoint_bytes(&self, bytes: &[u8], size: usize) -> Result<Self> {
+        let layout = self.layout.with_scratch_size(size)?;
+        let source = self.template.as_slice();
+        let invalid = || crate::HyperlightError::InvalidSmpSnapshot {
+            reason: "image bytes differ outside writable segments",
+        };
+        if bytes.len() != source.len() {
+            return Err(invalid());
+        }
+        let mut cursor = 0;
+        for (_, range) in self.writable_slots() {
+            if source
+                .get(cursor..range.start)
+                .is_none_or(|s| s != &bytes[cursor..range.start])
+            {
+                return Err(invalid());
+            }
+            cursor = range.end;
+        }
+        if source[cursor..] != bytes[cursor..] {
+            return Err(invalid());
+        }
+        let (template, baseline) = if self.baseline.is_some() {
+            let (template, file) = ReadonlySharedMemory::sealed(bytes)?;
+            (template, Some(file))
+        } else {
+            (ReadonlySharedMemory::from_bytes(bytes, bytes.len())?, None)
+        };
+        Ok(Self {
+            elf_sha256: self.elf_sha256,
+            template,
+            baseline,
+            segments: self.segments.clone(),
+            base: self.base,
+            entry: self.entry,
+            snapshot_resume: self.snapshot_resume,
+            resume_symbols: self.resume_symbols.clone(),
+            tables: Self::build_tables(&layout, &self.segments, self.base)?,
+            layout,
+        })
+    }
 }
 
 /// Memory behind one partition's image slots. The partition's VM must
@@ -548,6 +639,7 @@ impl Partition {
             }
         };
         Ok(Image {
+            elf_sha256: image.elf_sha256,
             template,
             baseline,
             segments: image.segments.clone(),

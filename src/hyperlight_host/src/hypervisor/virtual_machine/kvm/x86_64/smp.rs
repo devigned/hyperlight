@@ -759,8 +759,8 @@ mod tests {
         let timeout = Duration::from_secs(5);
         sandbox.wait_for_park = true;
         sandbox.boot(&registry, Instant::now() + timeout).unwrap();
-        let saved = sandbox.capture_reference(4 << 20).unwrap();
-        sandbox.restore_reference(&saved, 1).unwrap();
+        let saved = persisted_checkpoint(&mut sandbox, 4 << 20);
+        sandbox.restore_reference(&saved).unwrap();
         let handle = sandbox.interrupt_handle();
         let running = sandbox.cpu_in_run(1);
         let deadline = Instant::now() + timeout;
@@ -779,7 +779,7 @@ mod tests {
         });
         assert!(!sandbox.ready());
         assert!(!handle.kill());
-        sandbox.restore_reference(&saved, 2).unwrap();
+        sandbox.restore_reference(&saved).unwrap();
         assert_eq!(
             sandbox
                 .call(&step, &registry, Instant::now() + timeout)
@@ -847,8 +847,8 @@ mod tests {
                 .unwrap(),
             ReturnValue::UInt(17)
         );
-        let saved = sandbox.capture_reference(2 << 20).unwrap();
-        sandbox.restore_reference(&saved, 1).unwrap();
+        let saved = persisted_checkpoint(&mut sandbox, 2 << 20);
+        sandbox.restore_reference(&saved).unwrap();
         assert_eq!(
             sandbox
                 .call(&step, &registry, deadline())
@@ -884,9 +884,9 @@ mod tests {
         };
         sandbox.boot(&registry, deadline()).unwrap();
         assert_eq!(call(&mut sandbox), ReturnValue::UInt(17));
-        let saved = sandbox.capture_reference(2 << 20).unwrap();
-        for generation in 1..=2 {
-            sandbox.restore_reference(&saved, generation).unwrap();
+        let saved = persisted_checkpoint(&mut sandbox, 2 << 20);
+        for _ in 0..2 {
+            sandbox.restore_reference(&saved).unwrap();
             assert_eq!(call(&mut sandbox), ReturnValue::UInt(18));
         }
         sandbox.boot(&registry, deadline()).unwrap();
@@ -922,8 +922,8 @@ mod tests {
             if generation == 1 {
                 sandbox.publish_test_generation(generation).unwrap();
             } else {
-                let saved = sandbox.capture_reference(8 << 20).unwrap();
-                sandbox.restore_reference(&saved, generation).unwrap();
+                let saved = persisted_checkpoint(&mut sandbox, 8 << 20);
+                sandbox.restore_reference(&saved).unwrap();
             }
             let result = sandbox.call(&step, &registry, deadline()).unwrap();
             assert_eq!(
@@ -987,6 +987,44 @@ mod tests {
         cfg.set_num_vcpus(2).unwrap();
         cfg.set_scratch_size(4 << 20);
         SmpSandbox::with_privatization(bytes.to_vec(), cfg, mode).unwrap()
+    }
+
+    fn persisted_checkpoint(sandbox: &mut SmpSandbox, size: usize) -> boot::ReferenceSnapshot {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        let pin = sandbox
+            .capture_reference(size)
+            .unwrap()
+            .save(&path)
+            .unwrap();
+        sandbox.load_reference(&path, pin).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn pinned_checkpoint_rejects_a_different_elf() {
+        let flags = ["-DPRE_AP_BOUNDARY".into(), "-DSNAPSHOT_QUEUE_ABI".into()];
+        let (bytes, _) = smp_fixture(&[], &flags);
+        let mut source = bulk_sandbox(&bytes, image::Privatization::HostCow);
+        source
+            .boot(
+                &echo_registry(),
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        let pin = source
+            .capture_reference(4 << 20)
+            .unwrap()
+            .save(&path)
+            .unwrap();
+        let (other, _) = smp_fixture(&[("identity.S", ".section .rodata\n.byte 42\n")], &flags);
+        let destination = bulk_sandbox(&other, image::Privatization::HostCow);
+        assert!(matches!(
+            destination.load_reference(&path, pin),
+            Err(crate::HyperlightError::InvalidSmpSnapshot { .. })
+        ));
     }
 
     fn echo_registry() -> crate::sandbox::host_funcs::FunctionRegistry {

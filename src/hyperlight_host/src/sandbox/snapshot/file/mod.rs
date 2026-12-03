@@ -8,6 +8,8 @@ mod config;
 mod digest;
 mod fsutil;
 mod media_types;
+#[cfg(all(test, kvm, target_arch = "x86_64"))]
+pub(crate) mod smp;
 pub(crate) mod reference;
 
 use std::path::{Path, PathBuf};

@@ -600,6 +600,8 @@ pub(crate) struct SmpSandbox {
     #[cfg(test)]
     pub(super) wait_for_park: bool,
     #[cfg(test)]
+    generation: u64,
+    #[cfg(test)]
     fresh: Option<(std::sync::Arc<Image>, SandboxConfiguration)>,
     machine: Option<Machine>,
     kvm: Kvm,
@@ -614,7 +616,64 @@ pub(super) struct ReferenceSnapshot {
     state: crate::sandbox::snapshot::smp::PartitionConfig,
 }
 
+#[cfg(test)]
+pub(super) struct SavedReference(crate::sandbox::snapshot::OciDigest);
+
+#[cfg(test)]
+impl ReferenceSnapshot {
+    pub(super) fn save(self, path: &std::path::Path) -> Result<SavedReference> {
+        use crate::sandbox::snapshot::smp_file::{Config, write};
+        let config = Config::new(self.state, &self.image.layout, self.image.elf_sha256);
+        Ok(SavedReference(write(
+            path,
+            &config,
+            self.image.checkpoint_bytes(),
+        )?))
+    }
+}
+
 impl SmpSandbox {
+    /// Only a digest returned by this host's capture writer admits a checkpoint.
+    #[cfg(test)]
+    pub(super) fn load_reference(
+        &self,
+        path: &std::path::Path,
+        pin: SavedReference,
+    ) -> Result<ReferenceSnapshot> {
+        use crate::sandbox::snapshot::smp::VcpuConfig;
+        use crate::sandbox::snapshot::smp_file;
+
+        self.check_guest_resume()?;
+        let original = self.fresh.as_ref().map_or(&self.image, |(image, _)| image);
+        let (cfg, bytes) = smp_file::read(
+            path,
+            pin.0,
+            original.elf_sha256,
+            &original.layout,
+            original.checkpoint_bytes().len(),
+        )?;
+        let invalid = |reason| crate::HyperlightError::InvalidSmpSnapshot { reason };
+        let state = cfg.cpus;
+        let mut boundaries = Vec::with_capacity(state.vcpus.len());
+        for (index, cpu) in state.vcpus.iter().enumerate() {
+            let VcpuConfig::OnlineParked {
+                argument, sregs, ..
+            } = cpu
+            else {
+                boundaries.push(None);
+                continue;
+            };
+            if *argument != 0 && (index == 0 || !original.contains(*argument, false, false)) {
+                return Err(invalid("invalid resume argument"));
+            }
+            let (entry, stack) = original.resume_boundary(index)?;
+            boundaries.push(Some((entry, stack, *argument)));
+            original.check_resume_registers(sregs)?;
+        }
+        state.validate(self.cfg.get_num_vcpus() as usize, |id| boundaries[id])?;
+        let image = std::sync::Arc::new(original.with_checkpoint_bytes(&bytes, cfg.scratch_size)?);
+        Ok(ReferenceSnapshot { image, state })
+    }
     /// Recreate the fixed-root reference without executing its boot entry.
     /// Only accepts state captured directly from this stopped machine.
     #[cfg(test)]
@@ -647,11 +706,7 @@ impl SmpSandbox {
     }
 
     #[cfg(test)]
-    pub(super) fn restore_reference(
-        &mut self,
-        snapshot: &ReferenceSnapshot,
-        generation: u64,
-    ) -> Result<()> {
+    pub(super) fn restore_reference(&mut self, snapshot: &ReferenceSnapshot) -> Result<()> {
         use hyperlight_common::layout::SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET;
         use kvm_bindings::{Msrs, kvm_msr_entry};
 
@@ -659,6 +714,11 @@ impl SmpSandbox {
         use crate::mem::virtq::VirtqSnapshot;
         use crate::sandbox::snapshot::smp::VcpuConfig;
         let ReferenceSnapshot { image, state } = snapshot;
+        let generation = self.generation.max(state.generation).checked_add(1).ok_or(
+            crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "snapshot generation exhausted",
+            },
+        )?;
         if self.cfg.get_num_vcpus() != state.num_vcpus {
             return Err(crate::HyperlightError::InvalidSmpSnapshot {
                 reason: "different vCPU count",
@@ -739,6 +799,7 @@ impl SmpSandbox {
             .get_or_insert_with(|| (self.image.clone(), self.cfg));
         self.cfg.set_scratch_size(image.layout.get_scratch_size());
         self.image = image.clone();
+        self.generation = generation;
         Ok(())
     }
     pub(crate) fn new(bytes: Vec<u8>, cfg: SandboxConfiguration) -> Result<Self> {
@@ -754,6 +815,8 @@ impl SmpSandbox {
             #[cfg(test)]
             wait_for_park: false,
             #[cfg(test)]
+            generation: 0,
+            #[cfg(test)]
             fresh: None,
             machine: None,
             image: std::sync::Arc::new(Image::load(bytes, cfg, mode)?),
@@ -768,6 +831,7 @@ impl SmpSandbox {
     pub(super) fn sibling(&self) -> Result<Self> {
         Ok(Self {
             wait_for_park: self.wait_for_park,
+            generation: 0,
             fresh: None,
             machine: None,
             image: self
@@ -869,6 +933,10 @@ impl SmpSandbox {
             Ok((machine, regs))
         })?;
         self.machine = Some(machine);
+        #[cfg(test)]
+        {
+            self.generation = 0;
+        }
         Ok(regs)
     }
 
@@ -987,6 +1055,28 @@ impl SmpSandbox {
             if ap.as_ref().is_some_and(|ap| ap.park != Some((None, true))) {
                 return Err(invalid("AP has not retired an indefinite park"));
             }
+            let events = fd
+                .get_vcpu_events()
+                .map_err(|e| new_error!("read vCPU {id} events: {e}"))?;
+            if [
+                events.exception.injected,
+                events.exception.pending,
+                events.interrupt.injected,
+                events.interrupt.shadow,
+                events.nmi.injected,
+                events.nmi.pending,
+                events.nmi.masked,
+                events.smi.smm,
+                events.smi.pending,
+                events.smi.smm_inside_nmi,
+                events.smi.latched_init,
+                events.triple_fault.pending,
+            ]
+            .into_iter()
+            .any(|flag| flag != 0)
+            {
+                return Err(invalid("vCPU has an outstanding architectural event"));
+            }
             let lapic = fd
                 .get_lapic()
                 .map_err(|e| new_error!("read vCPU {id} LAPIC: {e}"))?;
@@ -1006,26 +1096,15 @@ impl SmpSandbox {
             if sregs.cr3 != self.image.layout.get_pt_base_gpa() {
                 return Err(invalid("vCPU uses a different page-table root"));
             }
-            self.image
-                .check_table_range(sregs.gdt.base, sregs.gdt.limit.into())?;
-            self.image
-                .check_table_range(sregs.idt.base, sregs.idt.limit.into())?;
-            self.image
-                .check_table_range(sregs.tr.base, sregs.tr.limit.into())?;
-            for segment in [
-                sregs.cs, sregs.ds, sregs.es, sregs.fs, sregs.gs, sregs.ss, sregs.ldt,
-            ] {
-                if segment.base != 0 && !self.image.contains(segment.base, true, false) {
-                    return Err(invalid("vCPU segment references memory outside the image"));
-                }
-            }
+            let sregs = (&sregs).into();
+            self.image.check_resume_registers(&sregs)?;
             vcpus.push(VcpuConfig::OnlineParked {
                 id,
                 resume_entry_gva: entry,
                 resume_sp_gva: stack,
                 argument,
                 root_pt_index: 0,
-                sregs: Box::new((&sregs).into()),
+                sregs: Box::new(sregs),
             });
         }
         let config = PartitionConfig {
@@ -1033,6 +1112,7 @@ impl SmpSandbox {
             num_vcpus: machine.cpus.len() as u32,
             tsc: clock.as_slice()[0].data,
             next_cid: machine.next_cid,
+            generation: self.generation,
             vcpus,
         };
         config.validate(machine.cpus.len(), boundary)?;
@@ -1087,6 +1167,7 @@ impl SmpSandbox {
             next_cid,
             dispatch,
         });
+        self.generation = generation;
         Ok(())
     }
 }

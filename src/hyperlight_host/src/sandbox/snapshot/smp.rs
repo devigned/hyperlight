@@ -19,6 +19,7 @@ pub(crate) struct PartitionConfig {
     pub num_vcpus: u32,
     pub tsc: u64,
     pub next_cid: u32,
+    pub generation: u64,
     pub vcpus: Vec<VcpuConfig>,
 }
 

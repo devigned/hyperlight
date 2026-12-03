@@ -44,6 +44,13 @@ name executable entry addresses. `_hyperlight_bsp_stack_top` and
 `_hyperlight_apN_stack_top` (N starts at 1) name aligned tops of writable
 stacks. Missing symbols do not prevent fresh boot or retained calls.
 
+The KVM reference tests write a v7 OCI checkpoint to a new directory.
+The host retains the manifest digest returned by capture. Reload requires
+that digest, the original ELF, the same CPU count and matching transport
+geometry. One layer holds the image bytes. The host checks immutable
+ranges against the ELF and rebuilds the fixed page tables and queues.
+This format is experimental. The public snapshot writer still emits v6.
+
 ### Configuration
 
 `SandboxConfiguration::set_num_vcpus` and `SandboxBuilder::num_vcpus`
