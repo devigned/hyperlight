@@ -424,11 +424,15 @@ mod tests {
     use crate::hypervisor::epoch::ParkExit;
     use crate::mem::shared_mem::ExclusiveSharedMemory;
 
-    #[test]
-    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
-    fn parallel_elf_boot() {
-        use std::time::{Duration, Instant};
-
+    /// Compile the SMP test guest with extra sources and compiler arguments.
+    /// Returns the ELF and its `step` call.
+    fn smp_fixture(
+        extra: &[(&str, &str)],
+        args: &[String],
+    ) -> (
+        Vec<u8>,
+        hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall,
+    ) {
         use hyperlight_common::flatbuffer_wrappers::function_call::{
             FunctionCall, FunctionCallType,
         };
@@ -438,6 +442,9 @@ mod tests {
         use hyperlight_common::transport::{EncodedMessage, ExternalValues, MsgKind};
 
         let dir = tempfile::tempdir().unwrap();
+        for (name, text) in extra {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
         let path = dir.path().join("boot");
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/smp_guest");
         let mut buf = Vec::new();
@@ -518,6 +525,8 @@ mod tests {
             .arg(&path)
             .arg(source.join("boot.S"))
             .arg(source.join("queues.c"))
+            .args(extra.iter().map(|(name, _)| dir.path().join(name)))
+            .args(args)
             .output()
             .unwrap();
         assert!(
@@ -525,7 +534,17 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&cc.stderr)
         );
-        let bytes = std::fs::read(path).unwrap();
+        (std::fs::read(path).unwrap(), step)
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn parallel_elf_boot() {
+        use std::time::{Duration, Instant};
+
+        use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+
+        let (bytes, step) = smp_fixture(&[], &[]);
         {
             use goblin::elf::program_header::PT_LOAD;
             let elf = goblin::elf::Elf::parse(&bytes).unwrap();
@@ -539,7 +558,8 @@ mod tests {
             let mut cfg = crate::sandbox::SandboxConfiguration::default();
             cfg.set_num_vcpus(2).unwrap();
             cfg.set_scratch_size(4 << 20);
-            let image = image::Image::load(bytes.clone(), cfg).unwrap();
+            let image =
+                image::Image::load(bytes.clone(), cfg, image::Privatization::HostCow).unwrap();
             assert!(image.ap_registers(1, valid).is_ok());
             for index in 0..4 {
                 let mut block = valid;
@@ -708,6 +728,267 @@ mod tests {
                 sandbox.call::<u32>("step", 7u32),
                 Err(crate::HyperlightError::UnrecoverableSandbox)
             ));
+        }
+    }
+
+    const BULK_PAGES: usize = 7680;
+    const BULK_TAG: u64 = 0x5a5a_0000_0000_0000;
+
+    /// 30 MiB of page-tagged `.data`, and a hook that checks the first
+    /// `TOUCH + READ` pages hold baseline bytes and writes the first `TOUCH`.
+    fn bulk_fixture(
+        touch: usize,
+        read: usize,
+    ) -> (
+        Vec<u8>,
+        usize,
+        hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall,
+    ) {
+        let bulk = format!(
+            ".data\n.balign 4096\n.global bulk\nbulk:\n.set i, 0\n.rept {BULK_PAGES}\n\
+             .quad {BULK_TAG:#x} + i\n.fill 4088, 1, 0xa5\n.set i, i + 1\n.endr\n"
+        );
+        let hook = format!(
+            "extern unsigned long bulk[];\n\
+             void touch_bulk(void) {{\n\
+             volatile unsigned long *b = bulk;\n\
+             for (unsigned long i = 0; i < {}UL; i++) {{\n\
+             volatile unsigned long *p = b + i * 512;\n\
+             if (p[0] != {BULK_TAG:#x}UL + i || p[511] != 0xa5a5a5a5a5a5a5a5UL)\n\
+             __builtin_trap();\n\
+             if (i < {touch}UL) p[0] = 0x1111000000000000UL + i;\n\
+             }}\n}}\n",
+            touch + read
+        );
+        let (bytes, step) = smp_fixture(&[("bulk.S", &bulk), ("hook.c", &hook)], &[]);
+        let elf = goblin::elf::Elf::parse(&bytes).unwrap();
+        let base = elf
+            .program_headers
+            .iter()
+            .filter(|p| p.p_type == goblin::elf::program_header::PT_LOAD)
+            .map(|p| p.p_vaddr & !0xfff)
+            .min()
+            .unwrap();
+        let bulk = elf
+            .syms
+            .iter()
+            .find(|s| elf.strtab.get_at(s.st_name) == Some("bulk"))
+            .unwrap()
+            .st_value;
+        (bytes, ((bulk - base) / 4096) as usize, step)
+    }
+
+    fn bulk_sandbox(bytes: &[u8], mode: image::Privatization) -> SmpSandbox {
+        let mut cfg = crate::sandbox::SandboxConfiguration::default();
+        cfg.set_num_vcpus(2).unwrap();
+        cfg.set_scratch_size(4 << 20);
+        SmpSandbox::with_privatization(bytes.to_vec(), cfg, mode).unwrap()
+    }
+
+    fn echo_registry() -> crate::sandbox::host_funcs::FunctionRegistry {
+        let mut funcs = crate::HostFunctions::empty();
+        funcs
+            .register_concurrent_host_function("echo", |n: u32| Ok(n + 10))
+            .unwrap();
+        funcs.into_inner()
+    }
+
+    /// Image pages the host kernel has privately copied, by `/proc/self/pagemap`.
+    fn private_pages(sandbox: &SmpSandbox) -> Vec<usize> {
+        use std::os::unix::fs::FileExt;
+        let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
+        let mut pages = Vec::new();
+        for (offset, bytes) in sandbox.image_views() {
+            for page in 0..bytes.len() / 4096 {
+                let addr = bytes.as_ptr() as usize + page * 4096;
+                let mut entry = [0; 8];
+                pagemap
+                    .read_exact_at(&mut entry, (addr / 4096 * 8) as u64)
+                    .unwrap();
+                let entry = u64::from_le_bytes(entry);
+                // Present, and neither a file page nor shared anonymous memory.
+                if entry & (1 << 63) != 0 && entry & (1 << 61) == 0 {
+                    pages.push(offset / 4096 + page);
+                }
+            }
+        }
+        pages
+    }
+
+    fn page_tag(sandbox: &SmpSandbox, page: usize) -> u64 {
+        let (offset, bytes) = sandbox
+            .image_views()
+            .into_iter()
+            .find(|(o, b)| (o / 4096..(o + b.len()) / 4096).contains(&page))
+            .unwrap();
+        let at = page * 4096 - offset;
+        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn host_cow_reset_and_isolation() {
+        use std::os::unix::fs::FileExt;
+        use std::time::{Duration, Instant};
+
+        use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+
+        const TOUCH: usize = 64;
+        const READ: usize = 64;
+        let (bytes, bulk, step) = bulk_fixture(TOUCH, READ);
+        let registry = echo_registry();
+        let deadline = || Instant::now() + Duration::from_secs(10);
+        let run = |sandbox: &mut SmpSandbox| {
+            let regs = sandbox.boot(&registry, deadline()).unwrap();
+            assert_eq!((regs.rbx, regs.rcx), (42, 1));
+            for expected in [17, 18] {
+                let result = sandbox.call(&step, &registry, deadline()).unwrap();
+                assert_eq!(result.into_inner().unwrap(), ReturnValue::UInt(expected));
+            }
+        };
+        let mut eager = bulk_sandbox(&bytes, image::Privatization::Eager);
+        run(&mut eager);
+        run(&mut eager);
+        assert!(eager.dirty_pages().is_err());
+
+        let mut a = bulk_sandbox(&bytes, image::Privatization::HostCow);
+        let in_bulk = |pages: &[usize]| -> Vec<usize> {
+            pages
+                .iter()
+                .copied()
+                .filter(|p| (bulk..bulk + BULK_PAGES).contains(p))
+                .map(|p| p - bulk)
+                .collect()
+        };
+        a.boot(&registry, deadline()).unwrap();
+        let booted = a.dirty_pages().unwrap();
+        assert_eq!(in_bulk(&booted), (0..TOUCH).collect::<Vec<_>>());
+        assert_eq!(private_pages(&a), booted);
+        for expected in [17, 18] {
+            let result = a.call(&step, &registry, deadline()).unwrap();
+            assert_eq!(result.into_inner().unwrap(), ReturnValue::UInt(expected));
+        }
+        let called = a.dirty_pages().unwrap();
+        assert!(booted.iter().all(|p| called.contains(p)));
+        assert_eq!(private_pages(&a), called);
+        for page in 0..TOUCH + READ {
+            let expected = if page < TOUCH { 0x1111 << 48 } else { BULK_TAG };
+            assert_eq!(page_tag(&a, bulk + page), expected + page as u64);
+        }
+
+        let mut b = a.sibling().unwrap();
+        run(&mut b);
+        assert_eq!(
+            in_bulk(&b.dirty_pages().unwrap()),
+            (0..TOUCH).collect::<Vec<_>>()
+        );
+        assert_eq!(page_tag(&a, bulk), 0x1111 << 48);
+        assert_eq!(private_pages(&a), called);
+
+        // Reset discards every private page, so the guest sees baseline bytes.
+        a.boot(&registry, deadline()).unwrap();
+        let rebooted = a.dirty_pages().unwrap();
+        println!(
+            "dirty pages: boot {} ({} bulk), boot and calls {}, reboot {}",
+            booted.len(),
+            in_bulk(&booted).len(),
+            called.len(),
+            rebooted.len()
+        );
+        assert_eq!(rebooted, booted);
+        assert_eq!(private_pages(&a), rebooted);
+        for expected in [17, 18] {
+            let result = a.call(&step, &registry, deadline()).unwrap();
+            assert_eq!(result.into_inner().unwrap(), ReturnValue::UInt(expected));
+        }
+
+        let file = a.image().baseline().unwrap();
+        let mut page = vec![0; 4096];
+        for i in 0..BULK_PAGES {
+            file.read_exact_at(&mut page, ((bulk + i) * 4096) as u64)
+                .unwrap();
+            assert_eq!(
+                u64::from_le_bytes(page[..8].try_into().unwrap()),
+                BULK_TAG + i as u64
+            );
+            assert!(page[8..].iter().all(|b| *b == 0xa5));
+        }
+        // SAFETY: The descriptor is live.
+        let seals =
+            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(file), libc::F_GET_SEALS) };
+        let required =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        assert!(seals >= 0);
+        assert_eq!(seals & required, required);
+        assert!(file.write_at(&[0], 0).is_err());
+    }
+
+    /// Matched Gate 1 eager and host CoW boots of a 30 MiB writable image.
+    /// Prints reset and boot latency for untouched and fully written images.
+    #[test]
+    #[ignore = "benchmark: requires Linux x86-64 KVM and a native ELF assembler"]
+    fn host_cow_reset_benchmark() {
+        use std::time::{Duration, Instant};
+
+        use image::Privatization::{Eager, HostCow};
+
+        let rounds: usize = std::env::var("HL_SMP_COW_ROUNDS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(31);
+        let registry = echo_registry();
+        let deadline = || Instant::now() + Duration::from_secs(30);
+        let stats = |mut v: Vec<Duration>| {
+            v.sort();
+            let us = |d: Duration| d.as_secs_f64() * 1e6;
+            format!(
+                "median {:>9.1} us  p10 {:>9.1}  p90 {:>9.1}  min {:>9.1}  max {:>9.1}",
+                us(v[v.len() / 2]),
+                us(v[v.len() / 10]),
+                us(v[v.len() * 9 / 10]),
+                us(v[0]),
+                us(v[v.len() - 1])
+            )
+        };
+        for touch in [0, BULK_PAGES] {
+            let (bytes, bulk, _) = bulk_fixture(touch, 0);
+            let mut sandboxes = Vec::new();
+            for mode in [Eager, HostCow] {
+                let start = Instant::now();
+                let mut sandbox = bulk_sandbox(&bytes, mode);
+                let load = start.elapsed();
+                let start = Instant::now();
+                sandbox.boot(&registry, deadline()).unwrap();
+                let cold = start.elapsed();
+                println!("touch {touch:>4} {mode:?}: load {load:?}  cold boot {cold:?}");
+                sandboxes.push((mode, sandbox, Vec::new(), Vec::new()));
+            }
+            for _ in 0..rounds {
+                for (mode, sandbox, resets, boots) in &mut sandboxes {
+                    let start = Instant::now();
+                    sandbox.boot(&registry, deadline()).unwrap();
+                    boots.push(start.elapsed());
+                    resets.push(boot::RESET.get());
+                    if *mode == HostCow {
+                        let dirty = sandbox.dirty_pages().unwrap();
+                        let written = dirty
+                            .iter()
+                            .filter(|p| (bulk..bulk + BULK_PAGES).contains(p))
+                            .count();
+                        assert_eq!(written, touch);
+                    }
+                }
+            }
+            for (mode, sandbox, resets, boots) in sandboxes {
+                let dirty = if mode == HostCow {
+                    format!("  private {}", private_pages(&sandbox).len())
+                } else {
+                    String::new()
+                };
+                println!("touch {touch:>4} {mode:?} warm x{rounds}{dirty}");
+                println!("  reset {}", stats(resets));
+                println!("  boot  {}", stats(boots));
+            }
         }
     }
 

@@ -59,6 +59,7 @@ send_next:
     cmp %r12d, %ecx
     jne 1b
     lock incl counter(%rip)
+    call touch_bulk
     call init_calls
     mov counter(%rip), %ebx
     mov irq_count(%rip), %ecx
@@ -122,6 +123,11 @@ _hyperlight_ap_resume:
 
 bad_boot:
     ud2
+
+/* Tests may link a strong definition that writes image pages. */
+.weak touch_bulk
+touch_bulk:
+    ret
 
 /* RDI points to a per-CPU GDT, TSS and IDT. RSI holds the boot argument. */
 setup_tables:

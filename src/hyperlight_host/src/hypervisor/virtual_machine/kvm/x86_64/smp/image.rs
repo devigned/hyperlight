@@ -5,19 +5,33 @@ use std::ops::Range;
 
 use hyperlight_common::layout::{XAPIC_BASE_GPA, scratch_base_gva};
 use hyperlight_common::vmem::{self, BasicMapping, Mapping, MappingKind, MmioMapping, PAGE_SIZE};
-use kvm_bindings::{KVM_MEM_READONLY, kvm_userspace_memory_region};
+use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, kvm_userspace_memory_region};
 
 use super::Partition;
 use crate::mem::elf::ElfInfo;
 use crate::mem::layout::SandboxMemoryLayout;
 use crate::mem::mgr::GuestPageTableBuffer;
 use crate::mem::shared_mem::{
-    ExclusiveSharedMemory, GuestSharedMemory, ReadonlySharedMemory, SharedMemory,
+    ExclusiveSharedMemory, GuestSharedMemory, PrivateFileView, ReadonlySharedMemory, SharedMemory,
 };
 use crate::{Result, new_error};
 
+/// How a partition gets private copies of writable ELF pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Privatization {
+    /// Copy every writable page into fresh anonymous memory per boot.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Eager,
+    /// Map a sealed baseline file privately. Pages are copied on first
+    /// write and discarded on reset. Falls back to `Eager` when the host
+    /// cannot create a sealed memfd.
+    HostCow,
+}
+
 pub(super) struct Image {
     template: ReadonlySharedMemory,
+    /// Sealed baseline behind `template` under [`Privatization::HostCow`].
+    baseline: Option<std::fs::File>,
     segments: Vec<(Range<usize>, BasicMapping)>,
     base: u64,
     pub(super) entry: u64,
@@ -29,6 +43,7 @@ impl Image {
     pub(super) fn load(
         bytes: Vec<u8>,
         config: crate::sandbox::SandboxConfiguration,
+        mode: Privatization,
     ) -> Result<Self> {
         use goblin::elf::header::{
             EI_CLASS, EI_DATA, ELFCLASS64, ELFDATA2LSB, EM_X86_64, ET_DYN, ET_EXEC,
@@ -97,9 +112,22 @@ impl Image {
             })
             .ok_or_else(|| new_error!("SMP ELF entry is outside executable pages"))?;
         let entry = base + entry_offset as u64;
-        let mut template = ExclusiveSharedMemory::new(len)?;
-        elf.load_at(base, template.as_mut_slice())?;
-        let template = template.freeze(len)?;
+        let mut staged = ExclusiveSharedMemory::new(len)?;
+        elf.load_at(base, staged.as_mut_slice())?;
+        let sealed = match mode {
+            Privatization::Eager => None,
+            Privatization::HostCow => match ReadonlySharedMemory::sealed(staged.as_slice()) {
+                Ok(sealed) => Some(sealed),
+                Err(e) => {
+                    log::warn!("SMP host copy-on-write unavailable, copying eagerly: {e}");
+                    None
+                }
+            },
+        };
+        let (template, baseline) = match sealed {
+            Some((template, file)) => (template, Some(file)),
+            None => (staged.freeze(len)?, None),
+        };
         let pt = GuestPageTableBuffer::new(layout.get_pt_base_gpa() as usize);
         for (r, perms) in &segments {
             let mapping = Mapping {
@@ -128,6 +156,7 @@ impl Image {
         layout.ensure_page_tables_fit(tables.len())?;
         Ok(Self {
             template,
+            baseline,
             segments,
             base,
             entry,
@@ -232,7 +261,13 @@ impl Image {
     }
 
     /// Consuming the partition keeps partial slot registration private on error.
-    pub(super) fn attach(&self, mut partition: Partition) -> Result<Partition> {
+    /// A `HostCow` backing from an earlier partition of this image is reset
+    /// and reused. Its partition must be gone.
+    pub(super) fn attach(
+        &self,
+        mut partition: Partition,
+        reuse: Option<Backing>,
+    ) -> Result<Partition> {
         if partition.image.is_some()
             || partition.scratch.mem_size() != self.layout.get_scratch_size()
             || partition.count != self.layout.get_transport_arena().num_vcpus()
@@ -241,21 +276,51 @@ impl Image {
         {
             return Err(new_error!("incompatible SMP partition for ELF image"));
         }
-        let backing = partition.image.insert((self.template.clone(), Vec::new()));
+        let writable = || self.segments.iter().filter(|(_, perms)| perms.writable);
+        let backing = match (&self.baseline, reuse) {
+            (None, _) => Backing {
+                template: self.template.clone(),
+                writable: Writable::Eager(Vec::new()),
+            },
+            (Some(_), Some(mut old)) if old.template.base_addr() == self.template.base_addr() => {
+                old.reset()?;
+                old
+            }
+            (Some(file), _) => Backing {
+                template: self.template.clone(),
+                writable: Writable::HostCow {
+                    views: writable()
+                        .map(|(r, _)| PrivateFileView::new(file, r.start, r.len()))
+                        .collect::<std::result::Result<_, _>>()?,
+                    dirty: vec![0; self.template.mem_size().div_ceil(PAGE_SIZE * 64)],
+                },
+            },
+        };
+        let backing = partition.image.insert(backing);
+        let mut private = 0;
         for (i, (r, perms)) in self.segments.iter().enumerate() {
-            let addr = if perms.writable {
-                let mut private = ExclusiveSharedMemory::new(r.len())?;
-                private.copy_from_slice(&self.template.as_slice()[r.clone()], 0)?;
-                let (_, guest) = private.build();
-                let addr = guest.base_addr();
-                backing.1.push(guest);
-                addr
-            } else {
-                backing.0.base_addr() + r.start
+            let (addr, flags) = match (&mut backing.writable, perms.writable) {
+                (_, false) => (backing.template.base_addr() + r.start, KVM_MEM_READONLY),
+                (Writable::Eager(copies), true) => {
+                    let mut copy = ExclusiveSharedMemory::new(r.len())?;
+                    copy.copy_from_slice(&self.template.as_slice()[r.clone()], 0)?;
+                    let (_, guest) = copy.build();
+                    let addr = guest.base_addr();
+                    copies.push(guest);
+                    (addr, 0)
+                }
+                (Writable::HostCow { views, .. }, true) => {
+                    let view = &views[private];
+                    private += 1;
+                    if view.mem_size() != r.len() {
+                        return Err(new_error!("SMP image backing does not match its segments"));
+                    }
+                    (view.base_addr(), KVM_MEM_LOG_DIRTY_PAGES)
+                }
             };
             let slot = kvm_userspace_memory_region {
                 slot: u32::try_from(i + 1)?,
-                flags: if perms.writable { 0 } else { KVM_MEM_READONLY },
+                flags,
                 guest_phys_addr: (self.layout.get_guest_code_gpa() + r.start) as u64,
                 memory_size: r.len() as u64,
                 userspace_addr: addr as u64,
@@ -266,6 +331,111 @@ impl Image {
         }
         Ok(partition)
     }
+
+    /// Writable segments as `(slot, image range)`.
+    fn writable_slots(&self) -> impl Iterator<Item = (u32, &Range<usize>)> {
+        self.segments
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, perms))| perms.writable)
+            .map(|(i, (r, _))| (i as u32 + 1, r))
+    }
+
+    #[cfg(test)]
+    pub(super) fn baseline(&self) -> Option<&std::fs::File> {
+        self.baseline.as_ref()
+    }
 }
 
-pub(super) type Backing = (ReadonlySharedMemory, Vec<GuestSharedMemory>);
+/// Memory behind one partition's image slots. The partition's VM must
+/// drop first.
+pub(super) struct Backing {
+    template: ReadonlySharedMemory,
+    writable: Writable,
+}
+
+enum Writable {
+    Eager(Vec<GuestSharedMemory>),
+    HostCow {
+        /// One view per writable segment, in segment order.
+        views: Vec<PrivateFileView>,
+        /// Image pages written since the last reset, one bit per page.
+        dirty: Vec<u64>,
+    },
+}
+
+impl Backing {
+    /// Return every writable page to baseline bytes. The caller must hold
+    /// the only reference to the backing, so no vCPU or callback can touch it.
+    fn reset(&mut self) -> Result<()> {
+        let Writable::HostCow { views, dirty } = &mut self.writable else {
+            return Err(new_error!("eager SMP image backing cannot be reset"));
+        };
+        for view in views {
+            view.discard()?;
+        }
+        dirty.fill(0);
+        Ok(())
+    }
+
+    /// Private views as `(image offset, bytes)`.
+    ///
+    /// # Safety
+    ///
+    /// No vCPU may run while the slices live.
+    #[cfg(test)]
+    pub(super) unsafe fn views<'a>(&'a self, image: &'a Image) -> Vec<(usize, &'a [u8])> {
+        let Writable::HostCow { views, .. } = &self.writable else {
+            return Vec::new();
+        };
+        image
+            .writable_slots()
+            .zip(views)
+            // SAFETY: The caller keeps vCPUs out.
+            .map(|((_, r), view)| (r.start, unsafe { view.as_slice() }))
+            .collect()
+    }
+}
+
+impl Partition {
+    /// Image pages written since the backing was last reset, as page indices.
+    /// Valid only between runs. KVM logs every guest write. The host never
+    /// writes the private views, so the log is exact. A host writer would
+    /// have to record its pages in the same bitmap.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn dirty_pages(&mut self, image: &Image) -> Result<Vec<usize>> {
+        let Some(Backing {
+            writable: Writable::HostCow { dirty, .. },
+            ..
+        }) = &mut self.image
+        else {
+            return Err(new_error!("SMP image backing has no dirty log"));
+        };
+        for (slot, r) in image.writable_slots() {
+            // Without manual protection, KVM clears the log as it reads it.
+            let log = self
+                .vm
+                .get_dirty_log(slot, r.len())
+                .map_err(|e| new_error!("read SMP dirty log for slot {slot}: {e}"))?;
+            let first = r.start / PAGE_SIZE;
+            for (word, bits) in log.into_iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let page = first + word * 64 + bits.trailing_zeros() as usize;
+                    dirty[page / 64] |= 1 << (page % 64);
+                    bits &= bits - 1;
+                }
+            }
+        }
+        Ok((0..dirty.len() * 64)
+            .filter(|page| dirty[page / 64] & (1 << (page % 64)) != 0)
+            .collect())
+    }
+
+    /// Close the VM and keep its image memory.
+    pub(super) fn into_backing(self) -> Option<Backing> {
+        let Self { vm, image, .. } = self;
+        drop(vm);
+        image
+    }
+}

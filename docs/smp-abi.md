@@ -43,6 +43,26 @@ and the default reset and retry policies. Debuggers, custom MSRs, log
 level overrides, core dumps, snapshots and restore are unsupported.
 The configured kick signal must be unblocked on worker threads.
 
+### Image memory
+
+The guest maps every ELF segment as ordinary memory. The guest page
+tables hold no copy-on-write state. The host loads the image once into
+a sealed memfd. Read-only and executable segments are read-only
+memslots. Each writable segment is a private file mapping, so the
+first guest write to a page copies it in the host. Writable memslots
+log dirty pages.
+
+A new boot drops every vCPU, then the VM, then discards the private
+pages with `MADV_DONTNEED`. The mappings are reused in the new VM. The
+VM is not reused because that needs LAPIC and vCPU reset. Discard
+never runs while a vCPU or callback can touch memory. The host never
+writes these mappings, so the KVM dirty log is the exact set of written
+pages. A future host writer must record its own pages.
+
+This backing is specific to Linux KVM. If the host cannot create a
+sealed memfd, each boot copies the writable segments instead. Other
+backends must verify their own memory contract before using it.
+
 ### Scratch metadata
 
 The 8-byte slot at scratch-top offset 0x70, formerly padding, is

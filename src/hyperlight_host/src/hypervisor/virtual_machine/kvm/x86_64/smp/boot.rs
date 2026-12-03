@@ -12,7 +12,7 @@ use hyperlight_common::outb::{OutBAction, VmAction};
 use kvm_bindings::kvm_regs;
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd};
 
-use super::image::Image;
+use super::image::{Image, Privatization};
 use super::{Cpu, Partition, Worker};
 use crate::hypervisor::epoch::ParkExit;
 use crate::hypervisor::{InterruptHandle, InterruptHandleInternal, InterruptHandleStateMachine};
@@ -252,7 +252,12 @@ impl Boot<'_> {
 impl Image {
     /// Boot one fresh private partition. All worker threads join before the
     /// scratch reservation or any writable ELF backing is released.
-    fn prepare(&self, kvm: &Kvm, cfg: &SandboxConfiguration) -> Result<Machine> {
+    fn prepare(
+        &self,
+        kvm: &Kvm,
+        cfg: &SandboxConfiguration,
+        reuse: Option<super::image::Backing>,
+    ) -> Result<Machine> {
         let size = self.layout.get_scratch_size();
         let count = self.layout.get_transport_arena().num_vcpus();
         let mut scratch = ExclusiveSharedMemory::new(size)?;
@@ -260,13 +265,12 @@ impl Image {
         let host = scratch.build().0;
         let (queues, h2g, control, mailbox) =
             bind_smp_queues(&self.layout, &host, host.acquire_scratch_lease()?)?;
-        let partition = self.attach(Partition::new(
-            kvm,
-            count,
-            control,
-            scratch_base_gpa(size),
-            cfg,
-        )?)?;
+        let partition = Partition::new(kvm, count, control, scratch_base_gpa(size), cfg)?;
+        #[cfg(test)]
+        let start = Instant::now();
+        let partition = self.attach(partition, reuse)?;
+        #[cfg(test)]
+        RESET.set(RESET.get() + start.elapsed());
         let cpus = queues
             .into_iter()
             .enumerate()
@@ -301,6 +305,17 @@ struct Machine {
     wakes: u8,
     next_cid: u32,
     dispatch: Option<(u64, u64)>,
+}
+
+impl Machine {
+    /// Close every vCPU and the VM, keeping the image memory.
+    fn into_backing(self) -> Option<super::image::Backing> {
+        let Self {
+            cpus, partition, ..
+        } = self;
+        drop(cpus);
+        partition.into_backing()
+    }
 }
 
 #[derive(Debug)]
@@ -563,20 +578,69 @@ impl Machine {
 pub(crate) struct SmpSandbox {
     machine: Option<Machine>,
     kvm: Kvm,
-    image: Image,
+    image: std::sync::Arc<Image>,
     cfg: SandboxConfiguration,
     interrupt: std::sync::Arc<Interrupt>,
 }
 
 impl SmpSandbox {
     pub(crate) fn new(bytes: Vec<u8>, cfg: SandboxConfiguration) -> Result<Self> {
+        Self::with_privatization(bytes, cfg, Privatization::HostCow)
+    }
+
+    pub(super) fn with_privatization(
+        bytes: Vec<u8>,
+        cfg: SandboxConfiguration,
+        mode: Privatization,
+    ) -> Result<Self> {
         Ok(Self {
             machine: None,
-            image: Image::load(bytes, cfg)?,
+            image: std::sync::Arc::new(Image::load(bytes, cfg, mode)?),
             kvm: Kvm::new().map_err(|e| new_error!("open KVM: {e}"))?,
             cfg,
             interrupt: std::sync::Arc::new(Interrupt::new()),
         })
+    }
+
+    /// A second sandbox sharing this one's image and baseline.
+    #[cfg(test)]
+    pub(super) fn sibling(&self) -> Result<Self> {
+        Ok(Self {
+            machine: None,
+            image: self.image.clone(),
+            kvm: Kvm::new().map_err(|e| new_error!("open KVM: {e}"))?,
+            cfg: self.cfg,
+            interrupt: std::sync::Arc::new(Interrupt::new()),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn image(&self) -> &Image {
+        &self.image
+    }
+
+    #[cfg(test)]
+    pub(super) fn dirty_pages(&mut self) -> Result<Vec<usize>> {
+        let machine = self
+            .machine
+            .as_mut()
+            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        machine.partition.dirty_pages(&self.image)
+    }
+
+    /// Private image views as `(image offset, bytes)`.
+    #[cfg(test)]
+    pub(super) fn image_views(&self) -> Vec<(usize, &[u8])> {
+        let Some(backing) = self
+            .machine
+            .as_ref()
+            .and_then(|m| m.partition.image.as_ref())
+        else {
+            return Vec::new();
+        };
+        // SAFETY: `&self` excludes `boot` and `call` for the slices' lifetime,
+        // so no vCPU runs.
+        unsafe { backing.views(&self.image) }
     }
 
     pub(crate) fn interrupt_handle(&self) -> std::sync::Arc<dyn InterruptHandle> {
@@ -600,9 +664,13 @@ impl SmpSandbox {
         registry: &FunctionRegistry,
         deadline: Instant,
     ) -> Result<kvm_regs> {
-        self.machine = None;
+        #[cfg(test)]
+        let start = Instant::now();
+        let reuse = self.machine.take().and_then(Machine::into_backing);
+        #[cfg(test)]
+        RESET.set(start.elapsed());
         let (machine, regs) = self.interrupt.operation(|| {
-            let mut machine = self.image.prepare(&self.kvm, &self.cfg)?;
+            let mut machine = self.image.prepare(&self.kvm, &self.cfg, reuse)?;
             let regs = machine.run(&self.image, &self.kvm, registry, &self.interrupt, deadline)?;
             if machine
                 .mailbox
@@ -673,6 +741,15 @@ impl Drop for SmpSandbox {
     fn drop(&mut self) {
         *self.interrupt.slot.lock() = Slot::Dropped;
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Image reset time of the last `boot` on this thread: VM teardown plus
+    /// image slot setup.
+    pub(super) static RESET: std::cell::Cell<std::time::Duration> = const {
+        std::cell::Cell::new(std::time::Duration::ZERO)
+    };
 }
 
 #[cfg(test)]

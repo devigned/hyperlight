@@ -1801,6 +1801,99 @@ impl SharedMemory for HostSharedMemory {
     }
 }
 
+/// Map `len` bytes of `file` at `offset` between two guard pages.
+#[cfg(unix)]
+fn map_file_range(
+    file: &std::fs::File,
+    offset: usize,
+    len: usize,
+    prot: libc::c_int,
+) -> Result<Arc<HostMapping>> {
+    use std::os::unix::io::AsRawFd;
+
+    use libc::{
+        MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, PROT_NONE, mmap, off_t,
+        size_t,
+    };
+
+    let offset = off_t::try_from(offset).map_err(|_| {
+        SharedMemoryError::MemoryRequest(offset, 0, off_t::MAX as usize, page_size::get())
+    })?;
+    let total_size =
+        len.checked_add(2 * page_size::get())
+            .ok_or(SharedMemoryError::MemoryRequest(
+                len,
+                0,
+                usize::MAX - 2 * page_size::get(),
+                1,
+            ))?;
+
+    let fd = file.as_raw_fd();
+
+    // 1. Reserve the full `[guard][blob][guard]` address range as
+    //    one anonymous `PROT_NONE` mapping. This pins the layout
+    //    and gives us a single RAII owner for the whole region.
+    // SAFETY: anonymous `mmap` with a null address has no
+    // preconditions; the kernel picks the address.
+    let base = unsafe {
+        mmap(
+            null_mut(),
+            total_size as size_t,
+            PROT_NONE,
+            MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE,
+            -1,
+            0 as off_t,
+        )
+    };
+    if base == MAP_FAILED {
+        return Err(SharedMemoryError::MmapFailed(
+            std::io::Error::last_os_error().raw_os_error(),
+        ));
+    }
+    let reservation = Mmap {
+        base,
+        len: total_size,
+    };
+
+    // 2. Overlay the file content on the middle slot with
+    //    `MAP_FIXED`. `MAP_PRIVATE` keeps the mapping detached
+    //    from the underlying file.
+    // SAFETY: `total_size = len + 2 * PAGE_SIZE_USIZE`, so
+    // `base + PAGE_SIZE_USIZE` is in-bounds of the reservation.
+    let usable_ptr = unsafe { (base as *mut u8).add(page_size::get()) };
+    // SAFETY: `usable_ptr..usable_ptr + len` lies entirely within
+    // the reservation owned by `reservation`. `MAP_FIXED`
+    // replaces that sub-range in place; on failure the
+    // surrounding anonymous mapping is unaffected and
+    // `reservation` releases it on drop.
+    let mapped = unsafe {
+        mmap(
+            usable_ptr as *mut c_void,
+            len as size_t,
+            prot,
+            MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE,
+            fd,
+            offset,
+        )
+    };
+    if mapped == MAP_FAILED {
+        return Err(SharedMemoryError::MmapFailed(
+            std::io::Error::last_os_error().raw_os_error(),
+        ));
+    }
+
+    // 3. The first and last pages keep their `PROT_NONE` from the
+    //    anonymous reservation, so no extra `mprotect` is needed.
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    Ok(Arc::new(HostMapping {
+        base: reservation.base as *mut u8,
+        len: total_size,
+        _reservation: reservation,
+        lease: Arc::new(AtomicU8::new(FREE)),
+    }))
+}
+
 /// A ReadonlySharedMemory is a different kind of shared memory,
 /// separate from the exclusive/host/guest lifecycle, used to
 /// represent read-only mappings of snapshot pages into the guest
@@ -1896,97 +1989,15 @@ impl ReadonlySharedMemory {
     /// middle slot.
     #[cfg(unix)]
     fn map_file(file: &std::fs::File, len: usize) -> Result<Arc<HostMapping>> {
-        use std::os::unix::io::AsRawFd;
-
-        #[cfg(mshv3)]
-        use libc::PROT_WRITE;
-        use libc::{
-            MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, PROT_NONE, PROT_READ,
-            mmap, off_t, size_t,
-        };
-
-        let total_size =
-            len.checked_add(2 * page_size::get())
-                .ok_or(SharedMemoryError::MemoryRequest(
-                    len,
-                    0,
-                    usize::MAX - 2 * page_size::get(),
-                    1,
-                ))?;
-
-        let fd = file.as_raw_fd();
-
-        // 1. Reserve the full `[guard][blob][guard]` address range as
-        //    one anonymous `PROT_NONE` mapping. This pins the layout
-        //    and gives us a single RAII owner for the whole region.
-        // SAFETY: anonymous `mmap` with a null address has no
-        // preconditions; the kernel picks the address.
-        let base = unsafe {
-            mmap(
-                null_mut(),
-                total_size as size_t,
-                PROT_NONE,
-                MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE,
-                -1,
-                0 as off_t,
-            )
-        };
-        if base == MAP_FAILED {
-            return Err(SharedMemoryError::MmapFailed(
-                std::io::Error::last_os_error().raw_os_error(),
-            ));
-        }
-        let reservation = Mmap {
-            base,
-            len: total_size,
-        };
-
-        // 2. Overlay the file content on the middle slot with
-        //    `MAP_FIXED`. `MAP_PRIVATE` keeps the mapping detached
-        //    from the underlying file.
-        //
         //    MSHV's map_user_memory requires host-writable pages
         //    (the kernel module calls `pin_user_pages(FOLL_PIN|FOLL_WRITE)`
         //    on the region when it is mapped into the partition).
         //    KVM accepts read-only host pages for read-only guest slots.
         #[cfg(mshv3)]
-        let file_prot = PROT_READ | PROT_WRITE;
+        let file_prot = libc::PROT_READ | libc::PROT_WRITE;
         #[cfg(not(mshv3))]
-        let file_prot = PROT_READ;
-        // SAFETY: `total_size = len + 2 * PAGE_SIZE_USIZE`, so
-        // `base + PAGE_SIZE_USIZE` is in-bounds of the reservation.
-        let usable_ptr = unsafe { (base as *mut u8).add(page_size::get()) };
-        // SAFETY: `usable_ptr..usable_ptr + len` lies entirely within
-        // the reservation owned by `reservation`. `MAP_FIXED`
-        // replaces that sub-range in place; on failure the
-        // surrounding anonymous mapping is unaffected and
-        // `reservation` releases it on drop.
-        let mapped = unsafe {
-            mmap(
-                usable_ptr as *mut c_void,
-                len as size_t,
-                file_prot,
-                MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE,
-                fd,
-                0 as off_t,
-            )
-        };
-        if mapped == MAP_FAILED {
-            return Err(SharedMemoryError::MmapFailed(
-                std::io::Error::last_os_error().raw_os_error(),
-            ));
-        }
-
-        // 3. The first and last pages keep their `PROT_NONE` from the
-        //    anonymous reservation, so no extra `mprotect` is needed.
-
-        #[allow(clippy::arc_with_non_send_sync)]
-        Ok(Arc::new(HostMapping {
-            base: reservation.base as *mut u8,
-            len: total_size,
-            _reservation: reservation,
-            lease: Arc::new(AtomicU8::new(FREE)),
-        }))
+        let file_prot = libc::PROT_READ;
+        map_file_range(file, 0, len, file_prot)
     }
 
     /// Windows: reserve `[guard][blob][guard]` as one
@@ -2132,6 +2143,126 @@ impl SharedMemory for ReadonlySharedMemory {
 impl<S: SharedMemory> PartialEq<S> for ReadonlySharedMemory {
     fn eq(&self, other: &S) -> bool {
         self.raw_ptr() == other.raw_ptr()
+    }
+}
+
+#[cfg(all(kvm, target_arch = "x86_64"))]
+impl ReadonlySharedMemory {
+    /// Store `contents` in a sealed memfd and map it read-only. The seals
+    /// forbid writes, resizing and further sealing, so every private view
+    /// of the returned file faults in exactly these bytes.
+    pub(crate) fn sealed(contents: &[u8]) -> crate::Result<(Self, std::fs::File)> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::FileExt;
+
+        let page = page_size::get();
+        let len = contents.len();
+        if len == 0 || !len.is_multiple_of(page) {
+            return Err(SharedMemoryError::MemoryRequest(len, 0, usize::MAX, page).into());
+        }
+        // SAFETY: The name is NUL-terminated and the flags are valid.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"hyperlight-baseline".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error().into());
+        }
+        // SAFETY: memfd_create returned a fresh descriptor that nothing else owns.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        file.set_len(len as u64)?;
+        // Zero pages stay holes and read back as zero.
+        for (i, chunk) in contents.chunks(page).enumerate() {
+            if chunk.iter().any(|b| *b != 0) {
+                file.write_all_at(chunk, (i * page) as u64)?;
+            }
+        }
+        let seals =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        // SAFETY: The descriptor is a live memfd created with sealing allowed.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+            return Err(Error::last_os_error().into());
+        }
+        // Hosts may add seals such as F_SEAL_EXEC.
+        // SAFETY: The descriptor is a live memfd.
+        let got = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+        if got < 0 {
+            return Err(Error::last_os_error().into());
+        }
+        if got & seals != seals {
+            return Err(Error::other("memfd lacks required seals").into());
+        }
+        // Read-only even when mshv3 is compiled in. Siblings share this mapping.
+        let memory = Self {
+            region: map_file_range(&file, 0, len, libc::PROT_READ)?,
+            guest_mapped_size: len,
+        };
+        sync_instr_cache(&memory, len)?;
+        Ok((memory, file))
+    }
+}
+
+/// Writable copy-on-write view of a file range. The first write to a page
+/// gives this view a private copy. The file never changes.
+#[cfg(all(kvm, target_arch = "x86_64"))]
+#[derive(Debug)]
+pub(crate) struct PrivateFileView(Arc<HostMapping>);
+
+// SAFETY: The view lends no references to its bytes. Only its addresses
+// leave it, and dereferencing them requires `unsafe` code that upholds
+// its own synchronization.
+#[cfg(all(kvm, target_arch = "x86_64"))]
+unsafe impl Send for PrivateFileView {}
+
+#[cfg(all(kvm, target_arch = "x86_64"))]
+impl PrivateFileView {
+    pub(crate) fn new(file: &std::fs::File, offset: usize, len: usize) -> Result<Self> {
+        let page = page_size::get();
+        if len == 0 || !len.is_multiple_of(page) || !offset.is_multiple_of(page) {
+            return Err(SharedMemoryError::MemoryRequest(len, 0, usize::MAX, page));
+        }
+        Ok(Self(map_file_range(
+            file,
+            offset,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+        )?))
+    }
+
+    pub(crate) fn base_addr(&self) -> usize {
+        self.0.ptr() as usize + page_size::get()
+    }
+
+    pub(crate) fn mem_size(&self) -> usize {
+        self.0.size() - 2 * page_size::get()
+    }
+
+    /// Drop private pages so the next access faults in file bytes.
+    /// KVM MMU notifiers zap stage-2 entries for the dropped pages.
+    pub(crate) fn discard(&mut self) -> Result<()> {
+        // SAFETY: The range is this view's own private file mapping.
+        let ret = unsafe {
+            libc::madvise(
+                self.base_addr() as *mut c_void,
+                self.mem_size(),
+                libc::MADV_DONTNEED,
+            )
+        };
+        if ret != 0 {
+            return Err(SharedMemoryError::MadviseFailed(Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    ///
+    /// No vCPU may write the view while the slice lives.
+    #[cfg(test)]
+    pub(crate) unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: The caller excludes concurrent writers. The range is mapped.
+        unsafe { std::slice::from_raw_parts(self.base_addr() as *const u8, self.mem_size()) }
     }
 }
 
