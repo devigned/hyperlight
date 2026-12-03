@@ -224,6 +224,17 @@ fn smp_bootstrap_discards_stale_rings() {
                 Ok(scratch.copy_from_slice(src, offset)?)
             })
             .unwrap();
+        let arena = layout.get_transport_arena();
+        for id in 0..arena.num_vcpus() {
+            let ring = arena.g2h_ring_addr_for(id).unwrap();
+            let start = (ring - scratch_base_gpa(scratch.mem_size())) as usize;
+            let len = layout.get_g2h_queue_dims().ring_len();
+            assert!(
+                scratch.as_slice()[start..start + len]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        }
         let host = scratch.build().0;
         let (g2h, mut h2g, _, _) =
             bind_smp_queues(&layout, &host, host.acquire_scratch_lease().unwrap()).unwrap();
@@ -237,7 +248,6 @@ fn smp_bootstrap_discards_stale_rings() {
         tx.write_all(&[0x5a]).unwrap();
         h2g.complete(rx, tx).unwrap();
         drop(h2g);
-        let arena = layout.get_transport_arena();
         let pool = arena.h2g_pool_addr();
         let offset = (pool - scratch_base_gpa(host.mem_size())) as usize;
         let mut payload = vec![0; layout.get_h2g_queue_dims().pool_len()];

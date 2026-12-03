@@ -694,7 +694,7 @@ mod tests {
             cfg.set_num_vcpus(2).unwrap();
             cfg.set_scratch_size(4 << 20);
             let (mut cpu, registry) = builder.prepare_smp_reference().unwrap();
-            let running = cpu.bsp_in_run();
+            let running = cpu.cpu_in_run(0);
             cpu.boot(&registry, Instant::now() + timeout).unwrap();
             let mut sandbox = crate::Sandbox::from_smp(cpu, Arc::clone(&registry), cfg, timeout);
             let handle = sandbox.interrupt_handle();
@@ -729,6 +729,50 @@ mod tests {
                 Err(crate::HyperlightError::UnrecoverableSandbox)
             ));
         }
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn cancel_during_ap_interrupt_handler() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (bytes, step) = smp_fixture(&[], &["-DHOLD_TEST_ISR".into()]);
+        let (entered, handler) = mpsc::sync_channel(1);
+        let callbacks = AtomicUsize::new(0);
+        let (mut sandbox, registry) = crate::SandboxBuilder::from_bytes(bytes)
+            .num_vcpus(2)
+            .unwrap()
+            .scratch_size(4 << 20)
+            .concurrent_host_function("echo", move |n: u32| {
+                if callbacks.fetch_add(1, Ordering::SeqCst) == 2 {
+                    entered.send(()).unwrap();
+                }
+                Ok(n + 10)
+            })
+            .prepare_smp_reference()
+            .unwrap();
+        let timeout = Duration::from_secs(5);
+        sandbox.boot(&registry, Instant::now() + timeout).unwrap();
+        let handle = sandbox.interrupt_handle();
+        let running = sandbox.cpu_in_run(1);
+        let deadline = Instant::now() + timeout;
+        std::thread::scope(|scope| {
+            let thread = scope.spawn(|| sandbox.call(&step, &registry, deadline));
+            handler.recv_timeout(timeout).unwrap();
+            while !running() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert!(handle.kill());
+            assert!(matches!(
+                thread.join().unwrap(),
+                Err(crate::HyperlightError::ExecutionCanceledByHost())
+            ));
+        });
+        assert!(!sandbox.ready());
+        assert!(!handle.kill());
     }
 
     const BULK_PAGES: usize = 7680;

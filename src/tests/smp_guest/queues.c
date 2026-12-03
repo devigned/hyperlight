@@ -39,7 +39,7 @@ uintptr_t start_block(unsigned id) {
 static unsigned calls;
 extern const unsigned char step_request[], spin_request[], reply2[];
 extern const uint32_t step_len;
-static void echo_at(unsigned id, unsigned slot);
+void echo_at(unsigned id, unsigned slot);
 
 void init_calls(void) {
     uint64_t ring = arena() + ring_stride(0x40);
@@ -91,7 +91,7 @@ void step_call(void) {
     __atomic_store_n(&q->flags, 0x80, __ATOMIC_RELEASE);
 }
 
-static void echo_at(unsigned id, unsigned slot) {
+void echo_at(unsigned id, unsigned slot) {
     uint64_t base = arena();
     uint64_t ring = id ? base + id * ring_stride(0x40) + ring_stride(0x58) : base;
     uint64_t pool = base + align_up(start_offset() + 128 * meta(0x70), 4096);

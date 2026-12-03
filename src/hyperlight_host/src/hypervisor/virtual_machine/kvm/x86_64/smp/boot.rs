@@ -232,9 +232,9 @@ impl Boot<'_> {
                     .get_regs()
                     .map_err(|e| new_error!("read parked registers: {e}"))?;
                 current.rip = ap.resume;
-                current.rsp = ap.regs.rsp;
-                current.rdi = ap.regs.rdi;
-                current.rsi = ap.regs.rsi;
+                current.rsp = ap.stack;
+                current.rdi = u64::from(cpu.id);
+                current.rsi = ap.argument;
                 cpu.fd
                     .set_regs(&current)
                     .map_err(|e| new_error!("set resume registers: {e}"))?;
@@ -290,8 +290,9 @@ impl Image {
 }
 
 struct Ap {
-    regs: kvm_regs,
     resume: u64,
+    stack: u64,
+    argument: u64,
     park: Option<(Option<Instant>, bool)>,
 }
 
@@ -502,8 +503,9 @@ impl Machine {
                             let (regs, gs, resume) = image.ap_registers(id as u8, block)?;
                             cpu.boot_long_mode(kvm, root, regs, gs)?;
                             *ap = Some(Ap {
-                                regs,
                                 resume,
+                                stack: regs.rsp,
+                                argument: regs.rsi,
                                 park: None,
                             });
                         }
@@ -648,12 +650,12 @@ impl SmpSandbox {
     }
 
     #[cfg(test)]
-    pub(super) fn bsp_in_run(&self) -> impl Fn() -> bool + use<> {
+    pub(super) fn cpu_in_run(&self, id: usize) -> impl Fn() -> bool + use<> {
         let interrupt = self.interrupt.clone();
         move || match &*interrupt.slot.lock() {
             Slot::Active(_, kicks) => kicks
                 .upgrade()
-                .is_some_and(|k| k.targets[0].lock().is_some()),
+                .is_some_and(|k| k.targets[id].lock().is_some()),
             _ => false,
         }
     }

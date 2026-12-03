@@ -67,6 +67,9 @@ send_next:
     outl %eax, $108
 
 dispatch:
+#ifdef HOLD_TEST_ISR
+    movl $1, hold_isr(%rip)
+#endif
     mov irq_count(%rip), %r12d
     inc %r12d
     mov $0xf10001, %eax
@@ -106,6 +109,8 @@ ap_entry:
 
 .global _hyperlight_ap_resume
 _hyperlight_ap_resume:
+    mov %cr3, %rax
+    mov %rax, %cr3
     call start_block
     mov -0x1070, %rdx
     shl $6, %rdx
@@ -169,6 +174,17 @@ setup_tables:
 1:  ret
 
 on_ipi:
+#ifdef HOLD_TEST_ISR
+    cmpl $0, hold_isr(%rip)
+    je 2f
+    and $-16, %rsp
+    mov $1, %edi
+    mov $2, %esi
+    call echo_at
+1:  pause
+    jmp 1b
+2:
+#endif
     lock incl irq_count(%rip)
     push %rax
     mov $0xfee000b0, %eax
@@ -181,6 +197,9 @@ on_ipi:
 counter: .long 40
 irq_count: .long 0
 deadlines: .long 0
+#ifdef HOLD_TEST_ISR
+hold_isr: .long 0
+#endif
 .bss
 .balign 16
 stacks: .skip 7 * 4096
