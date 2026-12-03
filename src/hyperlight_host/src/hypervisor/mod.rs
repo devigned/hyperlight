@@ -25,6 +25,11 @@ pub(crate) mod crashdump;
 
 pub(crate) mod hyperlight_vm;
 
+// The KVM worker entry remains disabled until guest-memory access is ordered.
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod epoch;
+
 use std::fmt::Debug;
 #[cfg(any(kvm, mshv3))]
 use std::sync::atomic::{AtomicBool, AtomicU64};

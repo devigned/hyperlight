@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Hyperlight Authors.
+
+//! Single-use admission gate for host vCPU workers.
+
+use std::time::{Duration, Instant};
+
+use parking_lot::{Condvar, Mutex};
+
+use crate::mem::shared_mem::{HostSharedMemory, ScratchLeaseToken, ScratchReservation};
+use crate::{Result, new_error};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Admitted,
+    InRun,
+    InExit,
+}
+
+struct State {
+    closed: bool,
+    workers: Box<[Phase]>,
+}
+
+impl State {
+    fn running(&self) -> u8 {
+        self.workers
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (id, phase)| {
+                if *phase == Phase::InRun {
+                    mask | (1 << id)
+                } else {
+                    mask
+                }
+            })
+    }
+}
+
+pub(crate) struct Epoch {
+    scratch: ScratchReservation,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Epoch {
+    pub(crate) fn new(count: usize, scratch: &HostSharedMemory) -> Result<Self> {
+        if !(2..=8).contains(&count) {
+            return Err(new_error!("SMP epoch requires two through eight vCPUs"));
+        }
+        Ok(Self {
+            scratch: scratch.scratch_reservation(),
+            state: Mutex::new(State {
+                closed: false,
+                workers: vec![Phase::Idle; count].into_boxed_slice(),
+            }),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// The permit owns the worker's lease until the final exit handler returns.
+    pub(crate) fn admit<L>(&self, id: usize, lease: L) -> Result<Worker<'_, L>> {
+        let mut state = self.state.lock();
+        if state.closed || state.workers.get(id) != Some(&Phase::Idle) {
+            return Err(new_error!("vCPU {id} cannot enter this epoch"));
+        }
+        state.workers[id] = Phase::Admitted;
+        Ok(Worker {
+            lease,
+            admission: Admission { epoch: self, id },
+        })
+    }
+
+    /// Close admission before selecting targets. No callback runs under the lock.
+    pub(crate) fn close(&self) -> u8 {
+        let mut state = self.state.lock();
+        state.closed = true;
+        self.changed.notify_all();
+        state.running()
+    }
+
+    /// Retry a nonblocking, vCPU-targeted kick until all runs exit or time expires.
+    /// Exit handlers may still own leases when this returns.
+    pub(crate) fn cancel_runs(
+        &self,
+        deadline: Instant,
+        mut kick: impl FnMut(u8) -> Result<()>,
+    ) -> Result<()> {
+        let mut running = self.close();
+        while running != 0 {
+            if Instant::now() >= deadline {
+                return Err(new_error!(
+                    "SMP cancellation timed out with running mask {running:#x}"
+                ));
+            }
+            kick(running)?;
+            let mut state = self.state.lock();
+            if state.running() == running {
+                self.changed.wait_for(
+                    &mut state,
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(1)),
+                );
+            }
+            running = state.running();
+        }
+        Ok(())
+    }
+
+    /// Return the original mapping's reservation only after every worker
+    /// is idle. A detached chain prevents reuse even after its worker exits.
+    pub(crate) fn drain(&self) -> Result<ScratchLeaseToken> {
+        self.close();
+        let mut state = self.state.lock();
+        self.changed
+            .wait_while(&mut state, |s| s.workers.iter().any(|p| *p != Phase::Idle));
+        Ok(self.scratch.acquire()?)
+    }
+}
+
+struct Admission<'a> {
+    epoch: &'a Epoch,
+    id: usize,
+}
+
+pub(crate) struct Worker<'a, L> {
+    // Rust drops fields in declaration order. Release resources before publishing Idle.
+    lease: L,
+    admission: Admission<'a>,
+}
+
+struct Cycle<'a>(&'a Admission<'a>);
+
+impl Drop for Cycle<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.epoch.state.lock();
+        state.closed |= std::thread::panicking();
+        state.workers[self.0.id] = Phase::Admitted;
+        self.0.epoch.changed.notify_all();
+    }
+}
+
+impl<L> Worker<'_, L> {
+    /// Publish InRun before entry. The backend must keep kicking a selected
+    /// target until it leaves InRun, including the interval before the ioctl.
+    pub(crate) fn cycle<T, R>(
+        &mut self,
+        enter: impl FnOnce() -> T,
+        exit: impl FnOnce(T, &mut L) -> R,
+    ) -> Result<R> {
+        let Admission { epoch, id } = self.admission;
+        let mut state = epoch.state.lock();
+        if state.closed {
+            return Err(new_error!("vCPU {id} belongs to a closed epoch"));
+        }
+        if state.workers[id] != Phase::Admitted {
+            return Err(new_error!("vCPU {id} is not admitted for entry"));
+        }
+        state.workers[id] = Phase::InRun;
+        drop(state);
+        let _cycle = Cycle(&self.admission);
+        let result = enter();
+        epoch.state.lock().workers[id] = Phase::InExit;
+        epoch.changed.notify_all();
+        Ok(exit(result, &mut self.lease))
+    }
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        let mut state = self.epoch.state.lock();
+        state.workers[self.id] = Phase::Idle;
+        self.epoch.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+    use crate::mem::shared_mem::ExclusiveSharedMemory;
+
+    #[test]
+    fn unwind_closes_entry_and_releases_admission() {
+        struct PanickingLease;
+        impl Drop for PanickingLease {
+            fn drop(&mut self) {
+                panic!("lease drop");
+            }
+        }
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let epoch = Epoch::new(2, &host).unwrap();
+        let mut worker = epoch.admit(0, PanickingLease).unwrap();
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                worker.cycle(|| (), |(), _| panic!("callback")).unwrap();
+            }))
+            .is_err()
+        );
+        assert!(epoch.admit(1, ()).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(worker))).is_err());
+        assert!(epoch.drain().unwrap().guards(&host));
+    }
+
+    #[test]
+    fn close_covers_admission_run_and_callback() {
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let epoch = Epoch::new(4, &host).unwrap();
+        let mut admitted = epoch.admit(0, ()).unwrap();
+        let mut running = epoch.admit(1, ()).unwrap();
+        let (lease, released) = mpsc::channel::<()>();
+        let mut callback = epoch.admit(2, lease).unwrap();
+        assert!(epoch.admit(2, ()).is_err());
+        assert!(epoch.admit(4, ()).is_err());
+        let (entered, ready) = mpsc::channel();
+        let (kick, kicked) = mpsc::channel();
+        let (finish, permitted) = mpsc::channel();
+        let (returned, drained) = mpsc::channel();
+        thread::scope(|s| {
+            let in_run = entered.clone();
+            s.spawn(move || {
+                running
+                    .cycle(
+                        || {
+                            in_run.send(()).unwrap();
+                            kicked.recv().unwrap();
+                        },
+                        |(), _| (),
+                    )
+                    .unwrap()
+            });
+            s.spawn(move || {
+                callback
+                    .cycle(
+                        || (),
+                        |(), _| {
+                            entered.send(()).unwrap();
+                            permitted.recv().unwrap();
+                        },
+                    )
+                    .unwrap();
+            });
+            ready.recv().unwrap();
+            ready.recv().unwrap();
+            assert_eq!(epoch.close(), 1 << 1);
+            assert!(
+                admitted
+                    .cycle(|| panic!("closed epoch entered"), |_: (), _| ())
+                    .is_err()
+            );
+            assert!(
+                epoch
+                    .cancel_runs(Instant::now(), |_| panic!("expired deadline"))
+                    .is_err()
+            );
+            assert!(epoch.admit(3, ()).is_err());
+            s.spawn(|| {
+                let _reservation = epoch.drain().unwrap();
+                returned.send(()).unwrap();
+            });
+            drop(admitted);
+            let mut kick = Some(kick);
+            epoch
+                .cancel_runs(Instant::now() + Duration::from_secs(5), |mask| {
+                    assert_eq!(mask, 1 << 1);
+                    if let Some(kick) = kick.take() {
+                        kick.send(()).unwrap();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(matches!(drained.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            finish.send(()).unwrap();
+            drained.recv().unwrap();
+            assert!(matches!(
+                released.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ));
+        });
+    }
+}

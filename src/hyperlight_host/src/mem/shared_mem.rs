@@ -1358,6 +1358,26 @@ unsafe impl Send for HostSharedMemory {}
 #[derive(Debug)]
 pub(crate) struct ScratchLeaseToken(Arc<AtomicU8>);
 
+/// Reservation authority without byte access to the mapping.
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+pub(crate) struct ScratchReservation(Arc<AtomicU8>);
+
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+impl ScratchReservation {
+    pub(crate) fn acquire(&self) -> Result<ScratchLeaseToken> {
+        ScratchLeaseToken::acquire(&self.0)
+    }
+}
+
+impl ScratchLeaseToken {
+    fn acquire(phase: &Arc<AtomicU8>) -> Result<Self> {
+        phase
+            .compare_exchange(FREE, RESERVED, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| SharedMemoryError::ScratchLeaseHeld)?;
+        Ok(Self(phase.clone()))
+    }
+}
+
 const FREE: u8 = 0;
 const RESERVED: u8 = 1;
 const PARTITIONED: u8 = 2;
@@ -1680,11 +1700,12 @@ impl HostSharedMemory {
 impl HostSharedMemory {
     /// Take the single scratch lease of this mapping and all its clones.
     pub(crate) fn acquire_scratch_lease(&self) -> Result<ScratchLeaseToken> {
-        self.region
-            .lease
-            .compare_exchange(FREE, RESERVED, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| SharedMemoryError::ScratchLeaseHeld)?;
-        Ok(ScratchLeaseToken(self.region.lease.clone()))
+        ScratchLeaseToken::acquire(&self.region.lease)
+    }
+
+    #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+    pub(crate) fn scratch_reservation(&self) -> ScratchReservation {
+        ScratchReservation(self.region.lease.clone())
     }
 
     pub(crate) fn zero_in_place(&mut self) -> Result<()> {

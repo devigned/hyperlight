@@ -64,6 +64,12 @@ access. Unrestricted scratch handles cannot access bytes until the
 last window drops. This excludes other host accesses, not guest
 instructions. Binding queues does not start a vCPU.
 
+The host epoch gate closes admission before it selects running vCPUs
+to kick. A callback remains active until it returns, even if all runs
+have stopped. Drain waits for each worker to release its queue, then
+reserves the original scratch mapping. An outstanding payload chain
+prevents that reservation. KVM entry does not use this gate yet.
+
 ### Actions and MMIO
 
 `VmAction` 110 (`StartVcpu`), 111 (`SendIpi`) and 112 (`ParkVcpu`) are
