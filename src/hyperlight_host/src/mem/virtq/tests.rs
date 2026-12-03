@@ -165,22 +165,45 @@ fn smp_queues_copy_from_their_own_pools() {
                 .unwrap();
             producers.push(producer);
         }
-        let (mut g2h, h2g) =
+        let (g2h, h2g) =
             bind_smp_queues(&layout, &scratch, scratch.acquire_scratch_lease().unwrap()).unwrap();
         assert_eq!(g2h.len(), n as usize);
-        let mut copies = Vec::new();
-        for queue in &mut g2h {
-            let (mut recv, reply) = queue.poll(8).unwrap().unwrap();
-            let mut copy = [0; 8];
-            recv.read_exact(&mut copy).unwrap();
-            queue.complete(recv, reply).unwrap();
-            copies.push(copy);
-            let (mut recv, _reply) = queue.poll(8).unwrap().unwrap();
-            assert!(recv.read_exact(&mut copy).is_err());
-        }
-        drop(g2h);
-        assert!(scratch.acquire_scratch_lease().is_err());
-        drop(h2g);
+        let copies = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            let mut releases = Vec::new();
+            let (ready, admitted) = std::sync::mpsc::channel();
+            for mut queue in g2h {
+                let ready = ready.clone();
+                let (release, wait) = std::sync::mpsc::channel();
+                releases.push(release);
+                workers.push(scope.spawn(move || {
+                    let (mut recv, reply) = queue.poll(8).unwrap().unwrap();
+                    let mut copy = [0; 8];
+                    recv.read_exact(&mut copy).unwrap();
+                    ready.send(()).unwrap();
+                    drop(ready);
+                    wait.recv().unwrap();
+                    queue.complete(recv, reply).unwrap();
+                    let (mut recv, _reply) = queue.poll(8).unwrap().unwrap();
+                    assert!(recv.read_exact(&mut [0; 8]).is_err());
+                    copy
+                }));
+            }
+            drop(ready);
+            for _ in 0..n {
+                admitted.recv().unwrap();
+            }
+            drop(h2g);
+            assert!(scratch.acquire_scratch_lease().is_err());
+            assert!(scratch.clone().zero_in_place().is_err());
+            for release in releases {
+                release.send(()).unwrap();
+            }
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
         assert!(scratch.acquire_scratch_lease().is_ok());
         for (id, producer) in producers.iter_mut().enumerate() {
             producer.poll_used().unwrap();
