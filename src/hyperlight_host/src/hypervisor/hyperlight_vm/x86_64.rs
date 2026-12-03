@@ -843,7 +843,7 @@ pub(super) mod debug {
 #[cfg(test)]
 #[allow(clippy::needless_range_loop)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use hyperlight_common::vmem::{self, BasicMapping, Mapping, MappingKind};
     use rand::RngExt;
