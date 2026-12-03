@@ -97,11 +97,14 @@ unsafe impl MemOps for HostMemOps {
 /// Windows are validated once against the scratch bounds and against each
 /// other. Each window is handed out as a [`SubSliceMemOps`], which only
 /// copies bytes and never exposes a borrowed slice.
-#[derive(Clone)]
+///
+/// Each window is issued once, so one vCPU owns every handle to it. Clones of
+/// a handle (needed by the virtq consumer) stay with that owner.
 #[allow(dead_code)] // Consumed by per-vCPU transports once secondary vCPUs exist.
 pub(crate) struct EpochScratchLease {
     mem: HostMemOps,
     windows: Vec<Range<u64>>,
+    issued: Vec<bool>,
 }
 
 #[allow(dead_code)]
@@ -125,7 +128,12 @@ impl EpochScratchLease {
         if sorted.windows(2).any(|p| p[0].end > p[1].start) {
             return Err(new_error!("lease windows overlap"));
         }
-        Ok(Self { mem, windows })
+        let issued = vec![false; windows.len()];
+        Ok(Self {
+            mem,
+            windows,
+            issued,
+        })
     }
 
     /// Number of leased windows.
@@ -133,12 +141,19 @@ impl EpochScratchLease {
         self.windows.len()
     }
 
-    /// Memory accessor confined to the window of `vcpu`.
-    pub(crate) fn for_vcpu(&self, vcpu: usize) -> Result<SubSliceMemOps> {
+    /// Memory accessor confined to the window of `vcpu`. Fails if already issued.
+    pub(crate) fn for_vcpu(&mut self, vcpu: usize) -> Result<SubSliceMemOps> {
         let window = self
             .windows
             .get(vcpu)
             .ok_or_else(|| new_error!("no lease window for vcpu {vcpu}"))?;
+        let issued = self
+            .issued
+            .get_mut(vcpu)
+            .ok_or_else(|| new_error!("no lease window for vcpu {vcpu}"))?;
+        if std::mem::replace(issued, true) {
+            return Err(new_error!("lease window for vcpu {vcpu} already issued"));
+        }
         Ok(SubSliceMemOps {
             mem: self.mem.clone(),
             window: window.clone(),
@@ -365,9 +380,10 @@ mod tests {
     #[test]
     fn lease_confines_each_vcpu_to_its_window() {
         let base = scratch_base_gva(SCRATCH_SIZE);
-        let l = lease(vec![base..base + 16, base + 16..base + 32]).unwrap();
+        let mut l = lease(vec![base..base + 16, base + 16..base + 32]).unwrap();
         assert_eq!(l.len(), 2);
         let (a, b) = (l.for_vcpu(0).unwrap(), l.for_vcpu(1).unwrap());
+        assert!(l.for_vcpu(0).is_err());
         assert!(l.for_vcpu(2).is_err());
 
         a.write(base + 14, &[1, 2]).unwrap();
