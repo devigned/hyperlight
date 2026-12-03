@@ -682,8 +682,7 @@ impl SmpSandbox {
         )?);
         Ok(ReferenceSnapshot { image, state })
     }
-    /// Recreate the fixed-root reference without executing its boot entry.
-    /// Only accepts state captured directly from this stopped machine.
+    /// Return a checkpoint with the live sandbox bound to its rebuilt roots.
     #[cfg(test)]
     pub(super) fn capture_reference(&mut self, size: usize) -> Result<ReferenceSnapshot> {
         self.capture_reference_with_roots(size, None)
@@ -691,6 +690,17 @@ impl SmpSandbox {
 
     #[cfg(test)]
     pub(super) fn capture_reference_with_roots(
+        &mut self,
+        size: usize,
+        finder: Option<&crate::sandbox::PtRootFinder>,
+    ) -> Result<ReferenceSnapshot> {
+        let snapshot = self.take_checkpoint(size, finder)?;
+        self.restore_reference(&snapshot)?;
+        Ok(snapshot)
+    }
+
+    #[cfg(test)]
+    fn take_checkpoint(
         &mut self,
         size: usize,
         finder: Option<&crate::sandbox::PtRootFinder>,

@@ -760,7 +760,6 @@ mod tests {
         sandbox.wait_for_park = true;
         sandbox.boot(&registry, Instant::now() + timeout).unwrap();
         let saved = persisted_checkpoint(&mut sandbox, 4 << 20);
-        sandbox.restore_reference(&saved).unwrap();
         let handle = sandbox.interrupt_handle();
         let running = sandbox.cpu_in_run(1);
         let deadline = Instant::now() + timeout;
@@ -967,6 +966,15 @@ mod tests {
                 let saved = sandbox
                     .capture_reference_with_roots(8 << 20, Some(&finder))
                     .unwrap();
+                assert_eq!(
+                    sandbox
+                        .call(&step, &registry, deadline())
+                        .unwrap()
+                        .into_inner()
+                        .unwrap(),
+                    ReturnValue::UInt(18)
+                );
+                assert_eq!(callbacks.load(Ordering::Relaxed), 6);
                 let pin = saved.save(&path).unwrap();
                 let saved = sandbox.load_reference(&path, pin).unwrap();
                 sandbox.restore_reference(&saved).unwrap();
@@ -978,7 +986,7 @@ mod tests {
             );
             assert_eq!(
                 callbacks.load(Ordering::Relaxed),
-                2 + generation as usize * 2
+                if generation == 1 { 4 } else { 8 }
             );
         }
         assert!(matches!(
