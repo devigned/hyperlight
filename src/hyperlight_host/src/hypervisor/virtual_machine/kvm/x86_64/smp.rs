@@ -1078,13 +1078,14 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checkpoint");
-        let pin = source
-            .capture_reference(4 << 20)
-            .unwrap()
-            .save(&path)
-            .unwrap();
+        let checkpoint = source.capture_reference(4 << 20).unwrap();
         let (other, _) = smp_fixture(&[("identity.S", ".section .rodata\n.byte 42\n")], &flags);
-        let destination = bulk_sandbox(&other, image::Privatization::HostCow);
+        let mut destination = bulk_sandbox(&other, image::Privatization::HostCow);
+        assert!(matches!(
+            destination.restore_reference(&checkpoint),
+            Err(crate::HyperlightError::InvalidSmpSnapshot { .. })
+        ));
+        let pin = checkpoint.save(&path).unwrap();
         assert!(matches!(
             destination.load_reference(&path, pin),
             Err(crate::HyperlightError::InvalidSmpSnapshot { .. })

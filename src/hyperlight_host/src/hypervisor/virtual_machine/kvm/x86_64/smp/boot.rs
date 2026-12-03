@@ -612,6 +612,7 @@ pub(crate) struct SmpSandbox {
 
 #[cfg(test)]
 pub(super) struct ReferenceSnapshot {
+    origin: std::sync::Weak<Image>,
     image: std::sync::Arc<Image>,
     state: crate::sandbox::snapshot::smp::PartitionConfig,
 }
@@ -680,7 +681,11 @@ impl SmpSandbox {
             cfg.scratch_size,
             state.root_count,
         )?);
-        Ok(ReferenceSnapshot { image, state })
+        Ok(ReferenceSnapshot {
+            origin: std::sync::Arc::downgrade(original),
+            image,
+            state,
+        })
     }
     /// Return a checkpoint with the live sandbox bound to its rebuilt roots.
     #[cfg(test)]
@@ -755,7 +760,12 @@ impl SmpSandbox {
                 reason: "unaccounted scratch root",
             });
         }
-        Ok(ReferenceSnapshot { image, state })
+        let original = self.fresh.as_ref().map_or(&self.image, |(image, _)| image);
+        Ok(ReferenceSnapshot {
+            origin: std::sync::Arc::downgrade(original),
+            image,
+            state,
+        })
     }
 
     #[cfg(test)]
@@ -766,7 +776,14 @@ impl SmpSandbox {
         use crate::hypervisor::regs::MSR_TSC;
         use crate::mem::virtq::VirtqSnapshot;
         use crate::sandbox::snapshot::smp::VcpuConfig;
-        let ReferenceSnapshot { image, state } = snapshot;
+        self.check_guest_resume()?;
+        let original = self.fresh.as_ref().map_or(&self.image, |(image, _)| image);
+        if !snapshot.origin.ptr_eq(&std::sync::Arc::downgrade(original)) {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "checkpoint was not validated for this image",
+            });
+        }
+        let ReferenceSnapshot { image, state, .. } = snapshot;
         let generation = self.generation.max(state.generation).checked_add(1).ok_or(
             crate::HyperlightError::InvalidSmpSnapshot {
                 reason: "snapshot generation exhausted",
