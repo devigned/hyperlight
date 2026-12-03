@@ -134,8 +134,9 @@ impl SandboxMemoryLayout {
             .ok_or(MemoryRequestTooSmall(scratch_size, usize::MAX))?;
         let h2g_dims = QueueDims::new(h2g_queue_size, h2g_pool_pages)
             .ok_or(MemoryRequestTooSmall(scratch_size, usize::MAX))?;
-        let transport_arena = Self::transport_arena_for(g2h_dims, h2g_dims)
-            .ok_or(MemoryRequestTooSmall(scratch_size, usize::MAX))?;
+        let transport_arena =
+            Self::transport_arena_for(cfg.get_num_vcpus() as usize, g2h_dims, h2g_dims)
+                .ok_or(MemoryRequestTooSmall(scratch_size, usize::MAX))?;
         let min_scratch_size = Self::min_scratch_for(&transport_arena);
         if scratch_size < min_scratch_size {
             return Err(MemoryRequestTooSmall(
@@ -181,10 +182,10 @@ impl SandboxMemoryLayout {
 
     /// The transport arena sits below the reserved top pages, at an
     /// address that does not depend on the scratch size.
-    fn transport_arena_for(g2h: QueueDims, h2g: QueueDims) -> Option<TransportArena> {
-        let len = TransportArena::new(0, g2h, h2g)?.size() as u64;
+    fn transport_arena_for(vcpus: usize, g2h: QueueDims, h2g: QueueDims) -> Option<TransportArena> {
+        let len = TransportArena::new_smp(0, vcpus, g2h, h2g)?.size() as u64;
         let base = hyperlight_common::layout::scratch_transport_end_gpa().checked_sub(len)?;
-        TransportArena::new(base, g2h, h2g)
+        TransportArena::new_smp(base, vcpus, g2h, h2g)
     }
 
     /// This layout with another scratch size. Room for the page tables is
@@ -524,6 +525,29 @@ mod tests {
 
             let layout = SandboxMemoryLayout::new(cfg, 4096);
             assert!(matches!(layout, Err(MemoryRequestTooSmall(_, usize::MAX))));
+        }
+    }
+
+    #[test]
+    fn smp_scratch_accounts_for_each_g2h_pool() {
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_g2h_pool_pages(36);
+        cfg.set_scratch_size(4 << 20);
+        let one = SandboxMemoryLayout::new(cfg, PAGE_SIZE).unwrap();
+        for n in 2..=8 {
+            cfg.set_num_vcpus(n).unwrap();
+            let layout = SandboxMemoryLayout::new(cfg, PAGE_SIZE).unwrap();
+            assert!(layout.min_scratch() >= one.min_scratch() + (n as usize - 1) * 36 * PAGE_SIZE);
+            assert_eq!(
+                layout.transport_arena.end_addr(),
+                one.transport_arena.end_addr()
+            );
+            let mut short = cfg;
+            short.set_scratch_size(layout.min_scratch() - PAGE_SIZE);
+            assert!(matches!(
+                SandboxMemoryLayout::new(short, PAGE_SIZE),
+                Err(MemoryRequestTooSmall(..))
+            ));
         }
     }
 

@@ -19,11 +19,12 @@ mod mem;
 pub(crate) mod tests;
 
 pub(crate) use codec::{RecvMessage, try_write_response};
+use hyperlight_common::layout::{QueueDims, scratch_base_gpa, scratch_base_gva};
 use hyperlight_common::transport::MailboxValue;
 use hyperlight_common::virtq::{
     BootstrapInfo, Layout as VirtqLayout, Notifier, QueueStats, VirtqConsumer, h2g_pool_layout,
 };
-use mem::{EpochScratchLease, HostMemOps, ImageMem, SubSliceMemOps};
+use mem::{EpochScratchLease, ImageMem, SubSliceMemOps};
 
 use super::layout::SandboxMemoryLayout;
 use super::shared_mem::{HostSharedMemory, ScratchLeaseToken, SharedMemory};
@@ -34,8 +35,8 @@ use crate::{Result, new_error};
 /// Confined to the scratch lease of vCPU 0.
 pub(crate) type G2hConsumer = VirtqConsumer<SubSliceMemOps, HostNotifier>;
 
-/// Host-side H2G virtqueue consumer.
-pub(crate) type H2gConsumer = VirtqConsumer<HostMemOps, HostNotifier>;
+/// H2G consumer owned by the BSP under the same reservation as G2H.
+pub(crate) type H2gConsumer = VirtqConsumer<SubSliceMemOps, HostNotifier>;
 
 /// No-op notifier because the host completes work during the current VM exit.
 #[derive(Clone, Copy)]
@@ -63,26 +64,97 @@ pub(crate) fn create_consumers_with(
     scratch_mem: &HostSharedMemory,
     token: ScratchLeaseToken,
 ) -> Result<(G2hConsumer, H2gConsumer)> {
-    let g2h_mem = lease_g2h(scratch_mem, token)?;
     let (g2h_layout, h2g_layout) = ring_layouts(layout)?;
-    let mem = HostMemOps::new(scratch_mem);
-
-    let g2h = VirtqConsumer::new(g2h_layout, g2h_mem, HostNotifier);
+    let mem = lease_bsp_scratch(scratch_mem, token)?;
+    let g2h = VirtqConsumer::new(g2h_layout, mem.clone(), HostNotifier);
     let h2g = VirtqConsumer::new(h2g_layout, mem, HostNotifier);
 
     Ok((g2h, h2g))
 }
 
-/// Lease all of scratch to vCPU 0 and issue its G2H accessor.
+/// Lease all of scratch to the single-vCPU transport.
 ///
 /// Guest descriptors may name any scratch address as payload, so the single
 /// vCPU's window is the whole of scratch. Narrower per-vCPU windows need the
 /// multi-vCPU payload rules. The lease lives as long as the accessor and its
 /// clones.
-fn lease_g2h(scratch_mem: &HostSharedMemory, token: ScratchLeaseToken) -> Result<SubSliceMemOps> {
+fn lease_bsp_scratch(
+    scratch_mem: &HostSharedMemory,
+    token: ScratchLeaseToken,
+) -> Result<SubSliceMemOps> {
     let base = hyperlight_common::layout::scratch_base_gva(scratch_mem.mem_size());
     let window = base..base + scratch_mem.mem_size() as u64;
-    EpochScratchLease::with_token(scratch_mem, vec![vec![window]], token)?.for_vcpu(0)
+    EpochScratchLease::with_token(scratch_mem, vec![window], token)?.take_window(0)
+}
+
+/// Bind N G2H queues and one BSP H2G queue. Descriptors name pool bytes only.
+pub(crate) fn bind_smp_queues(
+    layout: &SandboxMemoryLayout,
+    scratch: &HostSharedMemory,
+    token: ScratchLeaseToken,
+) -> Result<(Vec<G2hConsumer>, H2gConsumer)> {
+    let arena = layout.get_transport_arena();
+    let n = arena.num_vcpus();
+    let size = scratch.mem_size();
+    if !(2..=8).contains(&n) || size != layout.get_scratch_size() {
+        return Err(new_error!("invalid SMP queue count or scratch size"));
+    }
+
+    let mut windows = Vec::with_capacity(2 * (n + 1));
+    let mut rings = Vec::with_capacity(n + 1);
+    let gva = |gpa: u64| {
+        gpa.checked_sub(scratch_base_gpa(size))
+            .and_then(|offset| scratch_base_gva(size).checked_add(offset))
+            .ok_or_else(|| new_error!("queue address outside scratch"))
+    };
+    let mut add = |ring, pool, dims: QueueDims| -> Result<()> {
+        let ring = gva(ring)?;
+        let pool = gva(pool)?;
+        windows.push(
+            ring..ring
+                .checked_add(dims.ring_len() as u64)
+                .ok_or_else(|| new_error!("ring end overflow"))?,
+        );
+        windows.push(
+            pool..pool
+                .checked_add(dims.pool_len() as u64)
+                .ok_or_else(|| new_error!("pool end overflow"))?,
+        );
+        rings.push((ring, dims));
+        Ok(())
+    };
+    for id in 0..n {
+        let ring = arena
+            .g2h_ring_addr_for(id)
+            .ok_or_else(|| new_error!("missing G2H ring {id}"))?;
+        let pool = arena
+            .g2h_pool_addr_for(id)
+            .ok_or_else(|| new_error!("missing G2H pool {id}"))?;
+        add(ring, pool, layout.get_g2h_queue_dims())?;
+    }
+    add(
+        arena.h2g_ring_addr(),
+        arena.h2g_pool_addr(),
+        layout.get_h2g_queue_dims(),
+    )?;
+
+    let mut lease = EpochScratchLease::with_token(scratch, windows, token)?;
+    let mut queues = Vec::with_capacity(n + 1);
+    for (index, (base, dims)) in rings.into_iter().enumerate() {
+        // SAFETY: The lease covers the aligned arena ring for its full length.
+        let ring = unsafe { VirtqLayout::from_base(base, dims.size()) }
+            .map_err(|error| new_error!("invalid SMP ring: {error}"))?;
+        queues.push(VirtqConsumer::new_split(
+            ring,
+            lease.take_window(2 * index)?,
+            lease.take_window(2 * index + 1)?,
+            HostNotifier,
+        ));
+    }
+    let h2g = queues
+        .pop()
+        .ok_or_else(|| new_error!("missing BSP H2G queue"))?;
+    Ok((queues, h2g))
 }
 
 /// Bootstrap ring images cached outside ordinary snapshot pages.
@@ -147,6 +219,7 @@ impl VirtqSnapshot {
         if !token.guards(scratch_mem) {
             return Err(new_error!("lease token belongs to another mapping"));
         }
+        single_vcpu_layout(layout)?;
         let (g2h_offset, h2g_offset) = ring_offsets(layout);
         let mbx_offset = layout.mbx_scratch_offset();
         let status = MailboxValue::InitComplete.as_bytes();
@@ -161,6 +234,7 @@ impl VirtqSnapshot {
 }
 
 fn ring_layouts(layout: &SandboxMemoryLayout) -> Result<(VirtqLayout, VirtqLayout)> {
+    single_vcpu_layout(layout)?;
     let base = hyperlight_common::layout::scratch_base_gva(layout.get_scratch_size());
     let (g2h_offset, h2g_offset) = ring_offsets(layout);
     let g2h = layout.get_g2h_queue_dims();
@@ -175,6 +249,13 @@ fn ring_layouts(layout: &SandboxMemoryLayout) -> Result<(VirtqLayout, VirtqLayou
     let h2g_layout = unsafe { VirtqLayout::from_base(base + h2g_offset as u64, h2g.size()) }
         .map_err(|error| new_error!("invalid H2G ring layout: {error}"))?;
     Ok((g2h_layout, h2g_layout))
+}
+
+fn single_vcpu_layout(layout: &SandboxMemoryLayout) -> Result<()> {
+    if layout.get_transport_arena().num_vcpus() != 1 {
+        return Err(new_error!("the legacy transport requires one vCPU"));
+    }
+    Ok(())
 }
 
 /// Publish the fixed transport arena GPA in scratch-top metadata.

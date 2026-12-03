@@ -100,28 +100,27 @@ unsafe impl MemOps for HostMemOps {
 /// the same memory until every issued [`SubSliceMemOps`] is dropped. Handles
 /// copy bytes only and never expose a borrowed slice.
 ///
-/// Each vCPU's windows are issued once.
+/// Each window is issued once. The reservation does not serialize its clones.
 pub(crate) struct EpochScratchLease {
     mem: HostMemOps,
-    windows: Vec<Arc<[Range<u64>]>>,
-    issued: Vec<bool>,
+    windows: Vec<Option<Range<u64>>>,
     token: Arc<ScratchLeaseToken>,
 }
 
 impl EpochScratchLease {
-    /// Lease per-vCPU sets of guest virtual address ranges of `scratch`.
+    /// Lease disjoint guest virtual address ranges of `scratch`.
     ///
     /// Fails if a range is empty, leaves scratch, or overlaps another, or if
     /// the scratch is already leased. A failed lease releases its reservation.
     #[cfg(test)]
-    pub(crate) fn new(scratch: &HostSharedMemory, windows: Vec<Vec<Range<u64>>>) -> Result<Self> {
+    pub(crate) fn new(scratch: &HostSharedMemory, windows: Vec<Range<u64>>) -> Result<Self> {
         Self::with_token(scratch, windows, scratch.acquire_scratch_lease()?)
     }
 
     /// Like [`new`](Self::new), taking over a reservation already held on `scratch`.
     pub(crate) fn with_token(
         scratch: &HostSharedMemory,
-        windows: Vec<Vec<Range<u64>>>,
+        windows: Vec<Range<u64>>,
         token: ScratchLeaseToken,
     ) -> Result<Self> {
         if !token.guards(scratch) {
@@ -132,7 +131,7 @@ impl EpochScratchLease {
             .scratch_base_gva
             .checked_add(scratch.mem_size() as u64)
             .ok_or_else(|| new_error!("scratch range overflows"))?;
-        let mut all: Vec<&Range<u64>> = windows.iter().flatten().collect();
+        let mut all: Vec<&Range<u64>> = windows.iter().collect();
         for w in &all {
             if w.start >= w.end || w.start < mem.scratch_base_gva || w.end > scratch_end {
                 return Err(new_error!("lease window {w:#x?} is outside scratch"));
@@ -143,41 +142,36 @@ impl EpochScratchLease {
             return Err(new_error!("lease windows overlap"));
         }
         let token = Arc::new(token);
-        let issued = vec![false; windows.len()];
-        let windows = windows.into_iter().map(Arc::from).collect();
+        let windows = windows.into_iter().map(Some).collect();
         Ok(Self {
             mem,
             windows,
-            issued,
             token,
         })
     }
 
-    /// Memory accessor confined to the windows of `vcpu`. Fails if already issued.
-    pub(crate) fn for_vcpu(&mut self, vcpu: usize) -> Result<SubSliceMemOps> {
-        let windows = self
+    /// Issue the initial handle for this window.
+    pub(crate) fn take_window(&mut self, index: usize) -> Result<SubSliceMemOps> {
+        let window = self
             .windows
-            .get(vcpu)
-            .ok_or_else(|| new_error!("no lease window for vcpu {vcpu}"))?;
-        let issued = &mut self.issued[vcpu];
-        if std::mem::replace(issued, true) {
-            return Err(new_error!("lease window for vcpu {vcpu} already issued"));
-        }
+            .get_mut(index)
+            .and_then(Option::take)
+            .ok_or_else(|| new_error!("unavailable lease window {index}"))?;
         Ok(SubSliceMemOps {
             mem: self.mem.clone(),
-            windows: windows.clone(),
+            window,
             _token: self.token.clone(),
         })
     }
 }
 
-/// [`HostMemOps`] restricted to the leased guest address windows of one vCPU.
+/// [`HostMemOps`] restricted to one leased address range.
 ///
 /// Clones keep the lease alive.
 #[derive(Clone)]
 pub(crate) struct SubSliceMemOps {
     mem: HostMemOps,
-    windows: Arc<[Range<u64>]>,
+    window: Range<u64>,
     _token: Arc<ScratchLeaseToken>,
 }
 
@@ -186,12 +180,12 @@ impl SubSliceMemOps {
         let end = addr
             .checked_add(len as u64)
             .ok_or_else(|| new_error!("access {addr:#x}+{len:#x} overflows"))?;
-        if self.windows.iter().any(|w| addr >= w.start && end <= w.end) {
+        if addr >= self.window.start && end <= self.window.end {
             return Ok(());
         }
         Err(new_error!(
             "access {addr:#x}+{len:#x} is outside the lease {:#x?}",
-            self.windows
+            self.window
         ))
     }
 }
@@ -374,7 +368,7 @@ mod tests {
         ExclusiveSharedMemory::new(SCRATCH_SIZE).unwrap().build().0
     }
 
-    fn lease(windows: Vec<Vec<Range<u64>>>) -> Result<EpochScratchLease> {
+    fn lease(windows: Vec<Range<u64>>) -> Result<EpochScratchLease> {
         EpochScratchLease::new(&scratch(), windows)
     }
 
@@ -382,11 +376,10 @@ mod tests {
     fn lease_rejects_bad_windows() {
         let base = scratch_base_gva(SCRATCH_SIZE);
         let end = base + SCRATCH_SIZE as u64;
-        assert!(lease(vec![vec![base..base + 16], vec![base + 16..base + 32]]).is_ok());
-        assert!(lease(vec![vec![base..base + 17], vec![base + 16..base + 32]]).is_err());
-        assert!(lease(vec![vec![base + 16..base + 32], vec![base..base + 17]]).is_err());
-        assert!(lease(vec![vec![base..base + 16, base + 8..base + 24]]).is_err());
-        let one = |r: Range<u64>| lease(vec![vec![r]]);
+        assert!(lease(vec![base..base + 16, base + 16..base + 32]).is_ok());
+        assert!(lease(vec![base..base + 17, base + 16..base + 32]).is_err());
+        assert!(lease(vec![base + 16..base + 32, base..base + 17]).is_err());
+        let one = |r: Range<u64>| lease(vec![r]);
         assert!(one(base..base).is_err());
         assert!(one(base - 1..base + 8).is_err());
         assert!(one(end - 8..end + 1).is_err());
@@ -396,17 +389,12 @@ mod tests {
     #[test]
     fn lease_confines_each_vcpu_to_its_windows() {
         let base = scratch_base_gva(SCRATCH_SIZE);
-        let mut l = lease(vec![
-            vec![base..base + 16, base + 64..base + 80],
-            vec![base + 16..base + 32],
-        ])
-        .unwrap();
-        let (a, b) = (l.for_vcpu(0).unwrap(), l.for_vcpu(1).unwrap());
-        assert!(l.for_vcpu(0).is_err());
-        assert!(l.for_vcpu(2).is_err());
+        let mut l = lease(vec![base..base + 16, base + 16..base + 32]).unwrap();
+        let (a, b) = (l.take_window(0).unwrap(), l.take_window(1).unwrap());
+        assert!(l.take_window(0).is_err());
+        assert!(l.take_window(2).is_err());
 
         a.write(base + 14, &[1, 2]).unwrap();
-        a.write(base + 64, &[3]).unwrap();
         assert!(a.write(base + 15, &[1, 2]).is_err());
         assert!(a.write(base + 16, &[1]).is_err());
         assert!(a.write(base + 63, &[1, 2]).is_err());
@@ -431,32 +419,29 @@ mod tests {
         let base = scratch_base_gva(SCRATCH_SIZE);
         let scratch = scratch();
         let clone = scratch.clone();
-        let mut first = EpochScratchLease::new(&scratch, vec![vec![base..base + 16]]).unwrap();
-        assert!(EpochScratchLease::new(&clone, vec![vec![base + 32..base + 48]]).is_err());
+        let reserve = |mem: &HostSharedMemory, window| EpochScratchLease::new(mem, vec![window]);
+        let mut first = reserve(&scratch, base..base + 16).unwrap();
+        assert!(reserve(&clone, base + 32..base + 48).is_err());
 
         // A live handle keeps the lease after the lease value is gone.
-        let handle = first.for_vcpu(0).unwrap();
+        let handle = first.take_window(0).unwrap();
         drop(first);
-        assert!(EpochScratchLease::new(&clone, vec![vec![base + 32..base + 48]]).is_err());
+        assert!(reserve(&clone, base + 32..base + 48).is_err());
         let copy = handle.clone();
         drop(handle);
-        assert!(EpochScratchLease::new(&scratch, vec![vec![base + 32..base + 48]]).is_err());
+        assert!(reserve(&scratch, base + 32..base + 48).is_err());
 
         drop(copy);
-        assert!(EpochScratchLease::new(&clone, vec![vec![base + 32..base + 48]]).is_ok());
+        assert!(reserve(&clone, base + 32..base + 48).is_ok());
     }
 
     #[test]
-    fn rebuilt_handle_shares_the_lease() {
-        let base = scratch_base_gva(SCRATCH_SIZE);
-        let mut scratch = scratch();
-        let _held = EpochScratchLease::new(&scratch, vec![vec![base..base + 16]]).unwrap();
-        let spare = ExclusiveSharedMemory::new(SCRATCH_SIZE).unwrap();
-        let original = scratch
-            .with_exclusivity(|excl| std::mem::replace(excl, spare))
-            .unwrap();
-        let (rebuilt, _) = original.build();
-        assert!(EpochScratchLease::new(&rebuilt, vec![vec![base + 32..base + 48]]).is_err());
+    fn lease_token_is_bound_to_its_mapping() {
+        let first = scratch();
+        let second = scratch();
+        let token = first.acquire_scratch_lease().unwrap();
+        assert!(EpochScratchLease::with_token(&second, vec![], token).is_err());
+        assert!(first.acquire_scratch_lease().is_ok());
     }
 
     #[test]

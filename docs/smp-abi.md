@@ -54,11 +54,20 @@ aligned), padded to a page. Pools follow: G2H[0], H2G[0], G2H[1..N].
 It returns `None` for zero or more than 64 vCPUs, unaligned bases, or
 overflow.
 
+The host includes every G2H pool in the minimum scratch size. The
+single-vCPU transport rejects a multi-vCPU arena before writing rings
+or mailbox state. Both BSP queues and their outstanding chains retain
+the scratch reservation. For two through eight vCPUs the host can bind
+one G2H queue per vCPU and one BSP H2G queue. Ring access and payload
+copies use separate windows. Binding queues does not start a vCPU.
+
 ### Actions and MMIO
 
 `VmAction` 110 (`StartVcpu`), 111 (`SendIpi`) and 112 (`ParkVcpu`) are
 reserved. Backends do not handle them; they fail as unknown ports.
-Port 112 is 0x70, the CMOS index port.
+Port 112 is 0x70, the CMOS index port. A single-vCPU KVM guest's OUT
+to that port follows the ordinary unhandled-port path. Do not treat it
+as an AP park outside an admitted SMP epoch.
 
 `MappingKind::Mmio` describes an uncached, non-executable device page
 (x86-64 only). Snapshots never copy it. The xAPIC page at

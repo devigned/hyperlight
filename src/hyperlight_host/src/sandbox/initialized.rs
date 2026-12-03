@@ -2619,7 +2619,7 @@ mod tests {
             .unwrap();
         }
 
-        let _guard = map_mem.lock.try_read().unwrap();
+        let _guard = map_mem.execution_lock().try_read().unwrap();
         let actual: Vec<u8> = sbox
             .call(
                 "ReadMappedBuffer",
@@ -2653,7 +2653,7 @@ mod tests {
             .unwrap();
         }
 
-        let _guard = map_mem.lock.try_read().unwrap();
+        let _guard = map_mem.execution_lock().try_read().unwrap();
 
         // Execute should pass since memory is executable
         let succeed = sbox

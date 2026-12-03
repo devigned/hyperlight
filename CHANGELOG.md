@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 * Add `register_concurrent_host_function` and `SandboxBuilder::concurrent_host_function`. They register `Fn + Send + Sync` host functions that may run in several calls at once. `FnMut` functions stay serialized per function.
 
+### Changed
+* `SharedMemory::with_exclusivity` lends the mapping bytes for the duration of the callback. Use `GuestSharedMemory::execution_lock()` to borrow the guest execution lock.
+
 ## [v0.20.0] - 2026-12-09
 
 ### Added

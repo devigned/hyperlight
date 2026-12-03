@@ -13,10 +13,11 @@ use hyperlight_common::vmem::{BasicMapping, MappingKind};
 use tracing::{Span, instrument};
 
 use super::layout::SandboxMemoryLayout;
-use super::shared_mem::ScratchLeaseToken;
 #[cfg(kvm)]
 use super::shared_mem::SharedMemoryError;
-use super::shared_mem::{ExclusiveSharedMemory, GuestSharedMemory, HostSharedMemory, SharedMemory};
+use super::shared_mem::{
+    ExclusiveSharedMemory, GuestSharedMemory, HostSharedMemory, ScratchLeaseToken, SharedMemory,
+};
 use super::virtq::{self, G2hConsumer, H2gConsumer, VirtqSnapshot};
 use crate::hypervisor::regs::CommonSpecialRegisters;
 use crate::hypervisor::virtual_machine::ScratchReset;
@@ -376,7 +377,7 @@ pub(crate) struct SandboxMemoryManager<S: SharedMemory> {
     /// preserved across the `Initialise` -> `Call` transition so it
     /// can fill `AT_ENTRY` in guest core dumps. 0 if unknown.
     pub(crate) original_entrypoint: u64,
-    /// Per-vCPU transport state, indexed by vCPU. Holds vCPU 0 only.
+    /// Per-vCPU transport state, indexed by host vCPU ID.
     pub(crate) transports: Vec<VcpuTransport>,
     /// Generation counter: how many snapshots have been taken from
     /// this sandbox's execution path from init to here. Incremented
@@ -587,11 +588,9 @@ where
         }
     }
 
-    /// Whether vCPU 0 has a G2H consumer attached.
+    /// Whether any G2H queue still holds the scratch reservation.
     pub(crate) fn has_g2h_consumer(&self) -> bool {
-        self.transports
-            .first()
-            .is_some_and(|t| t.g2h_consumer.is_some())
+        self.transports.iter().any(|t| t.g2h_consumer.is_some())
     }
 }
 
@@ -677,6 +676,13 @@ impl SandboxMemoryManager<ExclusiveSharedMemory> {
 }
 
 impl SandboxMemoryManager<HostSharedMemory> {
+    fn detach_queues(&mut self) {
+        for transport in &mut self.transports {
+            transport.g2h_consumer = None;
+        }
+        self.h2g_consumer = None;
+    }
+
     /// Runs `f` with a view of guest physical memory, including `dynamic`.
     pub(crate) fn with_guest_memory<T>(
         &self,
@@ -718,7 +724,9 @@ impl SandboxMemoryManager<HostSharedMemory> {
     ) -> Result<Snapshot> {
         let target = self.layout.with_scratch_size(scratch_size)?;
         let virtq = match (self.has_g2h_consumer(), self.h2g_consumer.is_some()) {
-            (true, true) => Some(VirtqSnapshot::bootstrap(&target)?),
+            (true, true) if self.transports.iter().all(|t| t.g2h_consumer.is_some()) => {
+                Some(VirtqSnapshot::bootstrap(&target)?)
+            }
             (false, false) => None,
             _ => return Err(new_error!("virtqueue consumer ownership is incomplete")),
         };
@@ -762,6 +770,16 @@ impl SandboxMemoryManager<HostSharedMemory> {
             return Err(new_error!("virtqueue consumers already exist"));
         }
 
+        if self.layout.get_transport_arena().num_vcpus() > 1 {
+            let (g2h, h2g) = virtq::bind_smp_queues(&self.layout, &self.scratch_mem, token)?;
+            self.transports
+                .resize_with(g2h.len(), VcpuTransport::default);
+            for (transport, queue) in self.transports.iter_mut().zip(g2h) {
+                transport.g2h_consumer = Some(queue);
+            }
+            self.h2g_consumer = Some(h2g);
+            return Ok(());
+        }
         let (g2h, h2g) = virtq::create_consumers_with(&self.layout, &self.scratch_mem, token)?;
         self.transport_mut(0)?.g2h_consumer = Some(g2h);
         self.h2g_consumer = Some(h2g);
@@ -1010,10 +1028,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
         SnapshotMemoryBacking<GuestSharedMemory>,
         Option<GuestSharedMemory>,
     )> {
-        // Reserved before any scratch read and held until the new consumers
-        // take it, so no other handle can touch scratch in between.
-        self.transport_mut(0)?.g2h_consumer = None;
-        self.h2g_consumer = None;
+        self.detach_queues();
         let token = self.scratch_mem.acquire_scratch_lease()?;
 
         if snapshot.layout().get_scratch_size() != self.scratch_mem.mem_size() {
@@ -1067,7 +1082,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
         let start = usize::try_from(start - scratch_base)?;
         let end = usize::try_from(end - scratch_base)?;
         self.scratch_mem
-            .with_exclusivity(|scratch| scratch.as_mut_slice()[start..end].fill(0))?;
+            .with_exclusivity(|scratch| scratch[start..end].fill(0))?;
         Ok(())
     }
 
@@ -1081,8 +1096,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
         SnapshotMemoryBacking<GuestSharedMemory>,
         Option<GuestSharedMemory>,
     )> {
-        self.transport_mut(0)?.g2h_consumer = None;
-        self.h2g_consumer = None;
+        self.detach_queues();
         let token = self.scratch_mem.acquire_scratch_lease()?;
         self.restore_snapshot_with(snapshot, reset, token)
     }
@@ -1273,8 +1287,14 @@ impl SandboxMemoryManager<HostSharedMemory> {
         // immediately after the snapshot in the guest PA space.
         let page_tables = self.shared_mem.page_table_bytes();
         let offset = self.layout.get_pt_base_scratch_offset();
-        self.scratch_mem
-            .with_exclusivity(|scratch| scratch.copy_from_slice(page_tables, offset))??;
+        self.scratch_mem.with_exclusivity(|scratch| {
+            let dst = scratch
+                .get_mut(offset..)
+                .and_then(|rest| rest.get_mut(..page_tables.len()))
+                .ok_or_else(|| new_error!("page tables exceed scratch"))?;
+            dst.copy_from_slice(page_tables);
+            Ok::<_, HyperlightError>(())
+        })??;
 
         Ok(())
     }
@@ -1423,7 +1443,7 @@ mod tests {
             NextAction::None,
         );
 
-        mgr.h2g_consumer = Some(case.h2g_consumer());
+        mgr.create_virtq_consumers().unwrap();
         mgr
     }
 
@@ -1498,8 +1518,6 @@ mod tests {
     fn missing_g2h_result_is_fatal() {
         let case = TestCase::new();
         let mut mgr = manager(&case);
-        mgr.transports[0].g2h_consumer = Some(case.g2h_consumer());
-
         let Err(error) = mgr.read_h2g_result_from_g2h(1) else {
             panic!("expected missing G2H result");
         };
@@ -1557,13 +1575,39 @@ mod tests {
     }
 
     #[test]
+    fn detaching_smp_queues_releases_ap_reservations() {
+        let case = TestCase::new();
+        let mut mgr = manager(&case);
+        mgr.detach_queues();
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_scratch_size(4 << 20);
+        cfg.set_num_vcpus(4).unwrap();
+        mgr.layout = SandboxMemoryLayout::new(cfg, PAGE_SIZE).unwrap();
+        mgr.scratch_mem = ExclusiveSharedMemory::new(cfg.get_scratch_size())
+            .unwrap()
+            .build()
+            .0;
+        mgr.transports[0].abort_buffer.push(42);
+        mgr.create_virtq_consumers().unwrap();
+        assert_eq!(mgr.transports[0].abort_buffer, [42]);
+        assert_eq!(mgr.transports.len(), 4);
+        mgr.transports[0].g2h_consumer = None;
+        mgr.h2g_consumer = None;
+        assert!(mgr.has_g2h_consumer());
+        assert!(mgr.scratch_mem.acquire_scratch_lease().is_err());
+        mgr.detach_queues();
+        assert!(!mgr.has_g2h_consumer());
+        assert!(mgr.scratch_mem.acquire_scratch_lease().is_ok());
+    }
+
+    #[test]
     fn vcpu0_transport_holds_the_scratch_lease() {
         let case = TestCase::new();
         let mut mgr = manager(&case);
-        mgr.transports[0].g2h_consumer = Some(case.g2h_consumer());
-
         assert!(virtq::create_consumers(&memory_layout(), &case.scratch).is_err());
         mgr.transports[0].g2h_consumer = None;
+        assert!(virtq::create_consumers(&memory_layout(), &case.scratch).is_err());
+        mgr.h2g_consumer = None;
         assert!(virtq::create_consumers(&memory_layout(), &case.scratch).is_ok());
     }
 
@@ -1571,7 +1615,6 @@ mod tests {
     fn initialization_status_preserves_consumer_cursors() {
         let case = TestCase::new();
         let mut mgr = manager(&case);
-        mgr.transports[0].g2h_consumer = Some(case.g2h_consumer());
         mgr.write_guest_function_call(&h2g_call(0)).unwrap();
 
         let mut producer = RingProducer::new(case.g2h_layout, case.mem.clone());
@@ -1612,8 +1655,7 @@ mod tests {
     fn invalid_initialization_status_is_fatal() {
         for status in [2, 3, 0xa000, u64::MAX - 1, u64::MAX] {
             let queue = TestCase::new();
-            let mut mgr = manager(&queue);
-            mgr.transports[0].g2h_consumer = Some(queue.g2h_consumer());
+            let mgr = manager(&queue);
             let mbx = mgr.layout.mbx_scratch_offset();
             mgr.scratch_mem.write::<u64>(mbx, status).unwrap();
             let error = mgr.require_initialization_complete().unwrap_err();
@@ -1640,7 +1682,6 @@ mod tests {
     fn cloning_preserves_guest_cids_without_consumers() {
         let case = TestCase::new();
         let mut mgr = manager(&case);
-        mgr.transports[0].g2h_consumer = Some(case.g2h_consumer());
         mgr.write_guest_function_call(&h2g_call(0)).unwrap();
 
         let cloned = mgr.clone();
@@ -1656,7 +1697,6 @@ mod tests {
     fn restoring_transport_preserves_guest_cids() {
         let case = TestCase::new();
         let mut mgr = manager(&case);
-        mgr.transports[0].g2h_consumer = Some(case.g2h_consumer());
         let captured = VirtqSnapshot::bootstrap(&mgr.layout).unwrap();
         assert_eq!(mgr.write_guest_function_call(&h2g_call(0)).unwrap(), 1);
 

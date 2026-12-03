@@ -608,15 +608,9 @@ pub trait SharedMemory {
         <HostGuestMemoryRegion as MemoryRegionKind>::add(self.host_region_base(), self.mem_size())
     }
 
-    /// Run some code with exclusive access to the SharedMemory
-    /// underlying this.  If the SharedMemory is not an
-    /// ExclusiveSharedMemory, any concurrent accesses to the relevant
-    /// HostSharedMemory/GuestSharedMemory may make this fail, or be
-    /// made to fail by this, and should be avoided.
-    fn with_exclusivity<T, F: FnOnce(&mut ExclusiveSharedMemory) -> T>(
-        &mut self,
-        f: F,
-    ) -> Result<T>;
+    /// Lend the usable bytes to `f`. Shared handles exclude other accesses
+    /// for the duration of the callback and fail if the mapping is busy.
+    fn with_exclusivity<T, F: FnOnce(&mut [u8]) -> T>(&mut self, f: F) -> Result<T>;
 
     /// Run some code that is allowed to access the contents of the
     /// SharedMemory as if it is a normal slice.  By default, this is
@@ -624,7 +618,7 @@ pub trait SharedMemory {
     /// the correct implementation for a memory that can be mutated,
     /// but a [`ReadonlySharedMemory`], can support this.
     fn with_contents<T, F: FnOnce(&[u8]) -> T>(&mut self, f: F) -> Result<T> {
-        self.with_exclusivity(|m| f(m.as_slice()))
+        self.with_exclusivity(|bytes| f(bytes))
     }
 }
 
@@ -1103,11 +1097,8 @@ impl SharedMemory for ExclusiveSharedMemory {
     fn region(&self) -> &HostMapping {
         &self.region
     }
-    fn with_exclusivity<T, F: FnOnce(&mut ExclusiveSharedMemory) -> T>(
-        &mut self,
-        f: F,
-    ) -> Result<T> {
-        Ok(f(self))
+    fn with_exclusivity<T, F: FnOnce(&mut [u8]) -> T>(&mut self, f: F) -> Result<T> {
+        Ok(f(self.as_mut_slice()))
     }
 }
 
@@ -1132,11 +1123,16 @@ pub struct GuestSharedMemory {
     ///
     /// We cannot enforce this in the type system, because the memory
     /// is mapped in to the VM at VM creation time.
-    pub lock: Arc<RwLock<()>>,
+    lock: Arc<RwLock<()>>,
 }
 unsafe impl Send for GuestSharedMemory {}
 
 impl GuestSharedMemory {
+    /// Hold a read guard during guest execution to exclude slice access.
+    pub fn execution_lock(&self) -> &RwLock<()> {
+        &self.lock
+    }
+
     /// Create a [`super::memory_region::MemoryRegion`] structure
     /// suitable for mapping this region into a VM
     pub(crate) fn mapping_at(
@@ -1173,18 +1169,12 @@ impl SharedMemory for GuestSharedMemory {
     fn region(&self) -> &HostMapping {
         &self.region
     }
-    fn with_exclusivity<T, F: FnOnce(&mut ExclusiveSharedMemory) -> T>(
-        &mut self,
-        f: F,
-    ) -> Result<T> {
-        let guard = self.lock.try_write()?;
-        let mut excl = ExclusiveSharedMemory {
-            region: self.region.clone(),
-        };
-        let ret = f(&mut excl);
-        drop(excl);
-        drop(guard);
-        Ok(ret)
+    fn with_exclusivity<T, F: FnOnce(&mut [u8]) -> T>(&mut self, f: F) -> Result<T> {
+        let _guard = self.lock.try_write()?;
+        // SAFETY: The guard excludes guest execution and all shared accesses.
+        Ok(f(unsafe {
+            std::slice::from_raw_parts_mut(self.base_ptr(), self.mem_size())
+        }))
     }
 }
 
@@ -1605,27 +1595,26 @@ impl HostSharedMemory {
     }
 
     pub(crate) fn zero_in_place(&mut self) -> Result<()> {
-        self.with_exclusivity(|e| e.as_mut_slice().fill(0))
+        self.with_exclusivity(|bytes| bytes.fill(0))
     }
 
     /// `MADV_DONTNEED` keeps the mapping and supplies zeroed pages on next access.
     /// The caller must use KVM, whose MMU notifiers invalidate guest mappings.
     #[cfg(kvm)]
     pub(crate) fn discard_pages(&mut self) -> Result<()> {
-        self.with_exclusivity(|e| {
-            // SAFETY: The write lock covers this private anonymous mapping.
-            let ret = unsafe {
-                libc::madvise(
-                    e.region.ptr() as *mut libc::c_void,
-                    e.region.size(),
-                    libc::MADV_DONTNEED,
-                )
-            };
-            if ret != 0 {
-                return Err(SharedMemoryError::MadviseFailed(Error::last_os_error()));
-            }
-            Ok(())
-        })?
+        let _guard = self.lock.try_write()?;
+        // SAFETY: The write lock covers this private anonymous mapping.
+        let ret = unsafe {
+            libc::madvise(
+                self.region.ptr() as *mut libc::c_void,
+                self.region.size(),
+                libc::MADV_DONTNEED,
+            )
+        };
+        if ret != 0 {
+            return Err(SharedMemoryError::MadviseFailed(Error::last_os_error()));
+        }
+        Ok(())
     }
 }
 
@@ -1633,18 +1622,12 @@ impl SharedMemory for HostSharedMemory {
     fn region(&self) -> &HostMapping {
         &self.region
     }
-    fn with_exclusivity<T, F: FnOnce(&mut ExclusiveSharedMemory) -> T>(
-        &mut self,
-        f: F,
-    ) -> Result<T> {
-        let guard = self.lock.try_write()?;
-        let mut excl = ExclusiveSharedMemory {
-            region: self.region.clone(),
-        };
-        let ret = f(&mut excl);
-        drop(excl);
-        drop(guard);
-        Ok(ret)
+    fn with_exclusivity<T, F: FnOnce(&mut [u8]) -> T>(&mut self, f: F) -> Result<T> {
+        let _guard = self.lock.try_write()?;
+        // SAFETY: The guard excludes guest execution and all shared accesses.
+        Ok(f(unsafe {
+            std::slice::from_raw_parts_mut(self.base_ptr(), self.mem_size())
+        }))
     }
 }
 
@@ -1967,10 +1950,7 @@ impl SharedMemory for ReadonlySharedMemory {
     }
     // There's no way to get exclusive (and therefore writable) access
     // to a ReadonlySharedMemory.
-    fn with_exclusivity<T, F: FnOnce(&mut ExclusiveSharedMemory) -> T>(
-        &mut self,
-        _: F,
-    ) -> Result<T> {
+    fn with_exclusivity<T, F: FnOnce(&mut [u8]) -> T>(&mut self, _: F) -> Result<T> {
         Err(SharedMemoryError::ReadonlySharedMemoryExclusiveRequest)
     }
     // However, just access to the contents as a slice is doable
@@ -2009,9 +1989,7 @@ mod tests {
         hshm.fill(3, 2048, 1024).unwrap();
         hshm.fill(4, 3072, 1024).unwrap();
 
-        let vec = hshm
-            .with_exclusivity(|e| e.copy_all_to_vec().unwrap())
-            .unwrap();
+        let vec = hshm.with_contents(<[u8]>::to_vec).unwrap();
 
         assert!(vec[0..1024].iter().all(|&x| x == 1));
         assert!(vec[1024..2048].iter().all(|&x| x == 2));
@@ -2020,9 +1998,7 @@ mod tests {
 
         hshm.fill(5, 0, mem_size).unwrap();
 
-        let vec2 = hshm
-            .with_exclusivity(|e| e.copy_all_to_vec().unwrap())
-            .unwrap();
+        let vec2 = hshm.with_contents(<[u8]>::to_vec).unwrap();
         assert!(vec2.iter().all(|&x| x == 5));
 
         assert!(hshm.fill(0, 0, mem_size + 1).is_err());
@@ -2089,20 +2065,19 @@ mod tests {
                 for pattern in [0x55, 0xaa] {
                     let memory = ExclusiveSharedMemory::new(size).unwrap();
                     let (mut host, mut guest) = memory.build();
-                    host.with_exclusivity(|e| e.as_mut_slice().fill(pattern))
-                        .unwrap();
+                    host.with_exclusivity(|bytes| bytes.fill(pattern)).unwrap();
                     let base = host.base_addr();
 
                     reset(&mut host).unwrap();
 
                     assert!(
-                        host.with_exclusivity(|e| e.as_slice().iter().all(|&b| b == 0))
+                        host.with_contents(|bytes| bytes.iter().all(|&b| b == 0))
                             .unwrap()
                     );
                     assert_eq!(host.base_addr(), base);
                     assert!(
                         guest
-                            .with_exclusivity(|e| e.as_slice().iter().all(|&b| b == 0))
+                            .with_contents(|bytes| bytes.iter().all(|&b| b == 0))
                             .unwrap()
                     );
                 }
