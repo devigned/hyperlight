@@ -92,7 +92,7 @@ pub(crate) fn bind_smp_queues(
     layout: &SandboxMemoryLayout,
     scratch: &HostSharedMemory,
     token: ScratchLeaseToken,
-) -> Result<(Vec<G2hConsumer>, H2gConsumer)> {
+) -> Result<(Vec<G2hConsumer>, H2gConsumer, HostSharedMemory)> {
     let arena = layout.get_transport_arena();
     let n = arena.num_vcpus();
     let size = scratch.mem_size();
@@ -138,7 +138,12 @@ pub(crate) fn bind_smp_queues(
         layout.get_h2g_queue_dims(),
     )?;
 
-    let mut windows = SubSliceMemOps::partition(scratch, token, windows)?.into_iter();
+    let windows = SubSliceMemOps::partition(scratch, token, windows)?;
+    let run_window = windows
+        .first()
+        .ok_or_else(|| new_error!("missing BSP window"))?
+        .host_window();
+    let mut windows = windows.into_iter();
     let mut queues = Vec::with_capacity(n + 1);
     for (base, dims) in rings {
         // SAFETY: The lease covers the aligned arena ring for its full length.
@@ -158,7 +163,7 @@ pub(crate) fn bind_smp_queues(
     let h2g = queues
         .pop()
         .ok_or_else(|| new_error!("missing BSP H2G queue"))?;
-    Ok((queues, h2g))
+    Ok((queues, h2g, run_window))
 }
 
 /// Bootstrap ring images cached outside ordinary snapshot pages.

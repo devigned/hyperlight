@@ -80,12 +80,14 @@ impl RecvMessage {
 
 /// Append a complete response when it fits the remaining writable space.
 ///
-/// `false` leaves the writable chain unchanged.
-pub(crate) fn try_write_response<M: MemOps>(
+/// The returned permit covers the write and subsequent ring completion.
+pub(crate) fn try_write_response<M: MemOps, G>(
     reply: &mut WritableChain<M>,
     cid: u32,
     result: &FunctionCallResult,
-) -> anyhow::Result<bool> {
+    limit: usize,
+    access: impl FnOnce() -> anyhow::Result<G>,
+) -> anyhow::Result<Option<G>> {
     let mut buffer = Vec::new();
     let mut externals = ExternalValues::new();
 
@@ -93,15 +95,16 @@ pub(crate) fn try_write_response<M: MemOps>(
     let msg = EncodedMessage::new(MsgKind::Response, cid, control, externals)
         .context("Host function response length overflow")?;
 
-    if msg.total_len() > reply.remaining() {
-        return Ok(false);
+    if msg.total_len() > limit.min(reply.remaining()) {
+        return Ok(None);
     }
 
+    let guard = access()?;
     for chunk in msg.chunks() {
         reply.write_all(chunk)?;
     }
 
-    Ok(true)
+    Ok(Some(guard))
 }
 
 /// Allocate zeroed host-owned storage without panicking on reserve failure.
@@ -222,7 +225,11 @@ mod tests {
         let addr = queue.h2g_desc(0).addr;
         let before = queue.h2g_buffer(0, addr);
 
-        assert!(!try_write_response(&mut reply, 7, &result).unwrap());
+        assert!(
+            try_write_response::<_, ()>(&mut reply, 7, &result, usize::MAX, || unreachable!())
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(reply.written(), prefix.len());
         assert_eq!(queue.h2g_buffer(0, addr), before);
 
@@ -250,7 +257,11 @@ mod tests {
         let prefix = vec![0xa5; reply.capacity() - expected.len()];
         reply.write_all(&prefix).unwrap();
 
-        assert!(try_write_response(&mut reply, 7, &result).unwrap());
+        assert!(
+            try_write_response(&mut reply, 7, &result, usize::MAX, || Ok(()))
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(reply.remaining(), 0);
 
         let actual = queue.h2g_buffer(0, queue.h2g_desc(0).addr);

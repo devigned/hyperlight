@@ -70,7 +70,12 @@ to kick. A callback remains active until it returns, even if all runs
 have stopped. Drain waits for each worker to release its queue, then
 reserves the original scratch mapping. An outstanding payload chain
 prevents that reservation. The KVM hardware fixture runs through the
-gate. Public sandbox construction still rejects SMP.
+gate. For G2H notifications the host pauses entry and kicks running
+peers before it copies guest bytes. A notification processes at most
+one ring of entries. Neither the pause nor a coordinator lock spans
+a registered callback or guest log delivery. Cancellation prevents a
+callback from starting a new reply copy. Public sandbox construction
+still rejects SMP.
 
 ### Actions and MMIO
 

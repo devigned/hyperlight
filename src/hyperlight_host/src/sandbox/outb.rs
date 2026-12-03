@@ -229,7 +229,7 @@ fn outb_virtq_call(
     mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
     host_funcs: &FunctionRegistry,
 ) -> Result<(), HandleOutbError> {
-    let max_recv_len = mem_mgr.layout.get_g2h_queue_dims().pool_len();
+    let dims = mem_mgr.layout.get_g2h_queue_dims();
 
     let consumer = mem_mgr
         .transports
@@ -241,9 +241,24 @@ fn outb_virtq_call(
         ));
     };
 
+    handle_g2h(consumer, dims, host_funcs, || Ok(()))
+}
+
+pub(crate) fn handle_g2h<G>(
+    consumer: &mut virtq::G2hConsumer,
+    dims: hyperlight_common::layout::QueueDims,
+    host_funcs: &FunctionRegistry,
+    mut access: impl FnMut() -> Result<G, HandleOutbError>,
+) -> Result<(), HandleOutbError> {
     // Drain entries, processing logs, until we find one call.
-    let (mut message, reply) = loop {
-        let maybe_next = consumer.poll(max_recv_len).map_err(|error| {
+    let mut budget = dims.size().get();
+    let (mut message, reply, guard) = loop {
+        if budget == 0 {
+            return Ok(());
+        }
+        budget -= 1;
+        let guard = access()?;
+        let maybe_next = consumer.poll(dims.pool_len()).map_err(|error| {
             HandleOutbError::ReadHostFunctionCall(format!("G2H poll failed: {error}"))
         })?;
 
@@ -256,7 +271,7 @@ fn outb_virtq_call(
             .map_err(|error| HandleOutbError::ReadHostFunctionCall(error.to_string()))?;
 
         match message.kind() {
-            MsgKind::Request => break (message, reply),
+            MsgKind::Request => break (message, reply, guard),
             MsgKind::Log => {
                 if message.cid() != 0 {
                     return Err(HandleOutbError::ReadHostFunctionCall(
@@ -274,8 +289,6 @@ fn outb_virtq_call(
                     .decode_log()
                     .map_err(|error| HandleOutbError::ReadHostFunctionCall(error.to_string()))?;
 
-                emit_guest_log(&log);
-
                 consumer
                     .complete(message.into_chain(), reply)
                     .map_err(|error| {
@@ -283,6 +296,8 @@ fn outb_virtq_call(
                             "G2H log completion failed: {error}"
                         ))
                     })?;
+                drop(guard);
+                emit_guest_log(&log);
             }
             kind => {
                 return Err(HandleOutbError::ReadHostFunctionCall(format!(
@@ -318,17 +333,22 @@ fn outb_virtq_call(
     let name = call.function_name;
     let args = call.parameters.unwrap_or_default();
 
+    drop(guard);
     let result = invoke_host_function(host_funcs, &name, args)?
         .map_err(|err| GuestError::new(ErrorCode::HostFunctionError, err.to_string()));
 
     let result = FunctionCallResult::new(result);
     let resp_capacity = resp.capacity();
+    let mut write = |result: &FunctionCallResult| {
+        virtq::try_write_response(&mut resp, cid, result, dims.pool_len(), || Ok(access()?))
+            .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))
+    };
 
     // Capacity is checked before writing, so an oversized result leaves the
     // chain untouched and can be replaced with a bounded transport error.
-    if !virtq::try_write_response(&mut resp, cid, &result)
-        .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?
-    {
+    let _guard = if let Some(guard) = write(&result)? {
+        guard
+    } else {
         let fallback = FunctionCallResult::new(Err(GuestError::new(
             ErrorCode::HostFunctionError,
             "Host response exceeds virtqueue capacity".into(),
@@ -336,14 +356,12 @@ fn outb_virtq_call(
 
         // The guest must receive a response for this correlation id. Failure
         // to fit even this small error makes the transport unusable.
-        if !virtq::try_write_response(&mut resp, cid, &fallback)
-            .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?
-        {
-            return Err(HandleOutbError::WriteHostFunctionResponse(format!(
+        write(&fallback)?.ok_or_else(|| {
+            HandleOutbError::WriteHostFunctionResponse(format!(
                 "Writable response capacity {resp_capacity} cannot hold a transport error"
-            )));
-        }
-    }
+            ))
+        })?
+    };
 
     consumer
         .complete(message.into_chain(), resp)

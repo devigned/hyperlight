@@ -10,7 +10,7 @@ use kvm_bindings::{
 use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 use parking_lot::Mutex;
 
-use crate::hypervisor::epoch::Worker;
+use crate::hypervisor::epoch::{Epoch, Worker};
 use crate::mem::shared_mem::{HostSharedMemory, SharedMemory};
 use crate::{Result, new_error};
 
@@ -21,6 +21,7 @@ pub(super) struct Partition {
     scratch: HostSharedMemory,
     count: usize,
     kicks: Kicks,
+    epoch: std::sync::Arc<Epoch>,
 }
 
 struct Kicks {
@@ -61,12 +62,9 @@ impl Drop for Registered<'_> {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl Partition {
-    fn cancel(
-        &self,
-        epoch: &crate::hypervisor::epoch::Epoch,
-        deadline: std::time::Instant,
-    ) -> Result<()> {
-        epoch.cancel_runs(deadline, |mask| self.kicks.send(mask))
+    fn cancel(&self, deadline: std::time::Instant) -> Result<()> {
+        self.epoch
+            .cancel_runs(deadline, |mask| self.kicks.send(mask))
     }
 
     fn new(
@@ -118,7 +116,9 @@ impl Partition {
         unsafe { vm.set_user_memory_region(slot) }
             .map_err(|e| new_error!("map SMP scratch: {e}"))?;
         crate::signal_handlers::setup_signal_handlers(config)?;
+        let epoch = std::sync::Arc::new(Epoch::new(count, &scratch)?);
         Ok(Self {
+            epoch,
             vm,
             scratch,
             count,
@@ -142,23 +142,58 @@ impl Partition {
             scratch: self.scratch.clone(),
             _vm: &self.vm,
             target: &self.kicks.targets[usize::from(id)],
+            kicks: &self.kicks,
+            epoch: &self.epoch,
+            id,
         })
     }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 struct Cpu<'a> {
+    epoch: &'a Epoch,
+    id: u8,
     fd: VcpuFd,
     scratch: HostSharedMemory,
     _vm: &'a VmFd,
     target: &'a Mutex<Option<usize>>,
+    kicks: &'a Kicks,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl Cpu<'_> {
+    /// Retry an interrupted entry through the admission gate. Never replay a
+    /// queue transaction: acquire the copy permit before advancing any cursor.
+    fn run_notification(
+        &mut self,
+        worker: &mut Worker<'_, crate::mem::virtq::G2hConsumer>,
+        registry: &crate::sandbox::host_funcs::FunctionRegistry,
+        dims: hyperlight_common::layout::QueueDims,
+        copy_timeout: std::time::Duration,
+    ) -> Result<()> {
+        let kicks = self.kicks;
+        let epoch = self.epoch;
+        loop {
+            let result = self.cycle(worker, |exit, queue| {
+                if !matches!(exit, VcpuExit::IoOut(port, data) if port == hyperlight_common::outb::OutBAction::VirtqNotify as u16 && data == [0; 4]) {
+                    return Err(new_error!("expected G2H queue notification"));
+                }
+                crate::sandbox::outb::handle_g2h(queue, dims, registry, || {
+                    epoch.pause_for_copy(std::time::Instant::now() + copy_timeout, |mask| kicks.send(mask))
+                        .map_err(|e| crate::sandbox::outb::HandleOutbError::ReadHostFunctionCall(e.to_string()))
+                }).map_err(|e| new_error!("G2H notification: {e}"))
+            });
+            if !matches!(&result, Err(crate::HyperlightError::VmmSysError(e)) if e.errno() == libc::EINTR)
+            {
+                return result;
+            }
+        }
+    }
+
     /// Complete a pending `KVM_EXIT_IO` without executing the following
     /// instruction. Only after this entry may the host install a resume RIP.
     fn retire_io<L>(&mut self, worker: &mut Worker<'_, L>) -> Result<()> {
+        worker.check_cpu(self.epoch, self.id.into())?;
         worker.cycle(
             || {
                 self.scratch.with_partition_run(|| {
@@ -189,6 +224,7 @@ impl Cpu<'_> {
         worker: &mut Worker<'_, L>,
         handle: impl FnOnce(VcpuExit<'_>, &mut L) -> Result<T>,
     ) -> Result<T> {
+        worker.check_cpu(self.epoch, self.id.into())?;
         worker.cycle(
             || {
                 self.scratch.with_partition_run(|| {
@@ -208,8 +244,125 @@ mod tests {
     use kvm_bindings::kvm_regs;
 
     use super::*;
-    use crate::hypervisor::epoch::{Epoch, ParkExit};
+    use crate::hypervisor::epoch::ParkExit;
     use crate::mem::shared_mem::ExclusiveSharedMemory;
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM with split irqchip"]
+    fn concurrent_guest_queue_notifications() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use crate::mem::layout::SandboxMemoryLayout;
+        use crate::mem::virtq;
+        for (count, cancel) in [(2, false), (8, false), (2, true)] {
+            let mut cfg = crate::sandbox::SandboxConfiguration::default();
+            cfg.set_num_vcpus(count as u32).unwrap();
+            cfg.set_scratch_size(4 << 20);
+            let layout = SandboxMemoryLayout::new(cfg, 4096).unwrap();
+            let size = layout.get_scratch_size();
+            let host = ExclusiveSharedMemory::new(size).unwrap().build().0;
+            let code = size - 4096;
+            // 16-bit guest: publish BX to DS:[DI], then OUT the zero EAX.
+            host.copy_from_slice(&[0x89, 0x1d, 0x66, 0xe7, 109], code)
+                .unwrap();
+            let requests: Vec<_> = (0..count)
+                .map(|id| virtq::tests::prepare_echo(&layout, &host, id))
+                .collect();
+            let (queues, h2g, window) =
+                virtq::bind_smp_queues(&layout, &host, host.acquire_scratch_lease().unwrap())
+                    .unwrap();
+            let partition = Partition::new(&Kvm::new().unwrap(), count, window, 0, &cfg).unwrap();
+            let epoch = partition.epoch.clone();
+            let arrivals = Arc::new((std::sync::Mutex::new((0, false)), std::sync::Condvar::new()));
+            let observed = arrivals.clone();
+            let mut funcs = crate::HostFunctions::empty();
+            funcs
+                .register_concurrent_host_function("echo", move |value: u32| {
+                    let (lock, cv) = &*arrivals;
+                    let mut n = lock.lock().unwrap();
+                    n.0 += 1;
+                    cv.notify_all();
+                    let (n, _) = cv
+                        .wait_timeout_while(n, Duration::from_secs(5), |n| {
+                            n.0 < count || (cancel && !n.1)
+                        })
+                        .unwrap();
+                    assert_eq!(n.0, count);
+                    assert!(!cancel || n.1);
+                    Ok(value + 10)
+                })
+                .unwrap();
+            let registry = funcs.into_inner();
+            let mut checks = Vec::new();
+            let cpus: Vec<_> = (0..count)
+                .map(|id| partition.cpu(id as u8).unwrap())
+                .collect();
+            std::thread::scope(|scope| {
+                for (id, ((mut cpu, queue), (addr, flags, check))) in
+                    cpus.into_iter().zip(queues).zip(requests).enumerate()
+                {
+                    checks.push(check);
+                    let mut sregs = cpu.fd.get_sregs().unwrap();
+                    sregs.cs.base = code as u64;
+                    sregs.cs.selector = 0;
+                    sregs.ds.base = (addr & !15) as u64;
+                    cpu.fd.set_sregs(&sregs).unwrap();
+                    cpu.fd
+                        .set_regs(&kvm_regs {
+                            rbx: flags.into(),
+                            rdi: (addr & 15) as u64,
+                            rflags: 2,
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    cpu.runnable().unwrap();
+                    let mut worker = epoch.admit(id, queue).unwrap();
+                    let registry = &registry;
+                    scope.spawn(move || {
+                        let result = cpu.run_notification(
+                            &mut worker,
+                            registry,
+                            layout.get_g2h_queue_dims(),
+                            Duration::from_secs(3),
+                        );
+                        if cancel {
+                            assert!(
+                                result
+                                    .unwrap_err()
+                                    .to_string()
+                                    .contains("SMP epoch is closed")
+                            );
+                        } else {
+                            result.unwrap();
+                        }
+                    });
+                }
+                if cancel {
+                    let (lock, cv) = &*observed;
+                    let (mut state, _) = cv
+                        .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(5), |n| {
+                            n.0 < count
+                        })
+                        .unwrap();
+                    assert_eq!(state.0, count);
+                    partition
+                        .cancel(std::time::Instant::now() + Duration::from_secs(1))
+                        .unwrap();
+                    assert!(host.clone().zero_in_place().is_err());
+                    state.1 = true;
+                    cv.notify_all();
+                }
+            });
+            drop(partition);
+            drop(h2g);
+            let token = epoch.drain().unwrap();
+            assert!(token.guards(&host));
+            for check in checks {
+                check(cancel);
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires Linux x86-64 KVM with split irqchip"]
@@ -241,7 +394,6 @@ mod tests {
         .unwrap();
         host.copy_from_slice(&[0xe6, 0xea, 0xf4, 0xeb, 0xfd], 0x140)
             .unwrap();
-        let epoch = Epoch::new(count, &host).unwrap();
         let mut windows = host
             .partition(host.acquire_scratch_lease().unwrap(), &[0..512, 512..1024])
             .unwrap();
@@ -254,6 +406,7 @@ mod tests {
         )
         .unwrap();
         let mut cpus = Vec::new();
+        let epoch = partition.epoch.clone();
         for id in 0..count as u8 {
             let cpu = partition.cpu(id).unwrap();
             let mut sregs = cpu.fd.get_sregs().unwrap();
@@ -330,7 +483,7 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::yield_now();
             }
-            partition.cancel(&epoch, deadline).unwrap();
+            partition.cancel(deadline).unwrap();
             assert!(host.acquire_scratch_lease().is_err());
             release.send(()).unwrap();
         });

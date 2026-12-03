@@ -14,6 +14,79 @@ use crate::sandbox::SandboxConfiguration;
 pub(crate) const SCRATCH_SIZE: usize = 0x20_000;
 pub(crate) const H2G_BUFFER_SIZE: usize = 3000;
 
+/// Stage a request except for its head publication. The guest publishes the
+/// saved flags, notifies the host, and receives its own correlated response.
+#[cfg(all(kvm, target_arch = "x86_64"))]
+pub(crate) fn prepare_echo(
+    layout: &SandboxMemoryLayout,
+    host: &HostSharedMemory,
+    id: usize,
+) -> (usize, u16, impl FnOnce(bool) + use<>) {
+    use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
+    use hyperlight_common::flatbuffer_wrappers::function_types::{
+        FunctionCallResult, ParameterValue, ReturnType, ReturnValue,
+    };
+    use hyperlight_common::transport::{EncodedMessage, ExternalValues, MsgKind};
+    use hyperlight_common::virtq::BufferChainBuilder;
+    let size = host.mem_size();
+    let gva = |gpa| scratch_base_gva(size) + (gpa - scratch_base_gpa(size));
+    let arena = layout.get_transport_arena();
+    let ring = gva(arena.g2h_ring_addr_for(id).unwrap());
+    let pool = gva(arena.g2h_pool_addr_for(id).unwrap());
+    let mem = HostMemOps::new(host);
+    // SAFETY: Layout reserves the aligned ring at this base in scratch.
+    let ring = unsafe { VirtqLayout::from_base(ring, layout.get_g2h_queue_dims().size()) }.unwrap();
+    let mut producer = RingProducer::new(ring, mem.clone());
+    let cid = id as u32 + 1;
+    let call = FunctionCall::new(
+        "echo".into(),
+        Some(vec![ParameterValue::UInt(cid)]),
+        FunctionCallType::Host,
+        ReturnType::UInt,
+    );
+    let mut buf = Vec::new();
+    let mut externals = ExternalValues::new();
+    let ctrl = call.encode(&mut buf, &mut externals).unwrap();
+    let msg = EncodedMessage::new(MsgKind::Request, cid, ctrl, externals).unwrap();
+    let bytes: Vec<u8> = msg.chunks().flatten().copied().collect();
+    mem.write(pool, &bytes).unwrap();
+    let response = pool + 512;
+    let chain = BufferChainBuilder::new()
+        .readable(pool, bytes.len() as u32)
+        .writable(response, 512)
+        .build()
+        .unwrap();
+    producer.submit_available(&chain).unwrap();
+    let flags_addr = ring.desc_table_addr() + Descriptor::FLAGS_OFFSET as u64;
+    let flags = mem.load_acquire(flags_addr).unwrap();
+    mem.store_release(flags_addr, 0).unwrap();
+    (
+        (flags_addr - scratch_base_gva(size)) as usize,
+        flags,
+        move |cancelled| {
+            if cancelled {
+                assert!(matches!(producer.poll_used(), Err(RingError::WouldBlock)));
+                let mut bytes = [1; 512];
+                mem.read(response, &mut bytes).unwrap();
+                assert_eq!(bytes, [0; 512]);
+                return;
+            }
+            let used = producer.poll_used().unwrap();
+            let mut bytes = vec![0; used.len as usize];
+            mem.read(response, &mut bytes).unwrap();
+            let mut buf = Vec::new();
+            let mut externals = ExternalValues::new();
+            let expected = FunctionCallResult::new(Ok(ReturnValue::UInt(cid + 10)));
+            let ctrl = expected.encode(&mut buf, &mut externals).unwrap();
+            let expected = EncodedMessage::new(MsgKind::Response, cid, ctrl, externals).unwrap();
+            assert_eq!(
+                bytes,
+                expected.chunks().flatten().copied().collect::<Vec<_>>()
+            );
+        },
+    )
+}
+
 /// Empty G2H and prefilled H2G rings in host-backed scratch.
 pub(crate) struct TestCase {
     pub(crate) scratch: HostSharedMemory,
@@ -165,7 +238,7 @@ fn smp_queues_copy_from_their_own_pools() {
                 .unwrap();
             producers.push(producer);
         }
-        let (g2h, h2g) =
+        let (g2h, h2g, _) =
             bind_smp_queues(&layout, &scratch, scratch.acquire_scratch_lease().unwrap()).unwrap();
         assert_eq!(g2h.len(), n as usize);
         let epoch = crate::hypervisor::epoch::Epoch::new(n as usize, &scratch).unwrap();

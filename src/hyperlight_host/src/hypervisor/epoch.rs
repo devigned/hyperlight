@@ -28,6 +28,7 @@ pub(crate) enum ParkExit {
 struct State {
     closed: bool,
     wakes: u8,
+    copies: usize,
     workers: Box<[Phase]>,
 }
 
@@ -62,6 +63,7 @@ impl Epoch {
             state: Mutex::new(State {
                 closed: false,
                 wakes: 0,
+                copies: 0,
                 workers: vec![Phase::Idle; count].into_boxed_slice(),
             }),
             changed: Condvar::new(),
@@ -114,6 +116,7 @@ impl Epoch {
                     "SMP cancellation timed out with running mask {running:#x}"
                 ));
             }
+
             kick(running)?;
             let mut state = self.state.lock();
             if state.running() == running {
@@ -129,14 +132,64 @@ impl Epoch {
         Ok(())
     }
 
+    /// Stop new entries before kicking peers. Each caller operates only on its
+    /// own queue. No coordinator lock is held while copying queue bytes.
+    pub(crate) fn pause_for_copy(
+        &self,
+        deadline: Instant,
+        mut kick: impl FnMut(u8) -> Result<()>,
+    ) -> Result<CopyPermit<'_>> {
+        let mut state = self.state.lock();
+        if state.closed {
+            return Err(new_error!("SMP epoch is closed"));
+        }
+        state.copies += 1;
+        drop(state);
+        let permit = CopyPermit(self);
+        loop {
+            let state = self.state.lock();
+            if state.closed {
+                return Err(new_error!("SMP epoch closed during queue rendezvous"));
+            }
+            if Instant::now() >= deadline {
+                return Err(new_error!("SMP queue rendezvous timed out"));
+            }
+            let running = state.running();
+            if running == 0 {
+                return Ok(permit);
+            }
+            drop(state);
+            kick(running)?;
+            let mut state = self.state.lock();
+            if !state.closed && state.running() == running {
+                self.changed.wait_for(
+                    &mut state,
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(1)),
+                );
+            }
+        }
+    }
+
     /// Return the original mapping's reservation only after every worker
     /// is idle. A detached chain prevents reuse even after its worker exits.
     pub(crate) fn drain(&self) -> Result<ScratchLeaseToken> {
         self.close();
         let mut state = self.state.lock();
-        self.changed
-            .wait_while(&mut state, |s| s.workers.iter().any(|p| *p != Phase::Idle));
+        self.changed.wait_while(&mut state, |s| {
+            s.copies != 0 || s.workers.iter().any(|p| *p != Phase::Idle)
+        });
         Ok(self.scratch.acquire()?)
+    }
+}
+
+pub(crate) struct CopyPermit<'a>(&'a Epoch);
+impl Drop for CopyPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.copies -= 1;
+        self.0.changed.notify_all();
     }
 }
 
@@ -163,6 +216,14 @@ impl Drop for Cycle<'_> {
 }
 
 impl<L> Worker<'_, L> {
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    pub(crate) fn check_cpu(&self, epoch: &Epoch, id: usize) -> Result<()> {
+        if self.admission.id != id || !std::ptr::eq(epoch, self.admission.epoch) {
+            return Err(new_error!("worker does not own this vCPU"));
+        }
+        Ok(())
+    }
+
     /// Wait after retiring a park exit. Closing admission takes precedence.
     pub(crate) fn wait_parked(&self, deadline: Option<Instant>) -> Result<ParkExit> {
         let Admission { epoch, id } = self.admission;
@@ -197,6 +258,9 @@ impl<L> Worker<'_, L> {
     ) -> Result<R> {
         let Admission { epoch, id } = self.admission;
         let mut state = epoch.state.lock();
+        epoch
+            .changed
+            .wait_while(&mut state, |s| !s.closed && s.copies != 0);
         if state.closed {
             return Err(new_error!("vCPU {id} belongs to a closed epoch"));
         }
@@ -229,6 +293,51 @@ mod tests {
 
     use super::*;
     use crate::mem::shared_mem::ExclusiveSharedMemory;
+
+    #[test]
+    fn copy_rendezvous_stops_and_reopens_run_entry() {
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let epoch = Epoch::new(2, &host).unwrap();
+        let mut peer = epoch.admit(1, ()).unwrap();
+        let (entered, running) = mpsc::sync_channel(0);
+        let (kick, kicked) = mpsc::channel();
+        thread::scope(|s| {
+            s.spawn(move || {
+                peer.cycle(
+                    || {
+                        entered.send(()).unwrap();
+                        kicked.recv().unwrap();
+                    },
+                    |(), _| (),
+                )
+                .unwrap();
+                peer.cycle(|| (), |(), _| ()).unwrap();
+            });
+            running.recv().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            assert!(
+                epoch
+                    .pause_for_copy(Instant::now(), |_| unreachable!())
+                    .is_err()
+            );
+            let hold = epoch
+                .pause_for_copy(deadline, |mask| {
+                    assert_eq!(mask, 2);
+                    let _ = kick.send(());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(epoch.state.lock().running(), 0);
+            let other = epoch.pause_for_copy(deadline, |_| unreachable!()).unwrap();
+            drop(hold);
+            assert_eq!(epoch.state.lock().copies, 1);
+            drop(other);
+        });
+        assert!(epoch.drain().unwrap().guards(&host));
+    }
 
     #[test]
     fn park_consumes_a_pending_wake_and_stops_on_close() {

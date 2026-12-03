@@ -175,6 +175,10 @@ pub(crate) struct SubSliceMemOps {
 }
 
 impl SubSliceMemOps {
+    pub(super) fn host_window(&self) -> HostSharedMemory {
+        self.mem.scratch_mem.clone()
+    }
+
     /// Partition the mapping at the GVA windows. Host clones without a window
     /// cannot touch scratch until the last window is dropped.
     pub(super) fn partition(
