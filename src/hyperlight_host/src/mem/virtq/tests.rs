@@ -238,7 +238,7 @@ fn smp_queues_copy_from_their_own_pools() {
                 .unwrap();
             producers.push(producer);
         }
-        let (g2h, h2g, _) =
+        let (g2h, h2g, _, _) =
             bind_smp_queues(&layout, &scratch, scratch.acquire_scratch_lease().unwrap()).unwrap();
         assert_eq!(g2h.len(), n as usize);
         let epoch = crate::hypervisor::epoch::Epoch::new(n as usize, &scratch).unwrap();

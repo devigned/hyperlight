@@ -36,19 +36,75 @@ uintptr_t start_block(unsigned id) {
     return arena() + start_offset() + 64 * id;
 }
 
-void echo(unsigned id) {
+static unsigned calls;
+extern const unsigned char step_request[], spin_request[], reply2[];
+extern const uint32_t step_len;
+static void echo_at(unsigned id, unsigned slot);
+
+void init_calls(void) {
+    uint64_t ring = arena() + ring_stride(0x40);
+    volatile struct desc *q = (volatile struct desc *)ring;
+    uint64_t pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096);
+    pool += meta(0x48) * 4096;
+    for (unsigned i = 0; i < 2; ++i) {
+        q[i].addr = pool + i * meta(0x68);
+        q[i].len = meta(0x68);
+        q[i].id = i;
+        __atomic_store_n(&q[i].flags, 0x82, __ATOMIC_RELEASE);
+    }
+    *(volatile uint64_t *)align_up(ring + 16 * meta(0x58) + 8, 8) = 1;
+}
+
+void step_call(void) {
+    const unsigned i = calls++;
+    volatile struct desc *h2g = (volatile struct desc *)(arena() + ring_stride(0x40));
+    if (i >= 2 || !(__atomic_load_n(&h2g[i].flags, __ATOMIC_ACQUIRE) & 0x8000) ||
+        h2g[i].len != step_len)
+        __builtin_trap();
+    uint64_t pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096);
+    const volatile unsigned char *in = (const volatile unsigned char *)
+        (pool + meta(0x48) * 4096 + i * meta(0x68));
+    const uint32_t cid = *(const volatile uint32_t *)(in + 4);
+    if (cid != i + 1)
+        __builtin_trap();
+    unsigned step = 1, spin = 1;
+    for (unsigned j = 0; j < step_len; ++j) {
+        if (j >= 4 && j < 8)
+            continue;
+        step &= in[j] == step_request[j];
+        spin &= in[j] == spin_request[j];
+    }
+    if (!step && !spin)
+        __builtin_trap();
+    echo_at(0, 2 + 3*i);
+    if (spin)
+        for (;;)
+            __asm__ volatile ("pause");
+    volatile struct desc *q = (volatile struct desc *)arena() + 4 + 3*i;
+    volatile unsigned char *out = (volatile unsigned char *)pool;
+    for (unsigned j = 0; j < reply_len; ++j)
+        out[j] = (i ? reply2 : reply)[j];
+    *(volatile uint32_t *)(out + 4) = cid;
+    q->addr = pool;
+    q->len = reply_len;
+    q->id = 4 + 3*i;
+    __atomic_store_n(&q->flags, 0x80, __ATOMIC_RELEASE);
+}
+
+static void echo_at(unsigned id, unsigned slot) {
     uint64_t base = arena();
     uint64_t ring = id ? base + id * ring_stride(0x40) + ring_stride(0x58) : base;
     uint64_t pool = base + align_up(start_offset() + 128 * meta(0x70), 4096);
     if (id)
         pool += (id * meta(0x48) + meta(0x60)) * 4096;
-    volatile struct desc *q = (volatile struct desc *)ring;
+    volatile struct desc *q = (volatile struct desc *)ring + slot;
     volatile unsigned char *buf = (volatile unsigned char *)pool;
     for (unsigned i = 0; i < request_len; ++i)
         buf[i] = request[i];
     *(volatile uint32_t *)(pool + 4) = id + 1;
     q[0].addr = pool;
     q[0].len = request_len;
+    q[0].id = slot;
     q[1].addr = pool + 512;
     q[1].len = 512;
     q[1].flags = 0x82;
@@ -60,4 +116,8 @@ void echo(unsigned id) {
     for (unsigned i = 0; i < reply_len; ++i)
         if ((i < 4 || i >= 8) && buf[512 + i] != reply[i])
             __builtin_trap();
+}
+
+void echo(unsigned id) {
+    echo_at(id, 0);
 }

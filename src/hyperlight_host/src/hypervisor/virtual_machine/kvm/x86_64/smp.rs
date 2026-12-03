@@ -1,27 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-//! KVM entry for partitioned scratch. Sandbox AP activation remains disabled.
+//! KVM entry and interrupt delivery for SMP partitions.
 
 use kvm_bindings::{
     KVM_CAP_SPLIT_IRQCHIP, KVM_MP_STATE_RUNNABLE, kvm_enable_cap, kvm_mp_state,
     kvm_userspace_memory_region,
 };
-use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
+#[cfg(test)]
+use kvm_ioctls::VcpuExit;
+use kvm_ioctls::{Cap, Kvm, VcpuFd, VmFd};
 use parking_lot::Mutex;
 
 use crate::hypervisor::epoch::{Epoch, Worker};
 use crate::mem::shared_mem::{HostSharedMemory, SharedMemory};
 use crate::{Result, new_error};
 
-#[cfg_attr(not(test), allow(dead_code))]
 mod boot;
-#[cfg_attr(not(test), allow(dead_code))]
 mod image;
 pub(crate) use boot::SmpSandbox;
 
-// Only the hardware fixture constructs this backend until SMP boot is available.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct Partition {
     vm: VmFd,
     image: Option<image::Backing>,
@@ -38,6 +36,22 @@ struct Kicks {
 }
 
 impl Kicks {
+    fn require_unblocked(&self) -> Result<()> {
+        let mut mask = std::mem::MaybeUninit::uninit();
+        // SAFETY: A null set queries this thread's signal mask into valid storage.
+        let rc = unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), mask.as_mut_ptr())
+        };
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc).into());
+        }
+        // SAFETY: pthread_sigmask initialized mask and the configured signal is valid.
+        if unsafe { libc::sigismember(mask.as_ptr(), self.signal) } != 0 {
+            return Err(new_error!("SMP worker blocks its KVM interrupt signal"));
+        }
+        Ok(())
+    }
+
     fn send(&self, mask: u8) -> Result<()> {
         for (id, slot) in self.targets.iter().enumerate() {
             if mask & (1 << id) == 0 {
@@ -68,7 +82,6 @@ impl Drop for Registered<'_> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl Partition {
     fn send_ipi(vm: &VmFd, epoch: &Epoch, count: usize, payload: u32) -> Result<()> {
         let target = payload & 0xffff;
@@ -94,6 +107,7 @@ impl Partition {
         Ok(())
     }
 
+    #[cfg(test)]
     fn cancel(&self, deadline: std::time::Instant) -> Result<()> {
         self.epoch
             .cancel_runs(deadline, |mask| self.kicks.send(mask))
@@ -186,7 +200,11 @@ impl Partition {
             .vm
             .create_vcpu(id.into())
             .map_err(|e| new_error!("create vCPU {id}: {e}"))?;
-        Ok(Cpu {
+        Ok(self.bind(id, fd))
+    }
+
+    fn bind(&self, id: u8, fd: VcpuFd) -> Cpu<'_> {
+        Cpu {
             fd,
             scratch: self.scratch.clone(),
             _vm: &self.vm,
@@ -194,11 +212,10 @@ impl Partition {
             kicks: &self.kicks,
             epoch: &self.epoch,
             id,
-        })
+        }
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 struct Cpu<'a> {
     epoch: &'a Epoch,
     id: u8,
@@ -209,7 +226,6 @@ struct Cpu<'a> {
     kicks: &'a Kicks,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl Cpu<'_> {
     fn boot_long_mode(
         &mut self,
@@ -323,6 +339,7 @@ impl Cpu<'_> {
 
     /// Retry an interrupted entry through the admission gate. Never replay a
     /// queue transaction: acquire the copy permit before advancing any cursor.
+    #[cfg(test)]
     fn run_notification(
         &mut self,
         worker: &mut Worker<'_, crate::mem::virtq::G2hConsumer>,
@@ -378,6 +395,7 @@ impl Cpu<'_> {
             .map_err(|e| new_error!("set runnable MP state: {e}"))
     }
 
+    #[cfg(test)]
     fn cycle<L, T>(
         &mut self,
         worker: &mut Worker<'_, L>,
@@ -446,6 +464,43 @@ mod tests {
             response.chunks().flatten().copied().collect::<Vec<_>>(),
         )
         .unwrap();
+        let step = FunctionCall::new(
+            "step".into(),
+            Some(vec![ParameterValue::UInt(7)]),
+            FunctionCallType::Guest,
+            ReturnType::UInt,
+        );
+        let mut ext = ExternalValues::new();
+        let ctrl = step.encode(&mut buf, &mut ext).unwrap();
+        let wire = EncodedMessage::new(MsgKind::Request, 1, ctrl, ext).unwrap();
+        std::fs::write(
+            dir.path().join("step.bin"),
+            wire.chunks().flatten().copied().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut ext = ExternalValues::new();
+        let spin = FunctionCall::new(
+            "spin".into(),
+            Some(vec![ParameterValue::UInt(7)]),
+            FunctionCallType::Guest,
+            ReturnType::UInt,
+        );
+        let ctrl = spin.encode(&mut buf, &mut ext).unwrap();
+        let wire = EncodedMessage::new(MsgKind::Request, 1, ctrl, ext).unwrap();
+        std::fs::write(
+            dir.path().join("spin.bin"),
+            wire.chunks().flatten().copied().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut ext = ExternalValues::new();
+        let second = FunctionCallResult::new(Ok(ReturnValue::UInt(18)));
+        let ctrl = second.encode(&mut buf, &mut ext).unwrap();
+        let wire = EncodedMessage::new(MsgKind::Response, 1, ctrl, ext).unwrap();
+        std::fs::write(
+            dir.path().join("reply2.bin"),
+            wire.chunks().flatten().copied().collect::<Vec<_>>(),
+        )
+        .unwrap();
         let cc = std::process::Command::new("cc")
             .current_dir(dir.path())
             .args([
@@ -506,6 +561,9 @@ mod tests {
             funcs
                 .register_concurrent_host_function("echo", move |value: u32| {
                     let mut n = callbacks.0.lock().unwrap();
+                    if n.0 == count {
+                        return Ok(value + 10);
+                    }
                     n.0 += 1;
                     if n.1 && n.0 == count {
                         let killer = callback_handle.get().unwrap();
@@ -521,12 +579,12 @@ mod tests {
                     Ok(value + 10)
                 })
                 .unwrap();
-            let mut sandbox = crate::SandboxBuilder::from_bytes(bytes.clone())
+            let (mut sandbox, registry) = crate::SandboxBuilder::from_bytes(bytes.clone())
                 .num_vcpus(count)
                 .unwrap()
                 .scratch_size(4 << 20)
                 .host_functions(funcs)
-                .build_smp_reference()
+                .prepare_smp_reference()
                 .unwrap();
             let handle = sandbox.interrupt_handle();
             handle_cell.set(handle.clone()).unwrap();
@@ -534,7 +592,7 @@ mod tests {
                 let cancel = count == 2 && attempt == 1;
                 *arrived.0.lock().unwrap() = (0, cancel);
                 assert!(!handle.kill());
-                let result = sandbox.boot(Instant::now() + Duration::from_secs(5));
+                let result = sandbox.boot(&registry, Instant::now() + Duration::from_secs(5));
                 assert!(!handle.dropped());
                 if cancel {
                     assert!(matches!(
@@ -546,10 +604,110 @@ mod tests {
                 let regs = result.unwrap();
                 assert_eq!(regs.rbx, u64::from(40 + count));
                 assert_eq!(regs.rcx, u64::from(count - 1));
+                for expected in [17, 18] {
+                    let result = sandbox
+                        .call(&step, &registry, Instant::now() + Duration::from_secs(5))
+                        .unwrap();
+                    assert_eq!(result.into_inner().unwrap(), ReturnValue::UInt(expected));
+                }
             }
             drop(sandbox);
             assert!(handle.dropped());
             assert!(!handle.kill());
+        }
+        let timeout = Duration::from_secs(5);
+        let mut sandbox = crate::SandboxBuilder::from_bytes(bytes.clone())
+            .num_vcpus(2)
+            .unwrap()
+            .scratch_size(4 << 20)
+            .concurrent_host_function("echo", |n: u32| Ok(n + 10))
+            .build_kvm_smp(timeout)
+            .unwrap();
+        assert!(matches!(
+            sandbox.snapshot(),
+            Err(crate::HyperlightError::UnsupportedSmpOperation)
+        ));
+        assert!(sandbox.call::<u32>("step", "x".repeat(32 << 10)).is_err());
+        assert!(sandbox.status().is_ready());
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 18);
+        assert!(sandbox.status().is_ready());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut sandbox = crate::SandboxBuilder::from_bytes(bytes.clone())
+            .num_vcpus(2)
+            .unwrap()
+            .scratch_size(4 << 20)
+            .concurrent_host_function("echo", move |n: u32| {
+                assert_ne!(calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 2);
+                Ok(n + 10)
+            })
+            .build_kvm_smp(Duration::from_secs(30))
+            .unwrap();
+        let start = Instant::now();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sandbox.call::<u32>("step", 7u32)
+        }));
+        assert!(panic.is_err());
+        assert!(start.elapsed() < timeout);
+        assert!(sandbox.status().is_unrecoverable());
+        for cancel_callback in [true, false] {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::{Arc, mpsc};
+            let (entered, ready) = mpsc::sync_channel(0);
+            let (release, hold) = mpsc::sync_channel(0);
+            let hold = parking_lot::Mutex::new(hold);
+            let calls = AtomicUsize::new(0);
+            let builder = crate::SandboxBuilder::from_bytes(bytes.clone())
+                .num_vcpus(2)
+                .unwrap()
+                .scratch_size(4 << 20)
+                .concurrent_host_function("echo", move |n: u32| {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 3 {
+                        entered.send(()).unwrap();
+                        if cancel_callback {
+                            hold.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                    }
+                    Ok(n + 10)
+                });
+            let mut cfg = crate::sandbox::SandboxConfiguration::default();
+            cfg.set_num_vcpus(2).unwrap();
+            cfg.set_scratch_size(4 << 20);
+            let (mut cpu, registry) = builder.prepare_smp_reference().unwrap();
+            let running = cpu.bsp_in_run();
+            cpu.boot(&registry, Instant::now() + timeout).unwrap();
+            let mut sandbox = crate::Sandbox::from_smp(cpu, Arc::clone(&registry), cfg, timeout);
+            let handle = sandbox.interrupt_handle();
+            assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
+            std::thread::scope(|scope| {
+                let join = scope.spawn(|| sandbox.call::<u32>("spin", 7u32));
+                ready.recv_timeout(timeout).unwrap();
+                if !cancel_callback {
+                    let deadline = Instant::now() + timeout;
+                    while !running() {
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                }
+                assert!(handle.kill());
+                if cancel_callback {
+                    assert!(!join.is_finished());
+                    release.send(()).unwrap();
+                }
+                assert!(matches!(
+                    join.join().unwrap(),
+                    Err(crate::HyperlightError::ExecutionCanceledByHost())
+                ));
+            });
+            assert!(sandbox.status().is_unrecoverable());
+            assert!(matches!(
+                sandbox.snapshot(),
+                Err(crate::HyperlightError::UnsupportedSmpOperation)
+            ));
+            assert!(matches!(
+                sandbox.call::<u32>("step", 7u32),
+                Err(crate::HyperlightError::UnrecoverableSandbox)
+            ));
         }
     }
 
@@ -575,7 +733,7 @@ mod tests {
             let requests: Vec<_> = (0..count)
                 .map(|id| virtq::tests::prepare_echo(&layout, &host, id))
                 .collect();
-            let (queues, h2g, window) =
+            let (queues, h2g, window, _) =
                 virtq::bind_smp_queues(&layout, &host, host.acquire_scratch_lease().unwrap())
                     .unwrap();
             let partition = Partition::new(&Kvm::new().unwrap(), count, window, 0, &cfg).unwrap();

@@ -59,7 +59,21 @@ send_next:
     cmp %r12d, %ecx
     jne 1b
     lock incl counter(%rip)
+    call init_calls
     mov counter(%rip), %ebx
+    mov irq_count(%rip), %ecx
+    lea dispatch(%rip), %rax
+    outl %eax, $108
+
+dispatch:
+    mov irq_count(%rip), %r12d
+    inc %r12d
+    mov $0xf10001, %eax
+    outl %eax, $111
+1:  pause
+    cmp %r12d, irq_count(%rip)
+    jne 1b
+    call step_call
     xor %eax, %eax
     outl %eax, $108
 
@@ -179,4 +193,11 @@ reply: .incbin "reply.bin"
 reply_end:
 .balign 4
 reply_len: .long reply_end - reply
+.global step_request, step_len, spin_request, reply2
+step_request: .incbin "step.bin"
+step_end:
+.balign 4
+step_len: .long step_end - step_request
+spin_request: .incbin "spin.bin"
+reply2: .incbin "reply2.bin"
 .section .note.GNU-stack,"",@progbits

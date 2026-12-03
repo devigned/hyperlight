@@ -27,6 +27,7 @@ pub(crate) enum ParkExit {
 
 struct State {
     closed: bool,
+    finishing: bool,
     #[cfg(all(kvm, target_arch = "x86_64"))]
     killed: bool,
     wakes: u8,
@@ -64,6 +65,7 @@ impl Epoch {
             scratch: scratch.scratch_reservation(),
             state: Mutex::new(State {
                 closed: false,
+                finishing: false,
                 #[cfg(all(kvm, target_arch = "x86_64"))]
                 killed: false,
                 wakes: 0,
@@ -90,6 +92,7 @@ impl Epoch {
     /// Close admission before selecting targets. No callback runs under the lock.
     pub(crate) fn close(&self) -> u8 {
         let mut state = self.state.lock();
+        state.finishing = false;
         state.closed = true;
         self.changed.notify_all();
         state.running()
@@ -98,10 +101,11 @@ impl Epoch {
     #[cfg(all(kvm, target_arch = "x86_64"))]
     pub(crate) fn kill_active(&self) -> bool {
         let mut state = self.state.lock();
-        if state.closed {
+        if state.closed && !state.finishing {
             return false;
         }
         state.closed = true;
+        state.finishing = false;
         state.killed = true;
         self.changed.notify_all();
         true
@@ -115,7 +119,7 @@ impl Epoch {
     /// Remember a wake that races an AP's park.
     pub(crate) fn wake(&self, id: usize) -> Result<()> {
         let mut state = self.state.lock();
-        if state.closed || id == 0 || state.workers.get(id).is_none() {
+        if (state.closed && !state.finishing) || id == 0 || state.workers.get(id).is_none() {
             return Err(new_error!("cannot wake vCPU {id}"));
         }
         state.wakes |= 1 << id;
@@ -128,9 +132,32 @@ impl Epoch {
     pub(crate) fn cancel_runs(
         &self,
         deadline: Instant,
-        mut kick: impl FnMut(u8) -> Result<()>,
+        kick: impl FnMut(u8) -> Result<()>,
     ) -> Result<()> {
-        let mut running = self.close();
+        self.close();
+        self.stop_runs(deadline, kick)
+    }
+
+    /// Halt prevents reentry but lets admitted exits finish their queue transactions.
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    pub(crate) fn finish_runs(
+        &self,
+        deadline: Instant,
+        kick: impl FnMut(u8) -> Result<()>,
+    ) -> Result<()> {
+        {
+            let mut state = self.state.lock();
+            if !state.closed {
+                state.closed = true;
+                state.finishing = true;
+                self.changed.notify_all();
+            }
+        }
+        self.stop_runs(deadline, kick)
+    }
+
+    fn stop_runs(&self, deadline: Instant, mut kick: impl FnMut(u8) -> Result<()>) -> Result<()> {
+        let mut running = self.state.lock().running();
         while running != 0 {
             if Instant::now() >= deadline {
                 return Err(new_error!(
@@ -161,7 +188,7 @@ impl Epoch {
         mut kick: impl FnMut(u8) -> Result<()>,
     ) -> Result<CopyPermit<'_>> {
         let mut state = self.state.lock();
-        if state.closed {
+        if state.closed && !state.finishing {
             return Err(new_error!("SMP epoch is closed"));
         }
         state.copies += 1;
@@ -169,7 +196,7 @@ impl Epoch {
         let permit = CopyPermit(self);
         loop {
             let state = self.state.lock();
-            if state.closed {
+            if state.closed && !state.finishing {
                 return Err(new_error!("SMP epoch closed during queue rendezvous"));
             }
             if Instant::now() >= deadline {
@@ -182,7 +209,7 @@ impl Epoch {
             drop(state);
             kick(running)?;
             let mut state = self.state.lock();
-            if !state.closed && state.running() == running {
+            if (!state.closed || state.finishing) && state.running() == running {
                 self.changed.wait_for(
                     &mut state,
                     deadline
@@ -197,11 +224,16 @@ impl Epoch {
     /// is idle. A detached chain prevents reuse even after its worker exits.
     pub(crate) fn drain(&self) -> Result<ScratchLeaseToken> {
         self.close();
+        self.wait_idle();
+        Ok(self.scratch.acquire()?)
+    }
+
+    pub(crate) fn wait_idle(&self) -> u8 {
         let mut state = self.state.lock();
         self.changed.wait_while(&mut state, |s| {
             s.copies != 0 || s.workers.iter().any(|p| *p != Phase::Idle)
         });
-        Ok(self.scratch.acquire()?)
+        state.wakes
     }
 }
 
@@ -283,7 +315,7 @@ impl<L> Worker<'_, L> {
             .changed
             .wait_while(&mut state, |s| !s.closed && s.copies != 0);
         if state.closed {
-            return Err(new_error!("vCPU {id} belongs to a closed epoch"));
+            return Err(crate::HyperlightError::ExecutionCanceledByHost());
         }
         if state.workers[id] != Phase::Admitted {
             return Err(new_error!("vCPU {id} is not admitted for entry"));
@@ -314,6 +346,37 @@ mod tests {
 
     use super::*;
     use crate::mem::shared_mem::ExclusiveSharedMemory;
+
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    #[test]
+    fn halt_finishes_admitted_copies_but_kill_revokes_them() {
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let epoch = Epoch::new(2, &host).unwrap();
+        let mut worker = epoch.admit(1, ()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        worker
+            .cycle(
+                || (),
+                |(), _| {
+                    epoch.finish_runs(deadline, |_| unreachable!()).unwrap();
+                    assert!(epoch.admit(0, ()).is_err());
+                    drop(epoch.pause_for_copy(deadline, |_| unreachable!()).unwrap());
+                    assert!(epoch.kill_active());
+                    assert!(epoch.pause_for_copy(deadline, |_| unreachable!()).is_err());
+                },
+            )
+            .unwrap();
+        assert!(
+            worker
+                .cycle(|| panic!("reentered after halt"), |(): (), _| ())
+                .is_err()
+        );
+        drop(worker);
+        assert!(epoch.drain().unwrap().guards(&host));
+    }
 
     #[test]
     fn copy_rendezvous_stops_and_reopens_run_entry() {

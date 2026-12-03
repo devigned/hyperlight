@@ -45,14 +45,19 @@ impl Image {
         }
         let elf = ElfInfo::new(bytes)?;
         let count = config.get_num_vcpus();
-        if !(2..=8).contains(&count)
-            || elf
-                .guest_features()
-                .and_then(|f| f.smp_max_vcpus())
-                .unwrap_or(0)
-                < count
-        {
-            return Err(new_error!("SMP ELF does not support {count} vCPUs"));
+        if !(2..=8).contains(&count) {
+            return Err(new_error!(
+                "SMP execution requires 2 to 8 vCPUs, got {count}"
+            ));
+        }
+        let Some(max) = elf.guest_features().and_then(|f| f.smp_max_vcpus()) else {
+            return Err(crate::HyperlightError::GuestNotSmpCapable { requested: count });
+        };
+        if count > max {
+            return Err(crate::HyperlightError::InvalidVcpuCount {
+                requested: count,
+                max,
+            });
         }
         if elf
             .guest_bin_version()
@@ -180,7 +185,7 @@ impl Image {
         Ok(scratch.copy_from_slice(&self.tables, self.layout.get_pt_base_scratch_offset())?)
     }
 
-    fn contains(&self, va: u64, writable: bool, executable: bool) -> bool {
+    pub(super) fn contains(&self, va: u64, writable: bool, executable: bool) -> bool {
         let Some(offset) = va.checked_sub(self.base) else {
             return false;
         };

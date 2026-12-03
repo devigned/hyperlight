@@ -195,9 +195,7 @@ impl SandboxConfiguration {
     /// Sets the number of logical vCPUs. The default is 1.
     ///
     /// Returns an error unless `1 <= n <= MAX_VCPUS` (64). A count above 1
-    /// additionally requires a guest that declares SMP support, and is
-    /// rejected when the sandbox is created until multi-vCPU execution is
-    /// available.
+    /// requires an SMP guest and [`crate::SandboxBuilder::build_kvm_smp`].
     pub fn set_num_vcpus(&mut self, n: u32) -> crate::Result<()> {
         let max = hyperlight_common::layout::MAX_VCPUS as u32;
         if n == 0 || n > max {

@@ -38,7 +38,7 @@ pub enum SandboxStatus {
     Ready,
     /// The sandbox requires a successful restore before further use.
     Poisoned,
-    /// The sandbox requires [`Sandbox::recreate()`] before further use.
+    /// A single-vCPU sandbox requires [`Sandbox::recreate()`]. An SMP sandbox must be discarded.
     Unrecoverable,
 }
 
@@ -53,7 +53,7 @@ impl SandboxStatus {
         matches!(self, Self::Poisoned)
     }
 
-    /// Returns whether the sandbox requires [`Sandbox::recreate()`].
+    /// Returns whether the sandbox must be recreated or discarded.
     pub const fn is_unrecoverable(self) -> bool {
         matches!(self, Self::Unrecoverable)
     }
@@ -80,13 +80,12 @@ impl SandboxStatus {
 /// A restore failure that prevents Hyperlight from establishing valid base
 /// memory mappings can leave the sandbox
 /// [`Unrecoverable`](SandboxStatus::Unrecoverable). Further restore attempts and
-/// guest operations are rejected. Use [`recreate()`](Self::recreate) to make it
-/// ready again.
+/// guest operations are rejected. Use [`recreate()`](Self::recreate) for a
+/// single-vCPU sandbox. Discard an unrecoverable SMP sandbox.
 pub struct Sandbox {
     status: SandboxStatus,
     pub(crate) host_funcs: Arc<FunctionRegistry>,
-    pub(crate) mem_mgr: SandboxMemoryManager<HostSharedMemory>,
-    vm: HyperlightVm,
+    backend: Backend,
     /// If the current state of the sandbox has been captured in a snapshot,
     /// that snapshot is stored here.
     pub(crate) snapshot: Option<Arc<Snapshot>>,
@@ -97,6 +96,42 @@ pub struct Sandbox {
     /// Configuration for [`recreate()`](Self::recreate). [`log_level()`](Self::log_level)
     /// updates its guest log level.
     config: crate::sandbox::SandboxConfiguration,
+}
+
+pub(crate) struct SingleCpu {
+    pub(crate) mem_mgr: SandboxMemoryManager<HostSharedMemory>,
+    vm: HyperlightVm,
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the single-vCPU VM and memory manager inline"
+)]
+enum Backend {
+    Single(SingleCpu),
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    Smp(
+        Box<crate::hypervisor::virtual_machine::kvm::SmpSandbox>,
+        std::time::Duration,
+    ),
+}
+
+impl Backend {
+    fn single(&self) -> Result<&SingleCpu> {
+        match self {
+            Self::Single(cpu) => Ok(cpu),
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Smp(..) => Err(HyperlightError::UnsupportedSmpOperation),
+        }
+    }
+
+    fn single_mut(&mut self) -> Result<&mut SingleCpu> {
+        match self {
+            Self::Single(cpu) => Ok(cpu),
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Smp(..) => Err(HyperlightError::UnsupportedSmpOperation),
+        }
+    }
 }
 
 /// Deprecated name for [`Sandbox`].
@@ -136,6 +171,32 @@ fn normalize_page_table_roots(roots: Vec<u64>, active_root: u64) -> Vec<u64> {
 }
 
 impl Sandbox {
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    pub(crate) fn from_smp(
+        cpu: crate::hypervisor::virtual_machine::kvm::SmpSandbox,
+        host_funcs: Arc<FunctionRegistry>,
+        config: super::SandboxConfiguration,
+        timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            backend: Backend::Smp(Box::new(cpu), timeout),
+            host_funcs,
+            config,
+            status: SandboxStatus::Ready,
+            snapshot: None,
+            pt_root_finder: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn single_cpu(&self) -> &SingleCpu {
+        self.backend.single().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn single_cpu_mut(&mut self) -> &mut SingleCpu {
+        self.backend.single_mut().unwrap()
+    }
     fn check_ready(&self) -> Result<()> {
         match self.status {
             SandboxStatus::Ready => Ok(()),
@@ -165,8 +226,7 @@ impl Sandbox {
         Self {
             status: SandboxStatus::Ready,
             host_funcs,
-            mem_mgr: mgr,
-            vm,
+            backend: Backend::Single(SingleCpu { mem_mgr: mgr, vm }),
             snapshot: None,
             pt_root_finder: None,
             config,
@@ -177,8 +237,12 @@ impl Sandbox {
     ///
     /// The setting is reapplied after restoring a snapshot.
     pub fn log_level(&mut self, log_level: LevelFilter) -> Result<()> {
+        self.backend.single()?;
         self.check_ready()?;
-        self.mem_mgr.request_guest_log_level_update(log_level)?;
+        self.backend
+            .single_mut()?
+            .mem_mgr
+            .request_guest_log_level_update(log_level)?;
         self.config.set_max_guest_log_level(log_level);
         Ok(())
     }
@@ -473,11 +537,12 @@ impl Sandbox {
     /// ```
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn snapshot_with_options(&mut self, options: &SnapshotOptions) -> Result<Arc<Snapshot>> {
+        self.backend.single()?;
         self.check_ready()?;
         // Unpacked in full so that a new option has to decide whether the
         // cached plain snapshot still answers it.
         let SnapshotOptions { scratch_size } = options;
-        let current = self.mem_mgr.layout.get_scratch_size();
+        let current = self.backend.single_mut()?.mem_mgr.layout.get_scratch_size();
         let scratch_size = scratch_size.unwrap_or(current);
 
         if scratch_size == current {
@@ -487,28 +552,33 @@ impl Sandbox {
             return self.capture_snapshot(scratch_size);
         }
 
-        self.mem_mgr.layout.with_scratch_size(scratch_size)?;
+        self.backend
+            .single_mut()?
+            .mem_mgr
+            .layout
+            .with_scratch_size(scratch_size)?;
         self.capture_snapshot(scratch_size)
     }
 
     /// Capture a snapshot whose scratch has `scratch_size` bytes. The sandbox
     /// continues from it.
     fn capture_snapshot(&mut self, scratch_size: usize) -> Result<Arc<Snapshot>> {
-        self.mem_mgr.clear_abort_buffers();
+        let cpu = self.backend.single_mut()?;
+        cpu.mem_mgr.clear_abort_buffers();
 
-        let mapped_regions_iter = self.vm.get_mapped_regions();
+        let mapped_regions_iter = cpu.vm.get_mapped_regions();
         let mapped_regions_vec: Vec<MemoryRegion> = mapped_regions_iter.cloned().collect();
         // Get CR3 from the vCPU
-        let cr3 = self
+        let cr3 = cpu
             .vm
             .get_root_pt()
             .map_err(|e| HyperlightError::HyperlightVmError(e.into()))?;
         // Use the callback if set, otherwise just CR3
         let root_pt_gpas = if let Some(finder) = &self.pt_root_finder {
             let snapshot = SnapshotMemoryReader {
-                memory: &self.mem_mgr.shared_mem,
+                memory: &cpu.mem_mgr.shared_mem,
             };
-            let roots = self
+            let roots = cpu
                 .mem_mgr
                 .scratch_mem
                 .with_contents(|scratch| finder(&snapshot, scratch, cr3))??;
@@ -517,20 +587,20 @@ impl Sandbox {
             vec![cr3]
         };
 
-        let stack_top_gpa = self.vm.get_stack_top();
-        let sregs = self
+        let stack_top_gpa = cpu.vm.get_stack_top();
+        let sregs = cpu
             .vm
             .get_snapshot_sregs()
             .map_err(|e| HyperlightError::HyperlightVmError(e.into()))?;
         #[cfg(target_arch = "x86_64")]
-        let msrs = self
+        let msrs = cpu
             .vm
             .get_msr_reset_state()
             .map_err(|e| HyperlightError::HyperlightVmError(e.into()))?;
-        let next_action = self.vm.get_next_action();
+        let next_action = cpu.vm.get_next_action();
         let host_functions = (&*self.host_funcs).into();
 
-        let memory_snapshot = self.mem_mgr.snapshot(
+        let memory_snapshot = cpu.mem_mgr.snapshot(
             mapped_regions_vec,
             &root_pt_gpas,
             stack_top_gpa,
@@ -548,7 +618,8 @@ impl Sandbox {
             self.snapshot = None;
             return Err(error);
         }
-        let (snapshot_mem, scratch_mem) = match self.mem_mgr.install_captured_snapshot(&snapshot) {
+        let cpu = self.backend.single_mut()?;
+        let (snapshot_mem, scratch_mem) = match cpu.mem_mgr.install_captured_snapshot(&snapshot) {
             Ok(memory) => memory,
             Err(error) => {
                 self.status = SandboxStatus::Unrecoverable;
@@ -556,19 +627,19 @@ impl Sandbox {
                 return Err(error);
             }
         };
-        if let Err(error) = self.vm.update_snapshot_mapping(snapshot_mem) {
+        if let Err(error) = cpu.vm.update_snapshot_mapping(snapshot_mem) {
             self.status = SandboxStatus::Unrecoverable;
             self.snapshot = None;
             return Err(HyperlightVmError::UpdateRegion(error).into());
         }
         if let Some(scratch_mem) = scratch_mem
-            && let Err(error) = self.vm.update_scratch_mapping(scratch_mem)
+            && let Err(error) = cpu.vm.update_scratch_mapping(scratch_mem)
         {
             self.status = SandboxStatus::Unrecoverable;
             self.snapshot = None;
             return Err(HyperlightVmError::UpdateRegion(error).into());
         }
-        if let Err(error) = self.vm.apply_sregs(snapshot.root_pt_gpa(), &sregs) {
+        if let Err(error) = cpu.vm.apply_sregs(snapshot.root_pt_gpa(), &sregs) {
             self.status = SandboxStatus::Poisoned;
             self.snapshot = None;
             return Err(HyperlightVmError::Restore(error.into()).into());
@@ -579,9 +650,10 @@ impl Sandbox {
     }
 
     fn remove_dynamic_mappings(&mut self) -> Result<()> {
-        let regions = self.vm.get_mapped_regions().cloned().collect::<Vec<_>>();
+        let cpu = self.backend.single_mut()?;
+        let regions = cpu.vm.get_mapped_regions().cloned().collect::<Vec<_>>();
         for region in &regions {
-            self.vm
+            cpu.vm
                 .unmap_region(region)
                 .map_err(HyperlightVmError::UnmapRegion)?;
         }
@@ -592,12 +664,13 @@ impl Sandbox {
         let hypervisor = get_available_hypervisor().ok_or(HyperlightError::NoHypervisorFound())?;
         let reset =
             hypervisor.resolve_memory_reset_strategy(self.config.get_memory_reset_strategy())?;
-        let (snapshot_mem, scratch_mem) = self.mem_mgr.restore_snapshot(snapshot, reset)?;
-        self.vm
+        let cpu = self.backend.single_mut()?;
+        let (snapshot_mem, scratch_mem) = cpu.mem_mgr.restore_snapshot(snapshot, reset)?;
+        cpu.vm
             .update_snapshot_mapping(snapshot_mem)
             .map_err(HyperlightVmError::UpdateRegion)?;
         if let Some(scratch_mem) = scratch_mem {
-            self.vm
+            cpu.vm
                 .update_scratch_mapping(scratch_mem)
                 .map_err(HyperlightVmError::UpdateRegion)?;
         }
@@ -698,6 +771,7 @@ impl Sandbox {
     /// ```
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn restore(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
+        self.backend.single()?;
         if self.status.is_unrecoverable() {
             return Err(HyperlightError::UnrecoverableSandbox);
         }
@@ -755,7 +829,8 @@ impl Sandbox {
         }
 
         // Restore captured MSR state as part of the x86_64 vCPU reset.
-        self.vm
+        let cpu = self.backend.single_mut()?;
+        cpu.vm
             .reset_vcpu(
                 snapshot.root_pt_gpa(),
                 sregs,
@@ -764,13 +839,12 @@ impl Sandbox {
             )
             .map_err(HyperlightVmError::Restore)?;
 
-        self.vm.set_stack_top(snapshot.stack_top_gva());
-        self.vm.set_next_action(snapshot.next_action());
+        cpu.vm.set_stack_top(snapshot.stack_top_gva());
+        cpu.vm.set_next_action(snapshot.next_action());
 
-        self.mem_mgr
-            .request_libc_rng_reseed(rand::random::<u32>())?;
+        cpu.mem_mgr.request_libc_rng_reseed(rand::random::<u32>())?;
         if let Some(log_level) = self.config.get_max_guest_log_level() {
-            self.mem_mgr.request_guest_log_level_update(log_level)?;
+            cpu.mem_mgr.request_guest_log_level_update(log_level)?;
         }
 
         // The restored snapshot is now our most current snapshot
@@ -831,12 +905,17 @@ impl Sandbox {
     /// ```
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn recreate(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
+        self.backend.single()?;
         let mut recreated =
             Self::build_from_snapshot(snapshot, self.host_funcs.clone(), self.config)?;
         recreated.pt_root_finder = self.pt_root_finder.take();
 
         let old = std::mem::replace(self, recreated);
-        self.vm.adopt_interrupt_handle(old.vm);
+        match old.backend {
+            Backend::Single(cpu) => self.backend.single_mut()?.vm.adopt_interrupt_handle(cpu.vm),
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Backend::Smp(..) => unreachable!("checked above"),
+        }
         Ok(())
     }
 
@@ -884,6 +963,7 @@ impl Sandbox {
         func_name: &str,
         args: impl ParameterTuple,
     ) -> Result<Output> {
+        self.backend.single()?;
         self.check_ready()?;
         let snapshot = self.snapshot()?;
         let res = self.call(func_name, args);
@@ -1004,6 +1084,7 @@ impl Sandbox {
     /// for the lifetime of `self`.
     #[instrument(err(Debug), skip(self, rgn), parent = Span::current())]
     pub unsafe fn map_region(&mut self, rgn: &MemoryRegion) -> Result<()> {
+        self.backend.single()?;
         self.check_ready()?;
         if rgn.flags.contains(MemoryRegionFlags::WRITE) {
             // TODO: Implement support for writable mappings, which
@@ -1013,7 +1094,8 @@ impl Sandbox {
         }
 
         // Map first so overlaps are rejected before resetting the snapshot
-        unsafe { self.vm.map_region(rgn) }.map_err(HyperlightVmError::MapRegion)?;
+        unsafe { self.backend.single_mut()?.vm.map_region(rgn) }
+            .map_err(HyperlightVmError::MapRegion)?;
         self.snapshot = None;
         Ok(())
     }
@@ -1032,14 +1114,16 @@ impl Sandbox {
     /// is currently poisoned. Use [`restore()`](Self::restore) to recover from a poisoned state.
     #[instrument(err(Debug), skip(self, file_path, guest_base), parent = Span::current())]
     pub fn map_file_cow(&mut self, file_path: &Path, guest_base: u64) -> Result<u64> {
+        self.backend.single()?;
         self.check_ready()?;
 
+        let cpu = self.backend.single_mut()?;
         // Phase 1: host-side OS work (open file, create mapping)
         let mut prepared = prepare_file_cow(file_path, guest_base)?;
 
         // Validate that the full mapped range doesn't overlap the
         // sandbox's primary shared memory region.
-        let shared_size = self.mem_mgr.shared_mem.gpa_span_len() as u64;
+        let shared_size = cpu.mem_mgr.shared_mem.gpa_span_len() as u64;
         let base_addr = crate::mem::layout::SandboxMemoryLayout::BASE_ADDRESS as u64;
         let shared_end = base_addr.checked_add(shared_size).ok_or_else(|| {
             crate::HyperlightError::Error("shared memory end overflow".to_string())
@@ -1062,7 +1146,7 @@ impl Sandbox {
         // Phase 2: VM-side work (map into guest address space)
         let region = prepared.to_memory_region()?;
 
-        unsafe { self.vm.map_region(&region) }
+        unsafe { cpu.vm.map_region(&region) }
             .map_err(HyperlightVmError::MapRegion)
             .map_err(crate::HyperlightError::HyperlightVmError)?;
 
@@ -1113,6 +1197,27 @@ impl Sandbox {
         args: Vec<ParameterValue>,
     ) -> Result<ReturnValue> {
         self.check_ready()?;
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        if let Backend::Smp(cpu, timeout) = &mut self.backend {
+            let deadline = std::time::Instant::now()
+                .checked_add(*timeout)
+                .ok_or_else(|| crate::new_error!("SMP call deadline overflows"))?;
+            let call = FunctionCall::new(
+                function_name.into(),
+                Some(args),
+                FunctionCallType::Guest,
+                return_type,
+            );
+            // An unwind drops the machine taken by this call.
+            self.status = SandboxStatus::Unrecoverable;
+            let result = cpu.call(&call, &self.host_funcs, deadline);
+            if cpu.ready() {
+                self.status = SandboxStatus::Ready;
+            }
+            return result?
+                .into_inner()
+                .map_err(|e| HyperlightError::GuestError(e.code, e.message));
+        }
         self.with_guest_execution(|sbox| {
             let fc = FunctionCall::new(
                 function_name.to_string(),
@@ -1121,10 +1226,19 @@ impl Sandbox {
                 return_type,
             );
 
-            let cid = sbox.mem_mgr.write_guest_function_call(&fc)?;
+            let cid = sbox
+                .backend
+                .single_mut()?
+                .mem_mgr
+                .write_guest_function_call(&fc)?;
             sbox.dispatch_guest_call()?;
 
-            let guest_result = sbox.mem_mgr.read_h2g_result_from_g2h(cid)?.into_inner();
+            let guest_result = sbox
+                .backend
+                .single_mut()?
+                .mem_mgr
+                .read_h2g_result_from_g2h(cid)?
+                .into_inner();
 
             match guest_result {
                 Ok(val) => Ok(val),
@@ -1148,9 +1262,9 @@ impl Sandbox {
         // ===== KILL() TIMING POINT 1 =====
         // Cancellation set before this reset is ignored for this operation.
         // Cancellation during request preparation must reach the VM.
-        self.vm.clear_cancel();
+        self.backend.single_mut()?.vm.clear_cancel();
         let result = op(self);
-        self.mem_mgr.clear_abort_buffers();
+        self.backend.single_mut()?.mem_mgr.clear_abort_buffers();
 
         if result.as_ref().is_err_and(HyperlightError::is_poison_error) {
             self.poison();
@@ -1160,8 +1274,9 @@ impl Sandbox {
     }
 
     fn dispatch_guest_call(&mut self) -> Result<()> {
-        self.vm
-            .dispatch_call_from_host(&mut self.mem_mgr, &self.host_funcs)
+        let cpu = self.backend.single_mut()?;
+        cpu.vm
+            .dispatch_call_from_host(&mut cpu.mem_mgr, &self.host_funcs)
             .map_err(|error| {
                 let (error, should_poison) = error.promote();
                 if should_poison {
@@ -1198,7 +1313,11 @@ impl Sandbox {
     /// # }
     /// ```
     pub fn interrupt_handle(&self) -> Arc<dyn InterruptHandle> {
-        self.vm.interrupt_handle()
+        match &self.backend {
+            Backend::Single(cpu) => cpu.vm.interrupt_handle(),
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Backend::Smp(cpu, _) => cpu.interrupt_handle(),
+        }
     }
 
     /// Generate a crash dump of the current state of the VM underlying this sandbox.
@@ -1239,7 +1358,8 @@ impl Sandbox {
     #[cfg(crashdump)]
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn generate_crashdump(&mut self) -> Result<()> {
-        crate::hypervisor::crashdump::generate_crashdump(&self.vm, &mut self.mem_mgr, None)
+        let cpu = self.backend.single_mut()?;
+        crate::hypervisor::crashdump::generate_crashdump(&cpu.vm, &mut cpu.mem_mgr, None)
     }
 
     /// Generate a crash dump of the current state of the VM, writing to `dir`.
@@ -1251,9 +1371,10 @@ impl Sandbox {
     #[cfg(crashdump)]
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn generate_crashdump_to_dir(&mut self, dir: impl Into<PathBuf>) -> Result<()> {
+        let cpu = self.backend.single_mut()?;
         crate::hypervisor::crashdump::generate_crashdump(
-            &self.vm,
-            &mut self.mem_mgr,
+            &cpu.vm,
+            &mut cpu.mem_mgr,
             Some(dir.into()),
         )
     }
@@ -1296,11 +1417,12 @@ impl Sandbox {
 
     /// Returns the sandbox lifecycle status.
     ///
-    /// * [`Ready`](SandboxStatus::Ready) permits guest operations and snapshots.
+    /// * [`Ready`](SandboxStatus::Ready) permits guest operations. Single-vCPU
+    ///   sandboxes also support snapshots.
     /// * [`Poisoned`](SandboxStatus::Poisoned) rejects guest operations and
     ///   snapshots. A successful [`restore()`](Self::restore) makes it ready.
     /// * [`Unrecoverable`](SandboxStatus::Unrecoverable) rejects all
-    ///   operations except [`recreate()`](Self::recreate).
+    ///   guest operations. Only single-vCPU sandboxes support [`recreate()`](Self::recreate).
     pub fn status(&self) -> SandboxStatus {
         self.status
     }
@@ -1331,7 +1453,7 @@ impl Sandbox {
     /// # }
     /// ```
     pub fn scratch_allocated_bytes(&self) -> Result<u64> {
-        self.mem_mgr.scratch_allocated_bytes()
+        self.backend.single()?.mem_mgr.scratch_allocated_bytes()
     }
 }
 
@@ -1456,26 +1578,36 @@ mod tests {
     }
 
     fn free_scratch_page(sandbox: &Sandbox) -> (u64, usize) {
-        let gpa = sandbox.mem_mgr.layout.get_transport_arena().base_addr()
+        let gpa = sandbox
+            .single_cpu()
+            .mem_mgr
+            .layout
+            .get_transport_arena()
+            .base_addr()
             - hyperlight_common::vmem::PAGE_SIZE as u64;
         assert!(
-            gpa >= sandbox.mem_mgr.first_free_scratch_gpa()
-                + sandbox.mem_mgr.scratch_allocated_bytes().unwrap()
+            gpa >= sandbox.single_cpu().mem_mgr.first_free_scratch_gpa()
+                + sandbox
+                    .single_cpu()
+                    .mem_mgr
+                    .scratch_allocated_bytes()
+                    .unwrap()
         );
-        let base =
-            hyperlight_common::layout::scratch_base_gpa(sandbox.mem_mgr.scratch_mem.mem_size());
+        let base = hyperlight_common::layout::scratch_base_gpa(
+            sandbox.single_cpu().mem_mgr.scratch_mem.mem_size(),
+        );
         (gpa, usize::try_from(gpa - base).unwrap())
     }
 
     fn assert_virtq_attached(sbox: &Sandbox) {
-        assert!(sbox.mem_mgr.has_g2h_consumer());
-        assert!(sbox.mem_mgr.h2g_consumer.is_some());
+        assert!(sbox.single_cpu().mem_mgr.has_g2h_consumer());
+        assert!(sbox.single_cpu().mem_mgr.h2g_consumer.is_some());
     }
 
     #[cfg(all(target_os = "linux", not(miri)))]
     fn assert_scratch_matches_gpa_offset(sbox: &Sandbox) {
         use crate::mem::shared_mem::GUEST_MEMORY_ALIGNMENT;
-        let scratch = &sbox.mem_mgr.scratch_mem;
+        let scratch = &sbox.single_cpu().mem_mgr.scratch_mem;
         let gpa = hyperlight_common::layout::scratch_base_gpa(scratch.mem_size()) as usize;
         if scratch.mem_size() >= GUEST_MEMORY_ALIGNMENT && gpa.is_multiple_of(page_size::get()) {
             assert_eq!(
@@ -1534,7 +1666,7 @@ mod tests {
         let same = sbox.snapshot_with_options(&scratch(8 << 20)).unwrap();
         assert!(Arc::ptr_eq(&same, &full));
         let small = sbox.snapshot_with_options(&scratch(small_size)).unwrap();
-        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), small_size);
+        assert_eq!(sbox.single_cpu().mem_mgr.scratch_mem.mem_size(), small_size);
         #[cfg(all(target_os = "linux", not(miri)))]
         assert_scratch_matches_gpa_offset(&sbox);
         assert!(Arc::ptr_eq(&sbox.snapshot().unwrap(), &small));
@@ -1553,7 +1685,12 @@ mod tests {
 
         // A size with room for the transport but not the page tables fails
         // when the snapshot is built, and leaves the sandbox usable.
-        let no_pt_room = sbox.mem_mgr.layout.min_scratch().next_multiple_of(page);
+        let no_pt_room = sbox
+            .single_cpu()
+            .mem_mgr
+            .layout
+            .min_scratch()
+            .next_multiple_of(page);
         assert!(matches!(
             sbox.snapshot_with_options(&scratch(no_pt_room)),
             Err(HyperlightError::MemoryRequestTooSmall(..))
@@ -1563,7 +1700,7 @@ mod tests {
 
         for _ in 0..3 {
             sbox.restore(small.clone()).unwrap();
-            assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), small_size);
+            assert_eq!(sbox.single_cpu().mem_mgr.scratch_mem.mem_size(), small_size);
             #[cfg(all(target_os = "linux", not(miri)))]
             assert_scratch_matches_gpa_offset(&sbox);
             let echo: String = sbox.call("Echo", "hello".to_string()).unwrap();
@@ -1581,14 +1718,14 @@ mod tests {
         small.save(dir.path(), &tag).unwrap();
         let loaded = crate::sandbox::snapshot::Snapshot::checked_load(dir.path(), tag).unwrap();
         sbox.restore(Arc::new(loaded)).unwrap();
-        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), small_size);
+        assert_eq!(sbox.single_cpu().mem_mgr.scratch_mem.mem_size(), small_size);
         #[cfg(all(target_os = "linux", not(miri)))]
         assert_scratch_matches_gpa_offset(&sbox);
         let echo: String = sbox.call("Echo", "loaded".to_string()).unwrap();
         assert_eq!(echo, "loaded");
 
         sbox.restore(full).unwrap();
-        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 8 << 20);
+        assert_eq!(sbox.single_cpu().mem_mgr.scratch_mem.mem_size(), 8 << 20);
         #[cfg(all(target_os = "linux", not(miri)))]
         assert_scratch_matches_gpa_offset(&sbox);
         let echo: String = sbox.call("Echo", "back".to_string()).unwrap();
@@ -1610,12 +1747,12 @@ mod tests {
 
         let large = sbox.snapshot_with_options(&scratch(16 << 20)).unwrap();
         assert_eq!(large.layout().get_scratch_size(), 16 << 20);
-        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 16 << 20);
+        assert_eq!(sbox.single_cpu().mem_mgr.scratch_mem.mem_size(), 16 << 20);
         sbox.call::<()>("AllocAndWritePattern", 8u64 << 20).unwrap();
 
         for _ in 0..2 {
             sbox.restore(large.clone()).unwrap();
-            assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 16 << 20);
+            assert_eq!(sbox.single_cpu().mem_mgr.scratch_mem.mem_size(), 16 << 20);
             sbox.call::<()>("AllocAndWritePattern", 8u64 << 20).unwrap();
             let echo: String = sbox.call("Echo", "grown".to_string()).unwrap();
             assert_eq!(echo, "grown");
@@ -1681,7 +1818,7 @@ mod tests {
                 assert_eq!(sbox.call::<i32>(release, ()).unwrap(), len);
                 assert_eq!(sbox.call::<i32>(hold, chunks(!seed)).unwrap(), len);
                 sbox.restore(snapshot).unwrap();
-                assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), size);
+                assert_eq!(sbox.single_cpu().mem_mgr.scratch_mem.mem_size(), size);
 
                 // Bytes through both pools, which recycle the held slots after
                 // a restore. The held chunks read from their captured copy, so
@@ -1709,7 +1846,7 @@ mod tests {
             // and hold chunks there.
             let back = sbox.snapshot_with_options(&scratch(8 << 20)).unwrap();
             sbox.restore(back).unwrap();
-            assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 8 << 20);
+            assert_eq!(sbox.single_cpu().mem_mgr.scratch_mem.mem_size(), 8 << 20);
             let last = chunks(seed + 0x21);
             assert_eq!(sbox.call::<i32>(hold, last.clone()).unwrap(), len);
             assert_eq!(read_back(&mut sbox, read), last.concat());
@@ -1737,10 +1874,15 @@ mod tests {
                 if *code == ErrorCode::MallocFailed as u8 && msg.contains("Out of physical memory")),
             "{err:?}"
         );
-        let size = sbox.mem_mgr.scratch_mem.mem_size();
+        let size = sbox.single_cpu().mem_mgr.scratch_mem.mem_size();
         let offset = size - hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET as usize;
-        let allocator = sbox.mem_mgr.scratch_mem.read::<u64>(offset).unwrap();
-        let arena = sbox.mem_mgr.layout.get_transport_arena();
+        let allocator = sbox
+            .single_cpu()
+            .mem_mgr
+            .scratch_mem
+            .read::<u64>(offset)
+            .unwrap();
+        let arena = sbox.single_cpu().mem_mgr.layout.get_transport_arena();
         // The failed allocation moved the pointer past the arena base. The
         // limit is the arena, and nothing was handed out inside it.
         assert!(allocator > arena.base_addr(), "{allocator:#x}");
@@ -1800,8 +1942,8 @@ mod tests {
 
         let small = sbox.snapshot_with_options(&scratch(2 << 20)).unwrap();
 
-        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 2 << 20);
-        assert_eq!(sbox.vm.get_mapped_regions().count(), 0);
+        assert_eq!(sbox.single_cpu().mem_mgr.scratch_mem.mem_size(), 2 << 20);
+        assert_eq!(sbox.single_cpu().vm.get_mapped_regions().count(), 0);
         assert!(Arc::ptr_eq(&sbox.snapshot().unwrap(), &small));
         assert_virtq_attached(&sbox);
         assert_eq!(sbox.call::<i32>("GetStatic", ()).unwrap(), 42);
@@ -1820,7 +1962,7 @@ mod tests {
         };
 
         fn requests(sbox: &Sandbox) -> [u64; 2] {
-            let scratch = &sbox.mem_mgr.scratch_mem;
+            let scratch = &sbox.single_cpu().mem_mgr.scratch_mem;
             [
                 SCRATCH_TOP_LIBC_RNG_SEED_OFFSET,
                 SCRATCH_TOP_GUEST_LOG_LEVEL_OFFSET,
@@ -1844,7 +1986,7 @@ mod tests {
 
         sbox.snapshot_with_options(&scratch(2 << 20)).unwrap();
 
-        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), 2 << 20);
+        assert_eq!(sbox.single_cpu().mem_mgr.scratch_mem.mem_size(), 2 << 20);
         assert_eq!(requests(&sbox), pending);
     }
 
@@ -1901,7 +2043,7 @@ mod tests {
             (&branch, 4 << 20, 11),
         ] {
             sbox.restore(snapshot.clone()).unwrap();
-            assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), size);
+            assert_eq!(sbox.single_cpu().mem_mgr.scratch_mem.mem_size(), size);
             assert_eq!(sbox.call::<i32>("GetStatic", ()).unwrap(), value);
         }
 
@@ -1913,7 +2055,7 @@ mod tests {
             .build()
             .unwrap();
         target.restore(Arc::new(loaded)).unwrap();
-        assert_eq!(target.mem_mgr.scratch_mem.mem_size(), 4 << 20);
+        assert_eq!(target.single_cpu().mem_mgr.scratch_mem.mem_size(), 4 << 20);
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 11);
     }
 
@@ -1925,6 +2067,7 @@ mod tests {
             .build()
             .unwrap();
         let fault_plan = sandbox
+            .single_cpu_mut()
             .vm
             .inject_vm_faults([VmOperation::Map(MemoryRegionType::Scratch)]);
 
@@ -2203,9 +2346,14 @@ mod tests {
             }
             let mut sandbox = result.unwrap();
             let snapshot = sandbox.snapshot().unwrap();
-            let base = sandbox.mem_mgr.scratch_mem.base_addr();
+            let base = sandbox.single_cpu().mem_mgr.scratch_mem.base_addr();
             let (gpa, offset) = free_scratch_page(&sandbox);
-            sandbox.mem_mgr.scratch_mem.write(offset, u64::MAX).unwrap();
+            sandbox
+                .single_cpu()
+                .mem_mgr
+                .scratch_mem
+                .write(offset, u64::MAX)
+                .unwrap();
             assert_eq!(
                 sandbox
                     .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
@@ -2217,7 +2365,10 @@ mod tests {
 
             let replaces =
                 cfg!(target_os = "windows") && strategy != MemoryResetStrategy::ZeroInPlace;
-            assert_eq!(sandbox.mem_mgr.scratch_mem.base_addr() != base, replaces);
+            assert_eq!(
+                sandbox.single_cpu().mem_mgr.scratch_mem.base_addr() != base,
+                replaces
+            );
             assert_eq!(
                 sandbox
                     .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
@@ -2247,8 +2398,14 @@ mod tests {
                 .unwrap();
             let snapshot = sandbox.snapshot().unwrap();
             let (gpa, offset) = free_scratch_page(&sandbox);
-            sandbox.mem_mgr.scratch_mem.write(offset, u64::MAX).unwrap();
-            let address = (sandbox.mem_mgr.scratch_mem.base_addr() + offset) as *const libc::c_void;
+            sandbox
+                .single_cpu()
+                .mem_mgr
+                .scratch_mem
+                .write(offset, u64::MAX)
+                .unwrap();
+            let address = (sandbox.single_cpu().mem_mgr.scratch_mem.base_addr() + offset)
+                as *const libc::c_void;
             let length = page_size::get();
             // SAFETY: The page lies within the sandbox's live scratch allocation.
             if unsafe { libc::mlock(address, length) } != 0 {
@@ -2283,7 +2440,15 @@ mod tests {
                         .unwrap(),
                     [0; 8]
                 );
-                assert_eq!(sandbox.mem_mgr.scratch_mem.read::<u64>(offset).unwrap(), 0);
+                assert_eq!(
+                    sandbox
+                        .single_cpu()
+                        .mem_mgr
+                        .scratch_mem
+                        .read::<u64>(offset)
+                        .unwrap(),
+                    0
+                );
             }
         }
     }
@@ -2322,7 +2487,10 @@ mod tests {
             .unwrap();
         sandbox.call::<i32>("AddToStatic", 42i32).unwrap();
 
-        let fault_plan = sandbox.vm.inject_vm_faults([VmOperation::RunVcpu]);
+        let fault_plan = sandbox
+            .single_cpu_mut()
+            .vm
+            .inject_vm_faults([VmOperation::RunVcpu]);
         let snapshot = sandbox.snapshot().unwrap();
         assert!(!fault_plan.is_consumed());
         assert_eq!(sandbox.status(), SandboxStatus::Ready);
@@ -2340,16 +2508,27 @@ mod tests {
             .build()
             .unwrap();
 
-        let generation = sandbox.mem_mgr.snapshot_count;
-        let ring = sandbox.mem_mgr.layout.get_transport_arena().g2h_ring_addr();
-        let scratch_base =
-            hyperlight_common::layout::scratch_base_gpa(sandbox.mem_mgr.layout.get_scratch_size());
+        let generation = sandbox.single_cpu().mem_mgr.snapshot_count;
+        let ring = sandbox
+            .single_cpu()
+            .mem_mgr
+            .layout
+            .get_transport_arena()
+            .g2h_ring_addr();
+        let scratch_base = hyperlight_common::layout::scratch_base_gpa(
+            sandbox.single_cpu().mem_mgr.layout.get_scratch_size(),
+        );
         let offset = usize::try_from(ring - scratch_base).unwrap();
 
-        sandbox.mem_mgr.scratch_mem.write::<u64>(offset, 1).unwrap();
+        sandbox
+            .single_cpu()
+            .mem_mgr
+            .scratch_mem
+            .write::<u64>(offset, 1)
+            .unwrap();
 
         sandbox.snapshot().unwrap();
-        assert_eq!(sandbox.mem_mgr.snapshot_count, generation + 1);
+        assert_eq!(sandbox.single_cpu().mem_mgr.snapshot_count, generation + 1);
         assert!(sandbox.snapshot.is_some());
 
         let expected = vec![0x5a; 2 * hyperlight_common::vmem::PAGE_SIZE + 137];
@@ -2379,13 +2558,17 @@ mod tests {
             .unwrap();
 
         sandbox.call::<i32>("AddToStatic", 5i32).unwrap();
-        sandbox.mem_mgr.transports[0]
+        sandbox.single_cpu_mut().mem_mgr.transports[0]
             .abort_buffer
             .extend_from_slice(&[0xAA; 8]);
 
         sandbox.snapshot().unwrap();
 
-        assert!(sandbox.mem_mgr.transports[0].abort_buffer.is_empty());
+        assert!(
+            sandbox.single_cpu().mem_mgr.transports[0]
+                .abort_buffer
+                .is_empty()
+        );
         assert_eq!(sandbox.status(), SandboxStatus::Ready);
     }
 
@@ -2395,7 +2578,7 @@ mod tests {
             .build()
             .unwrap();
         sandbox.call::<i32>("AddToStatic", 5i32).unwrap();
-        sandbox.mem_mgr.transports[0]
+        sandbox.single_cpu_mut().mem_mgr.transports[0]
             .abort_buffer
             .extend_from_slice(&[0xAA; 8]);
 
@@ -2403,7 +2586,10 @@ mod tests {
             .with_guest_execution(|sandbox| {
                 let call =
                     FunctionCall::new("GetStatic".into(), None, FunctionCallType::Guest, i32::TYPE);
-                sandbox.mem_mgr.write_guest_function_call(&call)?;
+                sandbox
+                    .single_cpu_mut()
+                    .mem_mgr
+                    .write_guest_function_call(&call)?;
                 assert!(!sandbox.interrupt_handle().kill());
                 sandbox.dispatch_guest_call()
             })
@@ -2411,7 +2597,11 @@ mod tests {
 
         assert_matches!(error, HyperlightError::ExecutionCanceledByHost());
         assert_eq!(sandbox.status(), SandboxStatus::Poisoned);
-        assert!(sandbox.mem_mgr.transports[0].abort_buffer.is_empty());
+        assert!(
+            sandbox.single_cpu().mem_mgr.transports[0]
+                .abort_buffer
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2431,13 +2621,17 @@ mod tests {
         ] {
             let retained_len: i32 = sandbox.call(retain, retained.clone()).unwrap();
             assert_eq!(retained_len, 6 * 1024);
-            sandbox.mem_mgr.transports[0]
+            sandbox.single_cpu_mut().mem_mgr.transports[0]
                 .abort_buffer
                 .extend_from_slice(&[0xAA; 8]);
 
             let snapshot = sandbox.snapshot().unwrap();
             assert!(!sandbox.status().is_poisoned());
-            assert!(sandbox.mem_mgr.transports[0].abort_buffer.is_empty());
+            assert!(
+                sandbox.single_cpu().mem_mgr.transports[0]
+                    .abort_buffer
+                    .is_empty()
+            );
 
             assert_eq!(sandbox.call::<i32>(release, ()).unwrap(), retained_len);
 
@@ -2458,9 +2652,9 @@ mod tests {
                 vec![Bytes::from(vec![0x5a; 6 * 1024])],
             )
             .unwrap();
-        let source_root = sandbox.vm.get_root_pt().unwrap();
+        let source_root = sandbox.single_cpu().vm.get_root_pt().unwrap();
         sandbox.snapshot().unwrap();
-        assert_eq!(sandbox.vm.get_root_pt().unwrap(), source_root);
+        assert_eq!(sandbox.single_cpu().vm.get_root_pt().unwrap(), source_root);
 
         let expected = vec![0x3c; 24 * 1024];
         let actual: Vec<u8> = sandbox.call("EchoGuestVecBytes", expected.clone()).unwrap();
@@ -2748,6 +2942,7 @@ mod tests {
     #[cfg(not(gdb))]
     fn make_unrecoverable(sandbox: &mut Sandbox, snapshot: Arc<Snapshot>) {
         sandbox
+            .single_cpu_mut()
             .vm
             .inject_vm_faults([VmOperation::Map(MemoryRegionType::Snapshot)]);
         sandbox.restore(snapshot).unwrap_err();
@@ -2773,7 +2968,7 @@ mod tests {
 
         // 1. Take snapshot 1 with no additional regions mapped
         let snapshot1 = sbox.snapshot().unwrap();
-        assert_eq!(sbox.vm.get_mapped_regions().count(), 0);
+        assert_eq!(sbox.single_cpu().vm.get_mapped_regions().count(), 0);
 
         // 2. Map a memory region
         let map_mem = allocate_guest_memory();
@@ -2781,7 +2976,7 @@ mod tests {
         let region = region_for_memory(&map_mem, guest_base, MemoryRegionFlags::READ);
 
         unsafe { sbox.map_region(&region).unwrap() };
-        assert_eq!(sbox.vm.get_mapped_regions().count(), 1);
+        assert_eq!(sbox.single_cpu().vm.get_mapped_regions().count(), 1);
         let orig_read = sbox
             .call::<Vec<u8>>(
                 "ReadMappedBuffer",
@@ -2795,11 +2990,11 @@ mod tests {
 
         // 3. Take snapshot 2 with 1 region mapped
         let snapshot2 = sbox.snapshot().unwrap();
-        assert_eq!(sbox.vm.get_mapped_regions().count(), 0);
+        assert_eq!(sbox.single_cpu().vm.get_mapped_regions().count(), 0);
 
         // 4. Re(store to snapshot 1 (should unmap the region)
         sbox.restore(snapshot1.clone()).unwrap();
-        assert_eq!(sbox.vm.get_mapped_regions().count(), 0);
+        assert_eq!(sbox.single_cpu().vm.get_mapped_regions().count(), 0);
         let is_mapped = sbox
             .call::<bool>("CheckMapped", (guest_base as u64,))
             .unwrap();
@@ -2808,7 +3003,7 @@ mod tests {
         // 5. Restore forward to snapshot 2 (should have folded the
         //    region into the snapshot)
         sbox.restore(snapshot2.clone()).unwrap();
-        assert_eq!(sbox.vm.get_mapped_regions().count(), 0);
+        assert_eq!(sbox.single_cpu().vm.get_mapped_regions().count(), 0);
         let is_mapped = sbox
             .call::<bool>("CheckMapped", (guest_base as u64,))
             .unwrap();
@@ -2855,7 +3050,7 @@ mod tests {
             !Arc::ptr_eq(&first, &second),
             "map_region must invalidate the cached snapshot"
         );
-        assert_eq!(sbox.vm.get_mapped_regions().count(), 0);
+        assert_eq!(sbox.single_cpu().vm.get_mapped_regions().count(), 0);
 
         // Every data-bearing layer is shared with the previous snapshot.
         for layer in second.snapshot_memory().layers().iter() {
@@ -2912,10 +3107,10 @@ mod tests {
         let mut target = SandboxBuilder::from_file(simple_guest_as_pathbuf())
             .build()
             .unwrap();
-        assert_eq!(target.vm.get_mapped_regions().count(), 0);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 0);
 
         target.restore(snapshot).unwrap();
-        assert_eq!(target.vm.get_mapped_regions().count(), 0);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 0);
 
         // Snapshot PTEs resolve to GPAs in the snapshot blob, so the
         // data is readable without re-mapping.
@@ -2962,15 +3157,16 @@ mod tests {
         let snapshot = sandbox.snapshot().unwrap();
         sandbox.restore(snapshot.clone()).unwrap();
         sandbox.call::<i32>("AddToStatic", 42i32).unwrap();
-        let mappings = sandbox.vm.base_mapping_state();
+        let mappings = sandbox.single_cpu().vm.base_mapping_state();
         let fault_plan = sandbox
+            .single_cpu_mut()
             .vm
             .inject_vm_faults([VmOperation::Unmap(MemoryRegionType::Snapshot)]);
 
         sandbox.restore(snapshot).unwrap();
 
         assert_eq!(sandbox.status(), SandboxStatus::Ready);
-        let new_mappings = sandbox.vm.base_mapping_state();
+        let new_mappings = sandbox.single_cpu().vm.base_mapping_state();
         // Snapshot mapping must be identical (no remap).
         assert_eq!(new_mappings.0, mappings.0);
         // On Windows, scratch is freshly allocated each restore so the
@@ -2989,6 +3185,7 @@ mod tests {
         let recovery_snapshot = sandbox.snapshot().unwrap();
         sandbox.call::<i32>("AddToStatic", 42i32).unwrap();
         let fault_plan = sandbox
+            .single_cpu_mut()
             .vm
             .inject_vm_faults([VmOperation::Map(MemoryRegionType::Snapshot)]);
 
@@ -3027,15 +3224,19 @@ mod tests {
             .unwrap()
             .evolve()
             .unwrap();
-        let mappings = target.vm.base_mapping_state();
+        let mappings = target.single_cpu().vm.base_mapping_state();
         let fault_plan = target
+            .single_cpu_mut()
             .vm
             .inject_vm_faults([VmOperation::Map(MemoryRegionType::Snapshot)]);
 
         let error = target.restore(snapshot.clone()).unwrap_err();
         assert!(matches!(error, HyperlightError::HyperlightVmError(_)));
         assert_eq!(target.status(), SandboxStatus::Unrecoverable);
-        assert_eq!(target.vm.base_mapping_state(), (Vec::new(), mappings.1));
+        assert_eq!(
+            target.single_cpu().vm.base_mapping_state(),
+            (Vec::new(), mappings.1)
+        );
         assert!(fault_plan.is_consumed());
 
         assert!(matches!(
@@ -3157,7 +3358,7 @@ mod tests {
         target.recreate(snapshot.clone()).unwrap();
 
         assert_eq!(target.status(), SandboxStatus::Ready);
-        assert_eq!(target.vm.get_mapped_regions().count(), 0);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 0);
         assert_eq!(
             target.config.get_max_guest_log_level(),
             Some(LevelFilter::ERROR)
@@ -3190,15 +3391,24 @@ mod tests {
             .unwrap()
             .evolve()
             .unwrap();
-        let snapshot_mapping = target.vm.base_mapping_state().0;
-        let scratch = ExclusiveSharedMemory::new(target.mem_mgr.scratch_mem.mem_size()).unwrap();
+        let snapshot_mapping = target.single_cpu().vm.base_mapping_state().0;
+        let scratch =
+            ExclusiveSharedMemory::new(target.single_cpu().mem_mgr.scratch_mem.mem_size()).unwrap();
         let (_, scratch) = scratch.build();
         let fault_plan = target
+            .single_cpu_mut()
             .vm
             .inject_vm_faults([VmOperation::Map(MemoryRegionType::Scratch)]);
 
-        target.vm.update_scratch_mapping(scratch).unwrap_err();
-        assert_eq!(target.vm.base_mapping_state(), (snapshot_mapping, None));
+        target
+            .single_cpu_mut()
+            .vm
+            .update_scratch_mapping(scratch)
+            .unwrap_err();
+        assert_eq!(
+            target.single_cpu().vm.base_mapping_state(),
+            (snapshot_mapping, None)
+        );
         assert!(fault_plan.is_consumed());
     }
 
@@ -3218,15 +3428,16 @@ mod tests {
             .unwrap()
             .evolve()
             .unwrap();
-        let mappings = target.vm.base_mapping_state();
+        let mappings = target.single_cpu().vm.base_mapping_state();
         let fault_plan = target
+            .single_cpu_mut()
             .vm
             .inject_vm_faults([VmOperation::Unmap(MemoryRegionType::Snapshot)]);
 
         let error = target.restore(snapshot).unwrap_err();
         assert!(matches!(error, HyperlightError::HyperlightVmError(_)));
         assert_eq!(target.status(), SandboxStatus::Unrecoverable);
-        assert_eq!(target.vm.base_mapping_state(), mappings);
+        assert_eq!(target.single_cpu().vm.base_mapping_state(), mappings);
         assert!(fault_plan.is_consumed());
     }
 
@@ -3250,18 +3461,19 @@ mod tests {
         let region = region_for_memory(&map_mem, 0x200000000_usize, MemoryRegionFlags::READ);
         unsafe { target.map_region(&region).unwrap() };
         let fault_plan = target
+            .single_cpu_mut()
             .vm
             .inject_vm_faults([VmOperation::Unmap(MemoryRegionType::Heap)]);
 
         let error = target.restore(snapshot.clone()).unwrap_err();
         assert!(matches!(error, HyperlightError::HyperlightVmError(_)));
         assert!(target.status().is_poisoned());
-        assert_eq!(target.vm.get_mapped_regions().count(), 1);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 1);
         assert!(fault_plan.is_consumed());
 
         target.restore(snapshot).unwrap();
         assert_eq!(target.status(), SandboxStatus::Ready);
-        assert_eq!(target.vm.get_mapped_regions().count(), 0);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 0);
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 42);
     }
 
@@ -3288,8 +3500,15 @@ mod tests {
         let (mapped_path, _) =
             create_test_file("hyperlight_test_partial_dynamic_unmapping.bin", &[0; 4096]);
         target.map_file_cow(&mapped_path, 0x300000000).unwrap();
-        let second_region = target.vm.get_mapped_regions().last().unwrap().clone();
+        let second_region = target
+            .single_cpu()
+            .vm
+            .get_mapped_regions()
+            .last()
+            .unwrap()
+            .clone();
         let fault_plan = target
+            .single_cpu_mut()
             .vm
             .inject_vm_faults([VmOperation::Unmap(MemoryRegionType::MappedFile)]);
 
@@ -3297,14 +3516,18 @@ mod tests {
         assert!(matches!(error, HyperlightError::HyperlightVmError(_)));
         assert!(target.status().is_poisoned());
         assert_eq!(
-            target.vm.get_mapped_regions().collect::<Vec<_>>(),
+            target
+                .single_cpu()
+                .vm
+                .get_mapped_regions()
+                .collect::<Vec<_>>(),
             vec![&second_region]
         );
         assert!(fault_plan.is_consumed());
 
         target.restore(snapshot).unwrap();
         assert_eq!(target.status(), SandboxStatus::Ready);
-        assert_eq!(target.vm.get_mapped_regions().count(), 0);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 0);
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 42);
         std::fs::remove_file(mapped_path).unwrap();
     }
@@ -3325,6 +3548,7 @@ mod tests {
         // SAFETY: `map_mem` remains alive until restore removes the mapping.
         unsafe { sandbox.map_region(&region).unwrap() };
         let fault_plan = sandbox
+            .single_cpu_mut()
             .vm
             .inject_vm_faults([VmOperation::Unmap(MemoryRegionType::Heap)]);
 
@@ -3335,7 +3559,7 @@ mod tests {
 
         sandbox.restore(recovery_snapshot).unwrap();
         assert_eq!(sandbox.status(), SandboxStatus::Ready);
-        assert_eq!(sandbox.vm.get_mapped_regions().count(), 0);
+        assert_eq!(sandbox.single_cpu().vm.get_mapped_regions().count(), 0);
         assert_eq!(sandbox.call::<i32>("GetStatic", ()).unwrap(), 0);
     }
 
@@ -3366,19 +3590,22 @@ mod tests {
                 .unwrap()
                 .evolve()
                 .unwrap();
-            let fault_plan = target.vm.inject_vm_faults([reset_operation]);
+            let fault_plan = target
+                .single_cpu_mut()
+                .vm
+                .inject_vm_faults([reset_operation]);
 
             let error = target.restore(snapshot.clone()).unwrap_err();
             assert!(matches!(error, HyperlightError::HyperlightVmError(_)));
             assert!(target.status().is_poisoned());
             assert!(fault_plan.is_consumed());
-            let (snapshot_mappings, scratch_mapping) = target.vm.base_mapping_state();
+            let (snapshot_mappings, scratch_mapping) = target.single_cpu().vm.base_mapping_state();
             assert!(!snapshot_mappings.is_empty());
             assert_eq!(
                 scratch_mapping,
                 Some((
-                    target.mem_mgr.scratch_mem.base_addr(),
-                    target.mem_mgr.scratch_mem.mem_size(),
+                    target.single_cpu().mem_mgr.scratch_mem.base_addr(),
+                    target.single_cpu().mem_mgr.scratch_mem.mem_size(),
                 ))
             );
 
@@ -3399,7 +3626,10 @@ mod tests {
         let recovery_snapshot = sandbox.snapshot().unwrap();
         sandbox.call::<i32>("AddToStatic", 42i32).unwrap();
 
-        let fault_plan = sandbox.vm.inject_vm_faults([VmOperation::SetSregs]);
+        let fault_plan = sandbox
+            .single_cpu_mut()
+            .vm
+            .inject_vm_faults([VmOperation::SetSregs]);
 
         let error = sandbox.snapshot().err().unwrap();
         assert!(matches!(error, HyperlightError::HyperlightVmError(_)));
@@ -3434,9 +3664,12 @@ mod tests {
                 sandbox.call::<i32>("AddToStatic", 42i32).unwrap();
                 let mut options = SnapshotOptions::default();
                 if resize {
-                    options = scratch(sandbox.mem_mgr.layout.get_scratch_size() * 2);
+                    options = scratch(sandbox.single_cpu().mem_mgr.layout.get_scratch_size() * 2);
                 }
-                let fault_plan = sandbox.vm.inject_vm_faults([reset_operation]);
+                let fault_plan = sandbox
+                    .single_cpu_mut()
+                    .vm
+                    .inject_vm_faults([reset_operation]);
 
                 sandbox.snapshot_with_options(&options).unwrap();
 
@@ -3457,15 +3690,16 @@ mod tests {
 
         sandbox.snapshot().unwrap();
 
-        let allocator_offset = sandbox.mem_mgr.scratch_mem.mem_size()
+        let allocator_offset = sandbox.single_cpu().mem_mgr.scratch_mem.mem_size()
             - hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET as usize;
         assert_eq!(
             sandbox
+                .single_cpu()
                 .mem_mgr
                 .scratch_mem
                 .read::<u64>(allocator_offset)
                 .unwrap(),
-            sandbox.mem_mgr.first_free_scratch_gpa()
+            sandbox.single_cpu().mem_mgr.first_free_scratch_gpa()
         );
     }
 
@@ -3479,26 +3713,31 @@ mod tests {
         let page_gva = 0x4000_0000_u64;
         let page_size = hyperlight_common::vmem::PAGE_SIZE;
         assert!(sandbox.call::<bool>("MapZeroInitPage", page_gva).unwrap());
-        let allocator_offset = sandbox.mem_mgr.scratch_mem.mem_size()
+        let allocator_offset = sandbox.single_cpu().mem_mgr.scratch_mem.mem_size()
             - hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET as usize;
         let used_end = sandbox
+            .single_cpu()
             .mem_mgr
             .scratch_mem
             .read::<u64>(allocator_offset)
             .unwrap();
         let before = sandbox
+            .single_cpu_mut()
             .mem_mgr
             .scratch_mem
             .with_contents(|scratch| scratch.to_vec())
             .unwrap();
         sandbox.snapshot().unwrap();
 
-        let scratch_base =
-            hyperlight_common::layout::scratch_base_gpa(sandbox.mem_mgr.scratch_mem.mem_size());
+        let scratch_base = hyperlight_common::layout::scratch_base_gpa(
+            sandbox.single_cpu().mem_mgr.scratch_mem.mem_size(),
+        );
         let free_start =
-            usize::try_from(sandbox.mem_mgr.first_free_scratch_gpa() - scratch_base).unwrap();
+            usize::try_from(sandbox.single_cpu().mem_mgr.first_free_scratch_gpa() - scratch_base)
+                .unwrap();
         let free_end = usize::try_from(used_end - scratch_base).unwrap();
         let after = sandbox
+            .single_cpu_mut()
             .mem_mgr
             .scratch_mem
             .with_contents(|scratch| scratch.to_vec())
@@ -3525,12 +3764,12 @@ mod tests {
                 .build()
                 .unwrap();
             sbox.snapshot().unwrap();
-            let scratch_size = sbox.mem_mgr.scratch_mem.mem_size();
-            let first_free = sbox.mem_mgr.first_free_scratch_gpa();
+            let scratch_size = sbox.single_cpu().mem_mgr.scratch_mem.mem_size();
+            let first_free = sbox.single_cpu().mem_mgr.first_free_scratch_gpa();
             let marker_offset =
                 usize::try_from(first_free - scratch_base_gpa(scratch_size)).unwrap();
             let marker = 0x1234_5678_9abc_def0_u64;
-            let scratch = &sbox.mem_mgr.scratch_mem;
+            let scratch = &sbox.single_cpu().mem_mgr.scratch_mem;
             scratch.write(marker_offset, marker).unwrap();
             scratch
                 .write(
@@ -3540,7 +3779,12 @@ mod tests {
                 .unwrap();
             // The getter holds a corrupt allocator to the scratch the guest
             // can allocate.
-            let arena = sbox.mem_mgr.layout.get_transport_arena().base_addr();
+            let arena = sbox
+                .single_cpu()
+                .mem_mgr
+                .layout
+                .get_transport_arena()
+                .base_addr();
             let allocated = if allocator == 0 {
                 0
             } else {
@@ -3555,8 +3799,11 @@ mod tests {
             unsafe { sbox.map_region(&region).unwrap() };
             sbox.snapshot().unwrap();
 
-            let scratch = &sbox.mem_mgr.scratch_mem;
-            assert_eq!(sbox.mem_mgr.first_free_scratch_gpa(), first_free);
+            let scratch = &sbox.single_cpu().mem_mgr.scratch_mem;
+            assert_eq!(
+                sbox.single_cpu().mem_mgr.first_free_scratch_gpa(),
+                first_free
+            );
             let expected = if allocator == 0 { marker } else { 0 };
             assert_eq!(scratch.read::<u64>(marker_offset).unwrap(), expected);
             assert_eq!(
@@ -3588,19 +3835,22 @@ mod tests {
             .unwrap()
             .evolve()
             .unwrap();
-        let fault_plan = target.vm.inject_vm_faults([VmOperation::SetMsrs]);
+        let fault_plan = target
+            .single_cpu_mut()
+            .vm
+            .inject_vm_faults([VmOperation::SetMsrs]);
 
         let error = target.restore(snapshot.clone()).unwrap_err();
         assert!(matches!(error, HyperlightError::HyperlightVmError(_)));
         assert!(target.status().is_poisoned());
         assert!(fault_plan.is_consumed());
-        let (snapshot_mappings, scratch_mapping) = target.vm.base_mapping_state();
+        let (snapshot_mappings, scratch_mapping) = target.single_cpu().vm.base_mapping_state();
         assert!(!snapshot_mappings.is_empty());
         assert_eq!(
             scratch_mapping,
             Some((
-                target.mem_mgr.scratch_mem.base_addr(),
-                target.mem_mgr.scratch_mem.mem_size(),
+                target.single_cpu().mem_mgr.scratch_mem.base_addr(),
+                target.single_cpu().mem_mgr.scratch_mem.mem_size(),
             ))
         );
 
@@ -3675,14 +3925,20 @@ mod tests {
                         .evolve()
                         .unwrap();
 
-                let source_value = layout_value(&source.mem_mgr.layout);
-                assert_ne!(source_value, layout_value(&target.mem_mgr.layout));
+                let source_value = layout_value(&source.single_cpu().mem_mgr.layout);
+                assert_ne!(
+                    source_value,
+                    layout_value(&target.single_cpu().mem_mgr.layout)
+                );
 
                 source.call::<i32>("AddToStatic", 42i32).unwrap();
                 target
                     .restore(source.snapshot().unwrap())
                     .unwrap_or_else(|err| panic!("restore with different {name} layout: {err}"));
-                assert_eq!(layout_value(&target.mem_mgr.layout), source_value);
+                assert_eq!(
+                    layout_value(&target.single_cpu().mem_mgr.layout),
+                    source_value
+                );
                 assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 42);
             }
         }
@@ -3737,7 +3993,7 @@ mod tests {
             .unwrap();
         target.restore(snapshot).unwrap();
         assert_eq!(
-            target.mem_mgr.layout.get_scratch_size(),
+            target.single_cpu().mem_mgr.layout.get_scratch_size(),
             SandboxConfiguration::DEFAULT_SCRATCH_SIZE
         );
         assert!(
@@ -3771,7 +4027,7 @@ mod tests {
 
         assert_eq!(target.call::<String>("Echo", large.clone()).unwrap(), large);
         target.restore(snapshot).unwrap();
-        assert_eq!(target.mem_mgr.layout.get_h2g_pool_pages(), 4);
+        assert_eq!(target.single_cpu().mem_mgr.layout.get_h2g_pool_pages(), 4);
         let error = target.call::<String>("Echo", large).unwrap_err();
         assert!(error.to_string().contains("H2G capacity"));
         assert!(!target.status().is_poisoned());
@@ -3811,15 +4067,24 @@ mod tests {
 
         target.restore(small_snapshot.clone()).unwrap();
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 11);
-        assert_eq!(target.mem_mgr.layout.get_scratch_size(), 0x70_000);
+        assert_eq!(
+            target.single_cpu().mem_mgr.layout.get_scratch_size(),
+            0x70_000
+        );
 
         target.restore(large_snapshot).unwrap();
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 22);
-        assert_eq!(target.mem_mgr.layout.get_scratch_size(), 0x90_000);
+        assert_eq!(
+            target.single_cpu().mem_mgr.layout.get_scratch_size(),
+            0x90_000
+        );
 
         target.restore(small_snapshot).unwrap();
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 11);
-        assert_eq!(target.mem_mgr.layout.get_scratch_size(), 0x70_000);
+        assert_eq!(
+            target.single_cpu().mem_mgr.layout.get_scratch_size(),
+            0x70_000
+        );
     }
 
     #[test]
@@ -3841,8 +4106,8 @@ mod tests {
         assert!(target.pt_root_finder.is_some());
 
         assert_ne!(
-            source.mem_mgr.layout.code_size(),
-            target.mem_mgr.layout.code_size()
+            source.single_cpu().mem_mgr.layout.code_size(),
+            target.single_cpu().mem_mgr.layout.code_size()
         );
 
         let snapshot = source.snapshot().unwrap();
@@ -3887,6 +4152,7 @@ mod tests {
         let base = crate::mem::layout::SandboxMemoryLayout::BASE_ADDRESS as u64;
         let mut expected = [0; 16];
         sandbox
+            .single_cpu()
             .mem_mgr
             .shared_mem
             .read_snapshot_gpa(base, &mut expected)
@@ -4100,7 +4366,7 @@ mod tests {
         ));
 
         assert!(Arc::ptr_eq(&target.snapshot().unwrap(), &cached_snapshot));
-        assert_eq!(target.vm.get_mapped_regions().count(), 0);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 0);
         assert!(
             target
                 .call::<bool>("CheckMapped", guest_base as u64)
@@ -4134,10 +4400,10 @@ mod tests {
         let guest_base = 0x200000000_usize;
         let region = region_for_memory(&map_mem, guest_base, MemoryRegionFlags::READ);
         unsafe { target.map_region(&region).unwrap() };
-        assert_eq!(target.vm.get_mapped_regions().count(), 1);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 1);
 
         target.restore(snapshot).unwrap();
-        assert_eq!(target.vm.get_mapped_regions().count(), 0);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 0);
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 23);
     }
 
@@ -4159,18 +4425,19 @@ mod tests {
             .evolve()
             .unwrap();
         assert!(
-            snapshot.snapshot_memory().gpa_span_len() > target.mem_mgr.shared_mem.gpa_span_len()
+            snapshot.snapshot_memory().gpa_span_len()
+                > target.single_cpu().mem_mgr.shared_mem.gpa_span_len()
         );
 
         let map_mem = allocate_guest_memory();
         let guest_base = crate::mem::layout::SandboxMemoryLayout::BASE_ADDRESS
-            + target.mem_mgr.shared_mem.gpa_span_len();
+            + target.single_cpu().mem_mgr.shared_mem.gpa_span_len();
         let region = region_for_memory(&map_mem, guest_base, MemoryRegionFlags::READ);
         // SAFETY: `map_mem` is page-aligned and outlives every use of `target`.
         unsafe { target.map_region(&region).unwrap() };
 
         target.restore(snapshot).unwrap();
-        assert_eq!(target.vm.get_mapped_regions().count(), 0);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 0);
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 23);
     }
 
@@ -4204,7 +4471,7 @@ mod tests {
         unsafe { target.map_region(&region).unwrap() };
 
         target.restore(snapshot).unwrap();
-        assert_eq!(target.vm.get_mapped_regions().count(), 0);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 0);
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 23);
     }
 
@@ -4240,11 +4507,11 @@ mod tests {
         let target_base = 0x300000000_usize;
         let target_region = region_for_memory(&target_mem, target_base, MemoryRegionFlags::READ);
         unsafe { target.map_region(&target_region).unwrap() };
-        assert_eq!(target.vm.get_mapped_regions().count(), 1);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 1);
 
         target.restore(snapshot).unwrap();
 
-        assert_eq!(target.vm.get_mapped_regions().count(), 0);
+        assert_eq!(target.single_cpu().vm.get_mapped_regions().count(), 0);
         assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 9);
 
         let new_read = target
@@ -4366,7 +4633,7 @@ mod tests {
             .unwrap();
 
         // Simulate a partial abort
-        sbox.mem_mgr.transports[0]
+        sbox.single_cpu_mut().mem_mgr.transports[0]
             .abort_buffer
             .extend_from_slice(&[0xAA; 1020]);
 
@@ -4379,7 +4646,9 @@ mod tests {
 
         // The buffer should be empty after the call.
         assert!(
-            sbox.mem_mgr.transports[0].abort_buffer.is_empty(),
+            sbox.single_cpu().mem_mgr.transports[0]
+                .abort_buffer
+                .is_empty(),
             "abort_buffer should be empty after a guest call"
         );
     }
@@ -4422,8 +4691,9 @@ mod tests {
         assert_eq!(expected.len(), len);
 
         // Host reads by walking the same page tables
-        let root_pt = sbox.vm.get_root_pt().unwrap();
+        let root_pt = sbox.single_cpu().vm.get_root_pt().unwrap();
         let actual = sbox
+            .single_cpu()
             .mem_mgr
             .read_guest_memory_by_gva(gva, len, root_pt)
             .unwrap();
@@ -4441,7 +4711,7 @@ mod tests {
     #[cfg(feature = "trace_guest")]
     fn read_guest_memory_by_gva_single_page() {
         let mut sbox = sandbox_for_gva_tests();
-        let code_gva = sbox.mem_mgr.layout.get_guest_code_gva() as u64;
+        let code_gva = sbox.single_cpu().mem_mgr.layout.get_guest_code_gva() as u64;
         assert_gva_read_matches(&mut sbox, code_gva, 128);
     }
 
@@ -4451,7 +4721,7 @@ mod tests {
     #[cfg(feature = "trace_guest")]
     fn read_guest_memory_by_gva_full_page() {
         let mut sbox = sandbox_for_gva_tests();
-        let code_gva = sbox.mem_mgr.layout.get_guest_code_gva() as u64;
+        let code_gva = sbox.single_cpu().mem_mgr.layout.get_guest_code_gva() as u64;
         assert_gva_read_matches(&mut sbox, code_gva, 4096);
     }
 
@@ -4461,7 +4731,7 @@ mod tests {
     #[cfg(feature = "trace_guest")]
     fn read_guest_memory_by_gva_unaligned_cross_page() {
         let mut sbox = sandbox_for_gva_tests();
-        let code_gva = sbox.mem_mgr.layout.get_guest_code_gva() as u64;
+        let code_gva = sbox.single_cpu().mem_mgr.layout.get_guest_code_gva() as u64;
         // Start 1 byte before the second page boundary and read 4097 bytes
         // (spans 2 full page boundaries).
         let start = code_gva + 4096 - 1;
@@ -4477,7 +4747,7 @@ mod tests {
     #[cfg(feature = "trace_guest")]
     fn read_guest_memory_by_gva_two_full_pages() {
         let mut sbox = sandbox_for_gva_tests();
-        let code_gva = sbox.mem_mgr.layout.get_guest_code_gva() as u64;
+        let code_gva = sbox.single_cpu().mem_mgr.layout.get_guest_code_gva() as u64;
         assert_gva_read_matches(&mut sbox, code_gva, 4096 * 2);
     }
 
@@ -4488,7 +4758,7 @@ mod tests {
     #[cfg(feature = "trace_guest")]
     fn read_guest_memory_by_gva_cross_page_boundary() {
         let mut sbox = sandbox_for_gva_tests();
-        let code_gva = sbox.mem_mgr.layout.get_guest_code_gva() as u64;
+        let code_gva = sbox.single_cpu().mem_mgr.layout.get_guest_code_gva() as u64;
         // Start 100 bytes before the first page boundary, read across it.
         let start = code_gva + 4096 - 100;
         assert_gva_read_matches(&mut sbox, start, 200);
@@ -5215,7 +5485,8 @@ mod tests {
             let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
                 .build()
                 .unwrap();
-            sbox.vm
+            sbox.single_cpu_mut()
+                .vm
                 .restore_msrs(&[crate::hypervisor::regs::MsrEntry {
                     index: MSR_TSC,
                     value: 0,
@@ -5947,7 +6218,7 @@ mod tests {
                 .build()
                 .unwrap();
 
-            let reset_indices: Vec<u32> = sbox.vm.reset_set_indices();
+            let reset_indices: Vec<u32> = sbox.single_cpu().vm.reset_set_indices();
 
             for index in resettable_msr_indices() {
                 if !reset_indices.contains(&index) {
@@ -6444,13 +6715,14 @@ mod tests {
             let mut sbox = make_sandbox();
             sbox.call::<i32>("AddToStatic", 1i32).unwrap();
 
-            let layout = &sbox.mem_mgr.layout;
+            let layout = &sbox.single_cpu().mem_mgr.layout;
             let scratch_base = layout::scratch_base_gpa(layout.get_scratch_size());
 
             let ring_offset =
                 (layout.get_transport_arena().g2h_ring_addr() - scratch_base) as usize;
 
-            sbox.mem_mgr
+            sbox.single_cpu()
+                .mem_mgr
                 .scratch_mem
                 .write::<u64>(ring_offset, 1)
                 .unwrap();

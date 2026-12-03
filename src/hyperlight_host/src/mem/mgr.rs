@@ -771,7 +771,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
         }
 
         if self.layout.get_transport_arena().num_vcpus() > 1 {
-            let (g2h, h2g, _) = virtq::bind_smp_queues(&self.layout, &self.scratch_mem, token)?;
+            let (g2h, h2g, _, _) = virtq::bind_smp_queues(&self.layout, &self.scratch_mem, token)?;
             self.transports
                 .resize_with(g2h.len(), VcpuTransport::default);
             for (transport, queue) in self.transports.iter_mut().zip(g2h) {
@@ -811,171 +811,190 @@ impl SandboxMemoryManager<HostSharedMemory> {
     /// Write a guest function call into the H2G virtqueue.
     #[instrument(err(Debug), skip_all, parent = Span::current(), level= "Trace")]
     pub(crate) fn write_guest_function_call(&mut self, call: &FunctionCall) -> Result<u32> {
-        let cid = self.next_guest_cid;
-
-        let mut buffer = Vec::new();
-        let mut externals = ExternalValues::new();
-
-        let control = call.encode(&mut buffer, &mut externals)?;
-
-        let Some(msg) = EncodedMessage::new(MsgKind::Request, cid, control, externals) else {
-            return Err(new_error!("H2G request exceeds the wire payload limit"));
-        };
-
-        self.write_h2g_message(&msg)?;
-
-        self.next_guest_cid = cid.wrapping_add(1);
-        if self.next_guest_cid == 0 {
-            self.next_guest_cid = 1;
-        }
-
-        Ok(cid)
-    }
-
-    fn write_h2g_message(&mut self, message: &EncodedMessage<'_>) -> Result<()> {
         let consumer = self.h2g_consumer.as_mut().ok_or_else(|| {
             HyperlightError::TransportError("H2G consumer is not attached".into())
         })?;
-
-        let buffer_size = self.layout.get_h2g_buffer_size();
-        let buffer_count = message.total_len().div_ceil(buffer_size);
-
-        // Keep a buffer for a control call that releases retained external bytes.
-        let control_reserve = usize::from(message.external_len() != 0);
-
-        // H2G receive buffers are writable-only, so any readable payload is malformed.
-        let maybe_buffers = consumer
-            .poll_batch(buffer_count, control_reserve, 0)
-            .map_err(|error| {
-                HyperlightError::TransportError(format!("H2G poll failed: {error}"))
-            })?;
-
-        let Some(buffers) = maybe_buffers else {
-            return Err(new_error!(
-                "H2G capacity cannot provide {buffer_count} buffers with {control_reserve} spare"
-            ));
-        };
-
-        // The message is a contiguous sequence of bytes, but the buffers are a chain of possibly
-        // non contiguous slices. Write the message into the buffers in order, advancing the message
-        // cursor as we go.
-        let mut message = message.as_buf();
-
-        for (recv, reply) in buffers {
-            let ReplyChain::Writable(mut buffer) = reply else {
-                return Err(HyperlightError::TransportError(
-                    "H2G receive buffer is not writable".into(),
-                ));
-            };
-
-            if buffer.desc_count() != 1 || buffer.capacity() != buffer_size {
-                return Err(HyperlightError::TransportError(
-                    "H2G receive buffer has an invalid shape".into(),
-                ));
-            }
-
-            while message.has_remaining() && buffer.remaining() != 0 {
-                let written = buffer.write(message.chunk()).map_err(|err| {
-                    HyperlightError::TransportError(format!("H2G write failed: {err}"))
-                })?;
-
-                message.advance(written);
-            }
-
-            consumer.complete(recv, buffer).map_err(|err| {
-                HyperlightError::TransportError(format!("H2G completion failed: {err}"))
-            })?;
-        }
-
-        debug_assert!(!message.has_remaining());
-        Ok(())
+        write_bsp_call(
+            consumer,
+            self.layout.get_h2g_buffer_size(),
+            &mut self.next_guest_cid,
+            call,
+        )
     }
 
     /// Read a guest function result from the G2H virtqueue.
     #[instrument(err(Debug), skip_all, parent = Span::current(), level= "Trace")]
     pub(crate) fn read_h2g_result_from_g2h(&mut self, cid: u32) -> Result<FunctionCallResult> {
         let max_recv_len = self.layout.get_g2h_queue_dims().pool_len();
+        let consumer = self
+            .transport_mut(0)?
+            .g2h_consumer
+            .as_mut()
+            .ok_or_else(|| {
+                HyperlightError::TransportError("G2H consumer is not attached".into())
+            })?;
+        read_bsp_result(consumer, max_recv_len, cid)
+    }
+}
 
-        let Some(consumer) = self.transport_mut(0)?.g2h_consumer.as_mut() else {
+pub(crate) fn write_bsp_call(
+    consumer: &mut H2gConsumer,
+    buffer_size: usize,
+    next_cid: &mut u32,
+    call: &FunctionCall,
+) -> Result<u32> {
+    let cid = *next_cid;
+    let mut buffer = Vec::new();
+    let mut externals = ExternalValues::new();
+
+    let control = call.encode(&mut buffer, &mut externals)?;
+
+    let Some(msg) = EncodedMessage::new(MsgKind::Request, cid, control, externals) else {
+        return Err(new_error!("H2G request exceeds the wire payload limit"));
+    };
+
+    write_h2g_message(consumer, buffer_size, &msg)?;
+    *next_cid = cid.wrapping_add(1).max(1);
+
+    Ok(cid)
+}
+
+fn write_h2g_message(
+    consumer: &mut H2gConsumer,
+    buffer_size: usize,
+    message: &EncodedMessage<'_>,
+) -> Result<()> {
+    let buffer_count = message.total_len().div_ceil(buffer_size);
+
+    // Keep a buffer for a control call that releases retained external bytes.
+    let control_reserve = usize::from(message.external_len() != 0);
+
+    // H2G receive buffers are writable-only, so any readable payload is malformed.
+    let maybe_buffers = consumer
+        .poll_batch(buffer_count, control_reserve, 0)
+        .map_err(|error| HyperlightError::TransportError(format!("H2G poll failed: {error}")))?;
+
+    let Some(buffers) = maybe_buffers else {
+        return Err(new_error!(
+            "H2G capacity cannot provide {buffer_count} buffers with {control_reserve} spare"
+        ));
+    };
+
+    // The message is a contiguous sequence of bytes, but the buffers are a chain of possibly
+    // non contiguous slices. Write the message into the buffers in order, advancing the message
+    // cursor as we go.
+    let mut message = message.as_buf();
+
+    for (recv, reply) in buffers {
+        let ReplyChain::Writable(mut buffer) = reply else {
             return Err(HyperlightError::TransportError(
-                "G2H consumer is not attached".into(),
+                "H2G receive buffer is not writable".into(),
             ));
         };
 
-        loop {
-            let maybe_next = consumer.poll(max_recv_len).map_err(|err| {
-                HyperlightError::TransportError(format!("G2H poll failed: {err}"))
+        if buffer.desc_count() != 1 || buffer.capacity() != buffer_size {
+            return Err(HyperlightError::TransportError(
+                "H2G receive buffer has an invalid shape".into(),
+            ));
+        }
+
+        while message.has_remaining() && buffer.remaining() != 0 {
+            let written = buffer.write(message.chunk()).map_err(|err| {
+                HyperlightError::TransportError(format!("H2G write failed: {err}"))
             })?;
 
-            let Some((recv, reply)) = maybe_next else {
-                return Err(HyperlightError::TransportError(
-                    "G2H has no guest function result after halt".into(),
-                ));
-            };
+            message.advance(written);
+        }
 
-            let mut message = virtq::RecvMessage::new(recv).map_err(|err| {
-                HyperlightError::TransportError(format!("Failed to read G2H result header: {err}"))
-            })?;
+        consumer.complete(recv, buffer).map_err(|err| {
+            HyperlightError::TransportError(format!("H2G completion failed: {err}"))
+        })?;
+    }
 
-            if !matches!(&reply, ReplyChain::Ack(_)) {
-                return Err(HyperlightError::TransportError(
-                    "G2H result entry has writable buffers".into(),
-                ));
-            }
+    debug_assert!(!message.has_remaining());
+    Ok(())
+}
 
-            match message.kind() {
-                MsgKind::Log => {
-                    if message.cid() != 0 {
-                        return Err(HyperlightError::TransportError(
-                            "G2H log has a correlation ID".into(),
-                        ));
-                    }
+pub(crate) fn read_bsp_result(
+    consumer: &mut G2hConsumer,
+    max_recv_len: usize,
+    cid: u32,
+) -> Result<FunctionCallResult> {
+    loop {
+        let maybe_next = consumer
+            .poll(max_recv_len)
+            .map_err(|err| HyperlightError::TransportError(format!("G2H poll failed: {err}")))?;
 
-                    let log = message.decode_log().map_err(|err| {
-                        HyperlightError::TransportError(format!("Failed to read G2H log: {err}"))
+        let Some((recv, reply)) = maybe_next else {
+            return Err(HyperlightError::TransportError(
+                "G2H has no guest function result after halt".into(),
+            ));
+        };
+
+        let mut message = virtq::RecvMessage::new(recv).map_err(|err| {
+            HyperlightError::TransportError(format!("Failed to read G2H result header: {err}"))
+        })?;
+
+        if !matches!(&reply, ReplyChain::Ack(_)) {
+            return Err(HyperlightError::TransportError(
+                "G2H result entry has writable buffers".into(),
+            ));
+        }
+
+        match message.kind() {
+            MsgKind::Log => {
+                if message.cid() != 0 {
+                    return Err(HyperlightError::TransportError(
+                        "G2H log has a correlation ID".into(),
+                    ));
+                }
+
+                let log = message.decode_log().map_err(|err| {
+                    HyperlightError::TransportError(format!("Failed to read G2H log: {err}"))
+                })?;
+
+                consumer
+                    .complete(message.into_chain(), reply)
+                    .map_err(|err| {
+                        HyperlightError::TransportError(format!(
+                            "Failed to complete G2H log: {err}"
+                        ))
                     })?;
 
-                    consumer
-                        .complete(message.into_chain(), reply)
-                        .map_err(|err| {
-                            HyperlightError::TransportError(format!(
-                                "Failed to complete G2H log: {err}"
-                            ))
-                        })?;
-
-                    crate::sandbox::outb::emit_guest_log(&log);
+                crate::sandbox::outb::emit_guest_log(&log);
+            }
+            MsgKind::Response => {
+                if message.cid() != cid {
+                    return Err(HyperlightError::TransportError(
+                        "G2H guest function result correlation ID mismatch".into(),
+                    ));
                 }
-                MsgKind::Response => {
-                    if message.cid() != cid {
-                        return Err(HyperlightError::TransportError(
-                            "G2H guest function result correlation ID mismatch".into(),
-                        ));
-                    }
 
-                    let result = message.decode_result();
-                    consumer
-                        .complete(message.into_chain(), reply)
-                        .map_err(|err| {
-                            HyperlightError::TransportError(format!(
-                                "Failed to complete G2H guest function result: {err}"
-                            ))
-                        })?;
-
-                    return result.map_err(|err| {
+                let result = message.decode_result();
+                consumer
+                    .complete(message.into_chain(), reply)
+                    .map_err(|err| {
                         HyperlightError::TransportError(format!(
-                            "Failed to decode G2H guest function result: {err}"
+                            "Failed to complete G2H guest function result: {err}"
                         ))
-                    });
-                }
-                kind => {
-                    return Err(HyperlightError::TransportError(format!(
-                        "Expected G2H guest function result, got {kind:?}"
-                    )));
-                }
+                    })?;
+
+                return result.map_err(|err| {
+                    HyperlightError::TransportError(format!(
+                        "Failed to decode G2H guest function result: {err}"
+                    ))
+                });
+            }
+            kind => {
+                return Err(HyperlightError::TransportError(format!(
+                    "Expected G2H guest function result, got {kind:?}"
+                )));
             }
         }
     }
+}
 
+impl SandboxMemoryManager<HostSharedMemory> {
     /// Require successful guest initialization at the startup halt.
     pub(crate) fn require_initialization_complete(&self) -> Result<()> {
         let status = self

@@ -92,7 +92,12 @@ pub(crate) fn bind_smp_queues(
     layout: &SandboxMemoryLayout,
     scratch: &HostSharedMemory,
     token: ScratchLeaseToken,
-) -> Result<(Vec<G2hConsumer>, H2gConsumer, HostSharedMemory)> {
+) -> Result<(
+    Vec<G2hConsumer>,
+    H2gConsumer,
+    HostSharedMemory,
+    HostSharedMemory,
+)> {
     let arena = layout.get_transport_arena();
     let n = arena.num_vcpus();
     let size = scratch.mem_size();
@@ -148,7 +153,13 @@ pub(crate) fn bind_smp_queues(
         })
         .ok_or_else(|| new_error!("missing SMP IPI control"))?;
     windows.push(gva(start)?..gva(end)?);
+    let mailbox = gva(arena.mbx_addr())?;
+    windows.push(mailbox..mailbox + size_of::<u64>() as u64);
     let mut windows = SubSliceMemOps::partition(scratch, token, windows)?;
+    let mailbox = windows
+        .pop()
+        .ok_or_else(|| new_error!("missing BSP mailbox window"))?
+        .host_window();
     let run_window = windows
         .pop()
         .ok_or_else(|| new_error!("missing control window"))?
@@ -173,7 +184,7 @@ pub(crate) fn bind_smp_queues(
     let h2g = queues
         .pop()
         .ok_or_else(|| new_error!("missing BSP H2G queue"))?;
-    Ok((queues, h2g, run_window))
+    Ok((queues, h2g, run_window, mailbox))
 }
 
 /// Bootstrap ring images cached outside ordinary snapshot pages.

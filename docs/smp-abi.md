@@ -2,14 +2,13 @@
 
 ## NAME
 
-smp-abi - multi-vCPU guest/host contract (groundwork)
+smp-abi - multi-vCPU guest/host contract
 
 ## DESCRIPTION
 
-This page describes the ABI reserved for guests running on more than
-one vCPU. Only the declarations, validation and layout arithmetic exist.
-No multi-vCPU execution does: a request for more than one vCPU fails.
-One-vCPU sandboxes are unchanged byte for byte.
+This page describes the Linux x86-64 KVM reference for guests that
+declare SMP support. The single-vCPU layout and port behavior are
+independent of this ABI.
 
 ### Capability note
 
@@ -35,8 +34,14 @@ For a count above 1, `Snapshot::from_binary` fails with:
 
 - `GuestNotSmpCapable` - no valid note, or no FEATURE_SMP;
 - `InvalidVcpuCount` - above the guest's `cpu_maxcount`;
-- `MultiVcpuUnsupported` - the guest is capable, but this host cannot
-  yet run it. Snapshots are rejected likewise at build time.
+- `MultiVcpuUnsupported` - this path supports one vCPU.
+
+Use `SandboxBuilder::build_kvm_smp(timeout)` for 2 to 8 vCPUs on Linux
+x86-64 KVM. Other backends return `MultiVcpuUnsupported`. `build()` is
+the single-vCPU path. SMP requires a fresh ELF, no external mappings,
+and the default reset and retry policies. Debuggers, custom MSRs, log
+level overrides, core dumps, snapshots and restore are unsupported.
+The configured kick signal must be unblocked on worker threads.
 
 ### Scratch metadata
 
@@ -74,14 +79,33 @@ gate. For G2H notifications the host pauses entry and kicks running
 peers before it copies guest bytes. A notification processes at most
 one ring of entries. Neither the pause nor a coordinator lock spans
 a registered callback or guest log delivery. Cancellation prevents a
-callback from starting a new reply copy. Public sandbox construction
-still rejects SMP.
+callback from starting a new reply copy.
 
-The private Linux x86-64 KVM reference boots an SMP ELF with 2 to 8
-vCPUs. Each boot shares the template's read-only pages and copies its
-writable pages before entry. The interrupt handle belongs to the sandbox.
-A kill during setup or execution applies only to that boot. A fresh boot
-does not preserve registers, writable pages, or host-to-guest calls.
+The Linux x86-64 KVM reference boots an SMP ELF with 2 to 8 vCPUs.
+Each instance shares read-only template pages and owns its writable
+pages. Calls retain the VM, vCPU fds, AP state and queue cursors.
+Only the BSP consumes H2G. Its G2H response must match the request ID.
+
+The BSP publishes `InitComplete` and halts with its dispatch address
+in RAX and a 16-byte-aligned stack in RSP. On each call the host sets
+RIP and RSP from that halt, RFLAGS to 2, and other GPRs to zero. The
+guest must not expect the previous call stack to survive. Control and
+segment registers, GDT, IDT, TSS, FPU, debug registers, MSRs and LAPIC
+state persist. The guest must issue EOI for interrupts it services.
+
+At BSP halt the host stops entry and lets admitted exits finish their
+queue transactions. It joins every worker before reading the correlated
+reply. An AP error during drain invalidates the call. A host kill closes
+entry and queue access. The caller waits for any active callback to
+return. A cancelled call leaves the instance `Unrecoverable`. Discard
+it and build another. An H2G request rejected for lack of capacity
+leaves the instance ready for a smaller request.
+
+An AP stopped between calls retains its registers, pending I/O, LAPIC
+interrupts, park deadline and wake bit. KVM retires pending I/O before
+the host changes RIP. A wake or park deadline restores the AP's start
+block RSP, RDI and RSI and jumps to its resume address. Other registers,
+including RFLAGS, persist.
 
 ### Actions and MMIO
 

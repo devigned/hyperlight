@@ -119,8 +119,9 @@ fn random_long_sequence(sandbox: &mut Sandbox) -> [i64; 4] {
 }
 
 fn libc_rng_reseed_request(sandbox: &Sandbox) -> u64 {
-    let scratch_size = sandbox.mem_mgr.scratch_mem.mem_size();
+    let scratch_size = sandbox.single_cpu().mem_mgr.scratch_mem.mem_size();
     sandbox
+        .single_cpu()
         .mem_mgr
         .scratch_mem
         .read::<u64>(
@@ -992,7 +993,7 @@ fn restore_missing_transport_preserves_target() {
     );
 
     let cached = target.snapshot().unwrap();
-    let generation = target.mem_mgr.snapshot_count;
+    let generation = target.single_cpu().mem_mgr.snapshot_count;
 
     // Reject the restore without changing the target's live or cached state.
     let error = target.restore(bad_snapshot).unwrap_err();
@@ -1003,7 +1004,7 @@ fn restore_missing_transport_preserves_target() {
     );
     assert!(target.status().is_ready());
     assert!(Arc::ptr_eq(target.snapshot.as_ref().unwrap(), &cached));
-    assert_eq!(target.mem_mgr.snapshot_count, generation);
+    assert_eq!(target.single_cpu().mem_mgr.snapshot_count, generation);
     assert_eq!(
         target
             .call::<Vec<u8>>(
@@ -1045,7 +1046,7 @@ fn load_invalid_transport_layout_preserves_target() {
         expected
     );
     let cached = target.snapshot().unwrap();
-    let generation = target.mem_mgr.snapshot_count;
+    let generation = target.single_cpu().mem_mgr.snapshot_count;
 
     let error = Snapshot::load(&path, tag)
         .and_then(|snapshot| target.restore(Arc::new(snapshot)))
@@ -1059,7 +1060,7 @@ fn load_invalid_transport_layout_preserves_target() {
     );
     assert!(target.status().is_ready());
     assert!(Arc::ptr_eq(target.snapshot.as_ref().unwrap(), &cached));
-    assert_eq!(target.mem_mgr.snapshot_count, generation);
+    assert_eq!(target.single_cpu().mem_mgr.snapshot_count, generation);
 
     assert_eq!(
         target
@@ -4073,7 +4074,11 @@ fn fresh_random_guest_libc_rng_sequences_differ() {
 fn libc_rng_reseed_request_encodes_all_u32_seeds() {
     let mut sandbox = create_c_test_sandbox();
     for seed in [0, u32::MAX] {
-        sandbox.mem_mgr.request_libc_rng_reseed(seed).unwrap();
+        sandbox
+            .single_cpu_mut()
+            .mem_mgr
+            .request_libc_rng_reseed(seed)
+            .unwrap();
         assert_eq!(
             libc_rng_reseed_request(&sandbox),
             (1_u64 << 32) | u64::from(seed)

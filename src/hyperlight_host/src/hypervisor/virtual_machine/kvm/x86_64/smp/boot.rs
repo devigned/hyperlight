@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
+use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 use hyperlight_common::layout::{SCRATCH_TOP_EXN_STACK_OFFSET, SCRATCH_TOP_GVA, scratch_base_gpa};
 use hyperlight_common::outb::{OutBAction, VmAction};
 use kvm_bindings::kvm_regs;
-use kvm_ioctls::{Kvm, VcpuExit};
+use kvm_ioctls::{Kvm, VcpuExit, VcpuFd};
 
 use super::image::Image;
 use super::{Cpu, Partition, Worker};
@@ -25,6 +27,17 @@ enum Action {
     Halt,
     Start(usize, [u64; 8]),
     Park(Option<Instant>),
+}
+
+struct WorkerCompletion<'a>(&'a mpsc::Sender<Result<kvm_regs>>);
+
+impl Drop for WorkerCompletion<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Wake the coordinator before the scope joins the remaining vCPUs.
+            let _ = self.0.send(Err(new_error!("SMP worker panicked")));
+        }
+    }
 }
 
 fn port_value(port: u16, bytes: &[u8]) -> Result<u32> {
@@ -50,13 +63,14 @@ struct Boot<'a> {
     kicks: &'a super::Kicks,
     vm: &'a kvm_ioctls::VmFd,
     registry: &'a FunctionRegistry,
+    startup: bool,
     online: AtomicU8,
     ipi_slots: Vec<parking_lot::Mutex<[Option<Instant>; 256]>>,
     deadline: Instant,
 }
 
 impl Boot<'_> {
-    fn step(&self, cpu: &mut Cpu<'_>, worker: &mut Worker<'_, G2hConsumer>) -> Result<Action> {
+    fn step(&self, cpu: &mut Cpu<'_>, worker: &mut Worker<'_, &mut G2hConsumer>) -> Result<Action> {
         let id = usize::from(cpu.id);
         let control = cpu.scratch.clone();
         let layout = &self.image.layout;
@@ -72,101 +86,125 @@ impl Boot<'_> {
                     .ok_or_else(|| new_error!("invalid SMP control address"))?,
             )?)
         };
-        let result = cpu.cycle(worker, |exit, queue| {
-            let VcpuExit::IoOut(port, bytes) = exit else {
-                return Err(new_error!("unexpected SMP exit: {exit:?}"));
-            };
-            let value = port_value(port, bytes)?;
-            if port == OutBAction::VirtqNotify as u16 && value == 0 {
-                crate::sandbox::outb::handle_g2h(
-                    queue,
-                    layout.get_g2h_queue_dims(),
-                    self.registry,
-                    || {
-                        access().map_err(|e| {
-                            crate::sandbox::outb::HandleOutbError::ReadHostFunctionCall(
-                                e.to_string(),
-                            )
-                        })
-                    },
-                )
-                .map_err(|e| new_error!("SMP G2H: {e}"))?;
-                return Ok(Action::Continue);
-            }
-            if port == VmAction::Halt as u16 && id == 0 && value == 0 {
-                return Ok(Action::Halt);
-            }
-            if port == VmAction::StartVcpu as u16 && id == 0 && value > 0 && value < count as u32 {
-                let target = value as usize;
-                let _guard = access()?;
-                return Ok(Action::Start(
-                    target,
-                    control.read(offset(arena.start_block_addr(target))?)?,
-                ));
-            }
-            if port == VmAction::ParkVcpu as u16 && id != 0 && value == 0 {
-                let _guard = access()?;
-                let ns = control.read::<u64>(
-                    offset(arena.ipi_control_addr(id))?
-                        + std::mem::offset_of!(
-                            hyperlight_common::layout::VcpuIpiControl,
-                            park_deadline_ns
-                        ),
-                )?;
-                return Ok(Action::Park(if ns == 0 {
-                    None
-                } else {
-                    Some(
-                        Instant::now()
-                            .checked_add(Duration::from_nanos(ns))
-                            .ok_or_else(|| new_error!("AP park deadline overflows"))?,
-                    )
-                }));
-            }
-            if port == VmAction::SendIpi as u16 {
-                let target = value & 0xffff;
-                let online = self.online.load(Ordering::Acquire);
-                let mask = if target == 0xffff {
-                    let _guard = access()?;
-                    control.read::<u64>(offset(arena.ipi_control_addr(id))?)? as u8 & online
-                } else if target < count as u32 && online & (1 << target) != 0 {
-                    1 << target
-                } else {
-                    return Err(new_error!("IPI target {target} is offline"));
-                };
-                if !(32..=255).contains(&(value >> 16)) {
-                    return Err(new_error!("invalid IPI vector"));
-                }
-                for target in 0..count {
-                    if mask & (1 << target) != 0 {
-                        // Space repeated sends without dropping an interrupt after EOI.
-                        let due = {
-                            let mut slots = self.ipi_slots[target].lock();
-                            let slot = &mut slots[(value >> 16) as usize];
-                            let now = Instant::now();
-                            let due = slot.unwrap_or(now).max(now);
-                            if due >= self.deadline {
-                                return Err(new_error!("SMP IPI deadline expired"));
-                            }
-                            *slot = Some(due + Duration::from_micros(50));
-                            due
+        worker.check_cpu(cpu.epoch, id)?;
+        let result = worker.cycle(
+            || -> Result<_> {
+                cpu.scratch.with_partition_run(|| {
+                    cpu.kicks.require_unblocked()?;
+                    // SAFETY: The guard removes this worker's pthread ID before it exits.
+                    *cpu.target.lock() = Some(unsafe { libc::pthread_self() } as usize);
+                    let _registered = super::Registered(cpu.target);
+                    let (port, value) =
+                        match cpu.fd.run().map_err(crate::HyperlightError::VmmSysError)? {
+                            VcpuExit::IoOut(port, bytes) => (port, port_value(port, bytes)?),
+                            exit => return Err(new_error!("unexpected SMP exit: {exit:?}")),
                         };
-                        let delay = due.saturating_duration_since(Instant::now());
-                        if !delay.is_zero() {
-                            std::thread::sleep(delay);
-                        }
-                        Partition::send_ipi(
-                            self.vm,
-                            self.epoch,
-                            count,
-                            (value & 0xffff_0000) | target as u32,
-                        )?;
+                    // SAFETY: IoOut selects kvm_run.io. Only this worker owns the fd.
+                    let io = unsafe { cpu.fd.get_kvm_run().__bindgen_anon_1.io };
+                    if io.size != 4 || io.count != 1 {
+                        return Err(new_error!("SMP port {port} requires a single dword"));
                     }
+                    Ok((port, value))
+                })?
+            },
+            |exit, queue| {
+                let (port, value) = exit?;
+                if port == OutBAction::VirtqNotify as u16 && value == 0 {
+                    crate::sandbox::outb::handle_g2h(
+                        queue,
+                        layout.get_g2h_queue_dims(),
+                        self.registry,
+                        || {
+                            access().map_err(|e| {
+                                crate::sandbox::outb::HandleOutbError::ReadHostFunctionCall(
+                                    e.to_string(),
+                                )
+                            })
+                        },
+                    )
+                    .map_err(|e| new_error!("SMP G2H: {e}"))?;
+                    return Ok(Action::Continue);
                 }
-                return Ok(Action::Continue);
-            }
-            Err(new_error!("unexpected SMP port {port} on vCPU {id}"))
-        });
+                if port == VmAction::Halt as u16 && id == 0 && (self.startup || value == 0) {
+                    // RAX also carries the dispatch address at the startup halt.
+                    return Ok(Action::Halt);
+                }
+                if port == VmAction::StartVcpu as u16
+                    && id == 0
+                    && value > 0
+                    && value < count as u32
+                {
+                    let target = value as usize;
+                    let _guard = access()?;
+                    return Ok(Action::Start(
+                        target,
+                        control.read(offset(arena.start_block_addr(target))?)?,
+                    ));
+                }
+                if port == VmAction::ParkVcpu as u16 && id != 0 && value == 0 {
+                    let _guard = access()?;
+                    let ns = control.read::<u64>(
+                        offset(arena.ipi_control_addr(id))?
+                            + std::mem::offset_of!(
+                                hyperlight_common::layout::VcpuIpiControl,
+                                park_deadline_ns
+                            ),
+                    )?;
+                    return Ok(Action::Park(if ns == 0 {
+                        None
+                    } else {
+                        Some(
+                            Instant::now()
+                                .checked_add(Duration::from_nanos(ns))
+                                .ok_or_else(|| new_error!("AP park deadline overflows"))?,
+                        )
+                    }));
+                }
+                if port == VmAction::SendIpi as u16 {
+                    let target = value & 0xffff;
+                    let online = self.online.load(Ordering::Acquire);
+                    let mask = if target == 0xffff {
+                        let _guard = access()?;
+                        control.read::<u64>(offset(arena.ipi_control_addr(id))?)? as u8 & online
+                    } else if target < count as u32 && online & (1 << target) != 0 {
+                        1 << target
+                    } else {
+                        return Err(new_error!("IPI target {target} is offline"));
+                    };
+                    if !(32..=255).contains(&(value >> 16)) {
+                        return Err(new_error!("invalid IPI vector"));
+                    }
+                    for target in 0..count {
+                        if mask & (1 << target) != 0 {
+                            // Space repeated sends without dropping an interrupt after EOI.
+                            let due = {
+                                let mut slots = self.ipi_slots[target].lock();
+                                let slot = &mut slots[(value >> 16) as usize];
+                                let now = Instant::now();
+                                let due = slot.unwrap_or(now).max(now);
+                                if due >= self.deadline {
+                                    return Err(new_error!("SMP IPI deadline expired"));
+                                }
+                                *slot = Some(due + Duration::from_micros(50));
+                                due
+                            };
+                            let delay = due.saturating_duration_since(Instant::now());
+                            if !delay.is_zero() {
+                                std::thread::sleep(delay);
+                            }
+                            Partition::send_ipi(
+                                self.vm,
+                                self.epoch,
+                                count,
+                                (value & 0xffff_0000) | target as u32,
+                            )?;
+                        }
+                    }
+                    return Ok(Action::Continue);
+                }
+                Err(new_error!("unexpected SMP port {port} on vCPU {id}"))
+            },
+        )?;
         if matches!(&result, Err(crate::HyperlightError::VmmSysError(e)) if e.errno() == libc::EINTR)
         {
             return Ok(Action::Continue);
@@ -176,31 +214,35 @@ impl Boot<'_> {
 
     fn run_ap(
         &self,
-        mut cpu: Cpu<'_>,
-        mut worker: Worker<'_, G2hConsumer>,
-        regs: kvm_regs,
-        resume: u64,
+        cpu: &mut Cpu<'_>,
+        mut worker: Worker<'_, &mut G2hConsumer>,
+        ap: &mut Ap,
     ) -> Result<()> {
         loop {
-            match self.step(&mut cpu, &mut worker)? {
-                Action::Continue => {}
-                Action::Park(deadline) => {
+            if let Some((deadline, retired)) = &mut ap.park {
+                if !*retired {
                     cpu.retire_io(&mut worker)?;
-                    if worker.wait_parked(deadline)? == ParkExit::Closed {
-                        return Ok(());
-                    }
-                    let mut current = cpu
-                        .fd
-                        .get_regs()
-                        .map_err(|e| new_error!("read parked registers: {e}"))?;
-                    current.rip = resume;
-                    current.rsp = regs.rsp;
-                    current.rdi = regs.rdi;
-                    current.rsi = regs.rsi;
-                    cpu.fd
-                        .set_regs(&current)
-                        .map_err(|e| new_error!("set resume registers: {e}"))?;
+                    *retired = true;
                 }
+                if worker.wait_parked(*deadline)? == ParkExit::Closed {
+                    return Ok(());
+                }
+                let mut current = cpu
+                    .fd
+                    .get_regs()
+                    .map_err(|e| new_error!("read parked registers: {e}"))?;
+                current.rip = ap.resume;
+                current.rsp = ap.regs.rsp;
+                current.rdi = ap.regs.rdi;
+                current.rsi = ap.regs.rsi;
+                cpu.fd
+                    .set_regs(&current)
+                    .map_err(|e| new_error!("set resume registers: {e}"))?;
+                ap.park = None;
+            }
+            match self.step(cpu, &mut worker)? {
+                Action::Continue => {}
+                Action::Park(deadline) => ap.park = Some((deadline, false)),
                 _ => return Err(new_error!("unexpected BSP action on AP")),
             }
         }
@@ -210,17 +252,13 @@ impl Boot<'_> {
 impl Image {
     /// Boot one fresh private partition. All worker threads join before the
     /// scratch reservation or any writable ELF backing is released.
-    pub(super) fn prepare<'a>(
-        &'a self,
-        kvm: &'a Kvm,
-        cfg: &SandboxConfiguration,
-    ) -> Result<PreparedBoot<'a>> {
+    fn prepare(&self, kvm: &Kvm, cfg: &SandboxConfiguration) -> Result<Machine> {
         let size = self.layout.get_scratch_size();
         let count = self.layout.get_transport_arena().num_vcpus();
         let mut scratch = ExclusiveSharedMemory::new(size)?;
         self.initialize_scratch(&mut scratch)?;
         let host = scratch.build().0;
-        let (queues, h2g, control) =
+        let (queues, h2g, control, mailbox) =
             bind_smp_queues(&self.layout, &host, host.acquire_scratch_lease()?)?;
         let partition = self.attach(Partition::new(
             kvm,
@@ -229,24 +267,40 @@ impl Image {
             scratch_base_gpa(size),
             cfg,
         )?)?;
-        Ok(PreparedBoot {
-            image: self,
-            kvm,
+        let cpus = queues
+            .into_iter()
+            .enumerate()
+            .map(|(i, queue)| Ok((partition.cpu(i as u8)?.fd, queue, None)))
+            .collect::<Result<_>>()?;
+        Ok(Machine {
+            cpus,
+            mailbox,
             partition,
             host,
-            queues,
             h2g,
+            wakes: 0,
+            next_cid: 1,
+            dispatch: None,
         })
     }
 }
 
-pub(super) struct PreparedBoot<'a> {
-    image: &'a Image,
-    kvm: &'a Kvm,
+struct Ap {
+    regs: kvm_regs,
+    resume: u64,
+    park: Option<(Option<Instant>, bool)>,
+}
+
+struct Machine {
+    // Close vCPU fds before releasing the VM and its memory slots.
+    cpus: Vec<(VcpuFd, G2hConsumer, Option<Ap>)>,
+    mailbox: HostSharedMemory,
     partition: Partition,
     host: HostSharedMemory,
-    queues: Vec<G2hConsumer>,
     h2g: H2gConsumer,
+    wakes: u8,
+    next_cid: u32,
+    dispatch: Option<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -348,81 +402,133 @@ impl InterruptHandle for Interrupt {
     }
 }
 
-impl PreparedBoot<'_> {
-    pub(super) fn run(self, registry: &FunctionRegistry, deadline: Instant) -> Result<kvm_regs> {
-        let Self {
-            image,
-            kvm,
-            partition,
-            host,
-            queues,
-            h2g,
-        } = self;
+impl Machine {
+    fn run(
+        &mut self,
+        image: &Image,
+        kvm: &Kvm,
+        registry: &FunctionRegistry,
+        interrupt: &Interrupt,
+        deadline: Instant,
+    ) -> Result<kvm_regs> {
+        let partition = &mut self.partition;
+        partition.epoch = std::sync::Arc::new(super::Epoch::new(partition.count, &self.host)?);
+        interrupt.activate(partition)?;
         let epoch = partition.epoch.clone();
+        let mut online = 1u8;
+        for (i, (_, _, ap)) in self.cpus.iter().enumerate().skip(1) {
+            if ap.is_some() {
+                online |= 1 << i;
+                if self.wakes & (1 << i) != 0 {
+                    epoch.wake(i)?;
+                }
+            }
+        }
         let boot = Boot {
             epoch: &epoch,
             kicks: &partition.kicks,
             vm: &partition.vm,
             registry,
+            startup: self.dispatch.is_none(),
             image,
-            online: AtomicU8::new(1),
-            ipi_slots: (0..queues.len())
+            online: AtomicU8::new(online),
+            ipi_slots: (0..partition.count)
                 .map(|_| parking_lot::Mutex::new([None; 256]))
                 .collect(),
             deadline,
         };
         let boot = &boot;
         let root = image.layout.get_pt_base_gpa();
-        let mut cpus = queues
+        let mut cpus = std::mem::take(&mut self.cpus)
             .into_iter()
             .enumerate()
-            .map(|(id, queue)| Ok(Some((partition.cpu(id as u8)?, queue))))
-            .collect::<Result<Vec<_>>>()?;
-        let (mut bsp, queue) = cpus[0].take().ok_or_else(|| new_error!("missing BSP"))?;
-        bsp.boot_long_mode(
-            kvm,
-            root,
-            kvm_regs {
-                rip: image.entry,
-                rsp: SCRATCH_TOP_GVA as u64 + 1 - SCRATCH_TOP_EXN_STACK_OFFSET - 8,
-                rdi: rand::random(),
-                rsi: page_size::get() as u64,
-                rflags: 2,
-                ..Default::default()
-            },
-            0,
-        )?;
+            .map(|(id, (fd, queue, ap))| (partition.bind(id as u8, fd), queue, ap))
+            .collect::<Vec<_>>();
+        let ((bsp, queue, _), aps) = cpus
+            .split_first_mut()
+            .ok_or_else(|| new_error!("missing BSP"))?;
+        if let Some((rip, rsp)) = self.dispatch {
+            bsp.fd
+                .set_regs(&kvm_regs {
+                    rip,
+                    rsp,
+                    rflags: 2,
+                    ..Default::default()
+                })
+                .map_err(|e| new_error!("set BSP dispatch registers: {e}"))?;
+        } else {
+            bsp.boot_long_mode(
+                kvm,
+                root,
+                kvm_regs {
+                    rip: image.entry,
+                    rsp: SCRATCH_TOP_GVA as u64 + 1 - SCRATCH_TOP_EXN_STACK_OFFSET - 8,
+                    rdi: rand::random(),
+                    rsi: page_size::get() as u64,
+                    rflags: 2,
+                    ..Default::default()
+                },
+                0,
+            )?;
+        }
         let mut worker = epoch.admit(0, queue)?;
         let (out, done) = mpsc::channel();
+        let mut aps: Vec<_> = aps.iter_mut().map(Some).collect();
         let result = std::thread::scope(|scope| {
             scope.spawn(move || {
-                let _h2g = h2g;
-                let result = (|| loop {
-                    match boot.step(&mut bsp, &mut worker)? {
-                        Action::Halt => {
-                            break bsp
-                                .fd
-                                .get_regs()
-                                .map_err(|e| new_error!("read BSP registers: {e}"));
-                        }
-
-                        Action::Continue => {}
-                        Action::Start(id, block) => {
+                let _completion = WorkerCompletion(&out);
+                let result = (|| {
+                    let mut launch = |id: usize, start: Option<[u64; 8]>| -> Result<()> {
+                        let (cpu, queue, ap) = aps
+                            .get_mut(id - 1)
+                            .and_then(Option::take)
+                            .ok_or_else(|| new_error!("AP {id} already started"))?;
+                        if let Some(block) = start {
                             let (regs, gs, resume) = image.ap_registers(id as u8, block)?;
-                            let (mut ap, queue) = cpus[id]
-                                .take()
-                                .ok_or_else(|| new_error!("AP {id} already started"))?;
-                            let worker = boot.epoch.admit(id, queue)?;
-                            ap.boot_long_mode(kvm, root, regs, gs)?;
-                            boot.online.fetch_or(1 << id, Ordering::Release);
-                            let out = out.clone();
-                            scope.spawn(move || {
-                                if let Err(e) = boot.run_ap(ap, worker, regs, resume) {
-                                    let _ = out.send(Err(e));
-                                }
+                            cpu.boot_long_mode(kvm, root, regs, gs)?;
+                            *ap = Some(Ap {
+                                regs,
+                                resume,
+                                park: None,
                             });
                         }
-                        Action::Park(_) => break Err(new_error!("BSP cannot park")),
+                        let ap = ap
+                            .as_mut()
+                            .ok_or_else(|| new_error!("AP {id} not initialized"))?;
+                        let worker = boot.epoch.admit(id, queue)?;
+                        boot.online.fetch_or(1 << id, Ordering::Release);
+                        let out = out.clone();
+                        scope.spawn(move || {
+                            let _completion = WorkerCompletion(&out);
+                            match boot.run_ap(cpu, worker, ap) {
+                                Ok(()) | Err(crate::HyperlightError::ExecutionCanceledByHost()) => {
+                                }
+                                Err(e) => {
+                                    let _ = out.send(Err(e));
+                                }
+                            }
+                        });
+                        Ok(())
+                    };
+                    for id in 1..boot.image.layout.get_transport_arena().num_vcpus() {
+                        if online & (1 << id) != 0 {
+                            launch(id, None)?;
+                        }
+                    }
+                    loop {
+                        match boot.step(bsp, &mut worker)? {
+                            Action::Halt => {
+                                bsp.retire_io(&mut worker)?;
+                                break bsp
+                                    .fd
+                                    .get_regs()
+                                    .map_err(|e| new_error!("read BSP registers: {e}"));
+                            }
+
+                            Action::Continue => {}
+                            Action::Start(id, block) => launch(id, Some(block))?,
+                            Action::Park(_) => break Err(new_error!("BSP cannot park")),
+                        }
                     }
                 })();
                 let _ = out.send(result);
@@ -430,40 +536,45 @@ impl PreparedBoot<'_> {
             let result = done
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|e| new_error!("SMP boot did not finish: {e}"));
-            partition.cancel(Instant::now() + Duration::from_secs(2))?;
+            let stop = Instant::now() + Duration::from_secs(2);
+            if matches!(result, Ok(Ok(_))) {
+                epoch.finish_runs(stop, |mask| boot.kicks.send(mask))?;
+            } else {
+                epoch.cancel_runs(stop, |mask| boot.kicks.send(mask))?;
+            }
             result?
         });
-        drop(partition);
-        let reservation = epoch.drain()?;
-        if !reservation.guards(&host) {
-            return Err(new_error!("SMP drain returned another mapping"));
-        }
+        self.wakes = epoch.wait_idle();
+        self.cpus = cpus
+            .into_iter()
+            .map(|(cpu, queue, ap)| (cpu.fd, queue, ap))
+            .collect();
         if epoch.killed() {
             return Err(crate::HyperlightError::ExecutionCanceledByHost());
         }
-        result
+        let regs = result?;
+        for late in done {
+            late?;
+        }
+        Ok(regs)
     }
 }
 
 pub(crate) struct SmpSandbox {
+    machine: Option<Machine>,
     kvm: Kvm,
     image: Image,
     cfg: SandboxConfiguration,
-    registry: FunctionRegistry,
     interrupt: std::sync::Arc<Interrupt>,
 }
 
 impl SmpSandbox {
-    pub(crate) fn new(
-        bytes: Vec<u8>,
-        cfg: SandboxConfiguration,
-        registry: FunctionRegistry,
-    ) -> Result<Self> {
+    pub(crate) fn new(bytes: Vec<u8>, cfg: SandboxConfiguration) -> Result<Self> {
         Ok(Self {
+            machine: None,
             image: Image::load(bytes, cfg)?,
             kvm: Kvm::new().map_err(|e| new_error!("open KVM: {e}"))?,
             cfg,
-            registry,
             interrupt: std::sync::Arc::new(Interrupt::new()),
         })
     }
@@ -472,13 +583,89 @@ impl SmpSandbox {
         self.interrupt.clone()
     }
 
-    /// Boot from the immutable ELF template with fresh writable pages.
-    pub(crate) fn boot(&mut self, deadline: Instant) -> Result<kvm_regs> {
-        self.interrupt.operation(|| {
-            let boot = self.image.prepare(&self.kvm, &self.cfg)?;
-            self.interrupt.activate(&boot.partition)?;
-            boot.run(&self.registry, deadline)
-        })
+    #[cfg(test)]
+    pub(super) fn bsp_in_run(&self) -> impl Fn() -> bool + use<> {
+        let interrupt = self.interrupt.clone();
+        move || match &*interrupt.slot.lock() {
+            Slot::Active(_, kicks) => kicks
+                .upgrade()
+                .is_some_and(|k| k.targets[0].lock().is_some()),
+            _ => false,
+        }
+    }
+
+    /// Begin a fresh instance. Calls never enter this path.
+    pub(crate) fn boot(
+        &mut self,
+        registry: &FunctionRegistry,
+        deadline: Instant,
+    ) -> Result<kvm_regs> {
+        self.machine = None;
+        let (machine, regs) = self.interrupt.operation(|| {
+            let mut machine = self.image.prepare(&self.kvm, &self.cfg)?;
+            let regs = machine.run(&self.image, &self.kvm, registry, &self.interrupt, deadline)?;
+            if machine
+                .mailbox
+                .read::<u64>(self.image.layout.mbx_scratch_offset())?
+                != hyperlight_common::transport::MailboxValue::InitComplete.raw()
+                || !self.image.contains(regs.rax, false, true)
+                || !regs.rsp.is_multiple_of(16)
+                || regs
+                    .rsp
+                    .checked_sub(1)
+                    .is_none_or(|sp| !self.image.contains(sp, true, false))
+            {
+                return Err(new_error!(
+                    "SMP guest did not publish valid initialization state"
+                ));
+            }
+            machine.dispatch = Some((regs.rax, regs.rsp));
+            Ok((machine, regs))
+        })?;
+        self.machine = Some(machine);
+        Ok(regs)
+    }
+
+    pub(crate) fn call(
+        &mut self,
+        call: &FunctionCall,
+        registry: &FunctionRegistry,
+        deadline: Instant,
+    ) -> Result<FunctionCallResult> {
+        let mut machine = self
+            .machine
+            .take()
+            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        let mut unchanged = false;
+        let result = self.interrupt.operation(|| {
+            let cid = crate::mem::mgr::write_bsp_call(
+                &mut machine.h2g,
+                self.image.layout.get_h2g_buffer_size(),
+                &mut machine.next_cid,
+                call,
+            )
+            .inspect_err(|e| unchanged = !e.is_poison_error())?;
+            machine.run(&self.image, &self.kvm, registry, &self.interrupt, deadline)?;
+            crate::mem::mgr::read_bsp_result(
+                &mut machine.cpus[0].1,
+                self.image.layout.get_g2h_queue_dims().pool_len(),
+                cid,
+            )
+        });
+        if result.is_ok()
+            || (unchanged
+                && !matches!(
+                    result,
+                    Err(crate::HyperlightError::ExecutionCanceledByHost())
+                ))
+        {
+            self.machine = Some(machine);
+        }
+        result
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.machine.is_some()
     }
 }
 

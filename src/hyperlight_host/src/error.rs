@@ -121,12 +121,16 @@ pub enum HyperlightError {
         requested: u32,
     },
 
-    /// More than one vCPU was requested but this host cannot run them yet.
+    /// The selected backend or construction path does not support SMP.
     #[error("Running {requested} vCPUs is not supported by this host")]
     MultiVcpuUnsupported {
         /// Requested vCPU count.
         requested: u32,
     },
+
+    /// The operation requires a single-vCPU sandbox.
+    #[error("Operation not supported on an SMP sandbox")]
+    UnsupportedSmpOperation,
 
     /// A Host function was called by the guest but it was not registered.
     #[error("HostFunction {0} was not found")]
@@ -368,6 +372,7 @@ impl HyperlightError {
             | HyperlightError::GuestNotSmpCapable { .. }
             | HyperlightError::InvalidVcpuCount { .. }
             | HyperlightError::MultiVcpuUnsupported { .. }
+            | HyperlightError::UnsupportedSmpOperation
             | HyperlightError::GuestError(_, _)
             | HyperlightError::GuestExecutionHungOnHostFunctionCall()
             | HyperlightError::GuestFunctionCallAlreadyInProgress()
