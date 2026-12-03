@@ -657,7 +657,10 @@ impl SmpSandbox {
         let mut boundaries = Vec::with_capacity(state.vcpus.len());
         for (index, cpu) in state.vcpus.iter().enumerate() {
             let VcpuConfig::OnlineParked {
-                argument, sregs, ..
+                argument,
+                sregs,
+                kernel_gs_base,
+                ..
             } = cpu
             else {
                 boundaries.push(None);
@@ -669,6 +672,7 @@ impl SmpSandbox {
             let (entry, stack) = original.resume_boundary(index)?;
             boundaries.push(Some((entry, stack, *argument)));
             original.check_resume_registers(sregs)?;
+            original.check_kernel_gs_base(*kernel_gs_base)?;
         }
         state.validate(self.cfg.get_num_vcpus() as usize, |id| boundaries[id])?;
         let image = std::sync::Arc::new(original.with_checkpoint_bytes(
@@ -795,6 +799,7 @@ impl SmpSandbox {
                 argument,
                 root_pt_index,
                 sregs,
+                kernel_gs_base,
                 ..
             } = cpu
             else {
@@ -820,6 +825,20 @@ impl SmpSandbox {
             cpu.fd
                 .set_sregs(&(&sregs).into())
                 .map_err(|e| new_error!("install resume registers: {e}"))?;
+            let msrs = Msrs::from_entries(&[kvm_msr_entry {
+                index: crate::hypervisor::regs::MSR_KERNEL_GS_BASE,
+                data: *kernel_gs_base,
+                ..Default::default()
+            }])
+            .map_err(|e| new_error!("build kernel GS restore: {e}"))?;
+            if cpu
+                .fd
+                .set_msrs(&msrs)
+                .map_err(|e| new_error!("restore vCPU {id} kernel GS base: {e}"))?
+                != 1
+            {
+                return Err(new_error!("KVM did not restore vCPU {id} kernel GS base"));
+            }
             let ap = if id == 0 {
                 machine.dispatch = Some((resume_entry_gva, resume_sp_gva));
                 None
@@ -1138,11 +1157,26 @@ impl SmpSandbox {
             roots |= 1 << root_pt_index;
             let sregs = (&sregs).into();
             self.image.check_resume_registers(&sregs)?;
+            let mut msrs = Msrs::from_entries(&[kvm_msr_entry {
+                index: crate::hypervisor::regs::MSR_KERNEL_GS_BASE,
+                ..Default::default()
+            }])
+            .map_err(|e| new_error!("build kernel GS request: {e}"))?;
+            if fd
+                .get_msrs(&mut msrs)
+                .map_err(|e| new_error!("read vCPU {id} kernel GS base: {e}"))?
+                != 1
+            {
+                return Err(invalid("KVM returned no kernel GS base"));
+            }
+            let kernel_gs_base = msrs.as_slice()[0].data;
+            self.image.check_kernel_gs_base(kernel_gs_base)?;
             vcpus.push(VcpuConfig::OnlineParked {
                 id,
                 resume_entry_gva: entry,
                 resume_sp_gva: stack,
                 argument,
+                kernel_gs_base,
                 root_pt_index,
                 sregs: Box::new(sregs),
             });

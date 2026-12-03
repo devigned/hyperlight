@@ -53,6 +53,8 @@ eight roots can share the original lower-level mappings. Capture checks
 the BSP root, each online AP root and roots supplied by the root finder.
 Unaccounted scratch pages and changed mappings are rejected. Each online
 CPU receives its own recorded root index when scratch is rebuilt.
+Each online CPU retains its kernel GS base across restore. The base must
+be zero or point into writable image memory. All CPUs use one saved TSC.
 This format is experimental. The public snapshot writer still emits v6.
 
 ### Configuration

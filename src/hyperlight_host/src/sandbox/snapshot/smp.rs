@@ -35,6 +35,7 @@ pub(crate) enum VcpuConfig {
         resume_entry_gva: u64,
         resume_sp_gva: u64,
         argument: u64,
+        kernel_gs_base: u64,
         root_pt_index: u32,
         sregs: Box<CommonSpecialRegisters>,
     },
@@ -80,6 +81,7 @@ impl PartitionConfig {
                     argument,
                     root_pt_index,
                     sregs,
+                    ..
                 } if *id as usize == index
                     && *root_pt_index < self.root_count
                     && *resume_entry_gva != 0

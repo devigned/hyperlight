@@ -47,6 +47,16 @@ pub(super) struct Image {
 
 impl Image {
     #[cfg(test)]
+    pub(super) fn check_kernel_gs_base(&self, base: u64) -> Result<()> {
+        if base != 0 && !self.contains(base, true, false) {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "kernel GS base outside writable image memory",
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn check_resume_registers(
         &self,
         s: &crate::hypervisor::regs::CommonSpecialRegisters,

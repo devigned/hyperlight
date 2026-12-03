@@ -157,6 +157,9 @@ ap_entry:
     call setup_tables
     lock incl (%rsi)
     mov %gs:0, %ebx
+#ifdef DISTINCT_AP_ROOT
+    swapgs
+#endif
     mov %r12d, %edi
     call echo
 #ifdef START_AP_ON_RESUME
@@ -174,13 +177,17 @@ ap_entry:
 .global _hyperlight_ap_resume
 _hyperlight_ap_resume:
     mov %cr3, %rax
+    mov %rax, %cr3
 #ifdef DISTINCT_AP_ROOT
     mov -0x1010, %rcx
     sub $4096, %rcx
     cmp %rcx, %rax
     jne bad_boot
+    swapgs
+    cmpl $0x4b475342, %gs:4
+    jne bad_boot
+    swapgs
 #endif
-    mov %rax, %cr3
 #ifdef SNAPSHOT_QUEUE_ABI
     push %rdi
     sub $8, %rsp
@@ -271,6 +278,9 @@ on_ipi:
 .data
 .balign 4
 counter: .long 40
+#ifdef DISTINCT_AP_ROOT
+    .long 0x4b475342
+#endif
 irq_count: .long 0
 deadlines: .long 0
 #ifdef HOLD_TEST_ISR
