@@ -36,6 +36,7 @@ pub(super) struct Image {
     base: u64,
     pub(super) entry: u64,
     pub(super) snapshot_resume: bool,
+    resume_symbols: Option<crate::mem::elf::SmpResumeSymbols>,
     pub(super) layout: SandboxMemoryLayout,
     tables: Box<[u8]>,
 }
@@ -59,7 +60,7 @@ impl Image {
                 "SMP boot requires a little-endian x86-64 ELF executable"
             ));
         }
-        let elf = ElfInfo::new(bytes)?;
+        let mut elf = ElfInfo::new(bytes)?;
         let count = config.get_num_vcpus();
         if !(2..=8).contains(&count) {
             return Err(new_error!(
@@ -113,7 +114,19 @@ impl Image {
             })
             .ok_or_else(|| new_error!("SMP ELF entry is outside executable pages"))?;
         let entry = base + entry_offset as u64;
-        let snapshot_resume = elf.guest_features().is_some_and(|f| f.smp_snapshot_resume());
+        let snapshot_resume = elf
+            .guest_features()
+            .is_some_and(|f| f.smp_snapshot_resume());
+        let resume_symbols = elf.take_resume_symbols().and_then(|mut symbols| {
+            for value in symbols
+                .entries
+                .iter_mut()
+                .chain(symbols.stacks[..count as usize].iter_mut())
+            {
+                *value = value.checked_sub(elf.get_base_va())?.checked_add(base)?;
+            }
+            Some(symbols)
+        });
         let mut staged = ExclusiveSharedMemory::new(len)?;
         elf.load_at(base, staged.as_mut_slice())?;
         let sealed = match mode {
@@ -163,6 +176,7 @@ impl Image {
             base,
             entry,
             snapshot_resume,
+            resume_symbols,
             layout,
             tables,
         })
@@ -226,6 +240,24 @@ impl Image {
                 && (!writable || p.writable)
                 && (!executable || p.executable)
         })
+    }
+
+    pub(super) fn resume_boundary(&self, id: usize) -> Result<(u64, u64)> {
+        let invalid = || crate::HyperlightError::InvalidSmpSnapshot {
+            reason: "ELF has no valid fixed vCPU resume boundary",
+        };
+        let symbols = self.resume_symbols.as_ref().ok_or_else(invalid)?;
+        let entry = symbols.entries[usize::from(id != 0)];
+        let stack = *symbols.stacks.get(id).ok_or_else(invalid)?;
+        if !self.contains(entry, false, true)
+            || !stack.is_multiple_of(16)
+            || stack
+                .checked_sub(1)
+                .is_none_or(|sp| !self.contains(sp, true, false))
+        {
+            return Err(invalid());
+        }
+        Ok((entry, stack))
     }
 
     pub(super) fn ap_registers(

@@ -121,11 +121,10 @@ impl Backend {
         match self {
             Self::Single(_) => Ok(()),
             #[cfg(all(kvm, target_arch = "x86_64"))]
-            Self::Smp(cpu, _) if !cpu.supports_guest_resume() => {
-                Err(HyperlightError::GuestNotSmpResumeCapable)
+            Self::Smp(cpu, _) => {
+                cpu.check_guest_resume()?;
+                Err(HyperlightError::UnsupportedSmpOperation)
             }
-            #[cfg(all(kvm, target_arch = "x86_64"))]
-            Self::Smp(..) => Err(HyperlightError::UnsupportedSmpOperation),
         }
     }
 

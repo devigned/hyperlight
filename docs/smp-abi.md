@@ -38,6 +38,12 @@ SMP capture, restore and recreation reject a guest without bit 1 with
 `GuestNotSmpResumeCapable`. Declaring bit 1 does not enable restore on an
 unsupported host path.
 
+The fixed-stack KVM reference resolves resume addresses from the original
+ELF symbol table. `_hyperlight_bsp_dispatch` and `_hyperlight_ap_resume`
+name executable entry addresses. `_hyperlight_bsp_stack_top` and
+`_hyperlight_apN_stack_top` (N starts at 1) name aligned tops of writable
+stacks. Missing symbols do not prevent fresh boot or retained calls.
+
 ### Configuration
 
 `SandboxConfiguration::set_num_vcpus` and `SandboxBuilder::num_vcpus`

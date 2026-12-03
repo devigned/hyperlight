@@ -77,6 +77,10 @@ send_next:
 
 dispatch:
 #ifdef SNAPSHOT_QUEUE_ABI
+.global _hyperlight_bsp_dispatch
+_hyperlight_bsp_dispatch:
+#endif
+#ifdef SNAPSHOT_QUEUE_ABI
     xor %edi, %edi
     call refresh_queues
 #endif
@@ -228,6 +232,14 @@ hold_isr: .long 0
 stacks: .skip 7 * 4096
 .skip 4096
 bsp_stack_top:
+#ifdef SNAPSHOT_QUEUE_ABI
+.global _hyperlight_bsp_stack_top
+_hyperlight_bsp_stack_top:
+.irp cpu,1,2,3,4,5,6,7
+.global _hyperlight_ap\cpu\()_stack_top
+.set _hyperlight_ap\cpu\()_stack_top, stacks + 4096 * \cpu
+.endr
+#endif
 .balign 64
 bsp_tables: .skip 4352
 ap_tables: .skip 8 * 4352

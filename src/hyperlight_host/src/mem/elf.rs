@@ -89,6 +89,53 @@ pub(crate) struct ElfInfo {
     /// present. Used to detect version/ABI mismatches between guest and host.
     guest_bin_version: Option<String>,
     guest_features: Option<hyperlight_common::version_note::GuestFeatures>,
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    resume_symbols: Option<SmpResumeSymbols>,
+}
+
+#[cfg(all(kvm, target_arch = "x86_64"))]
+pub(crate) struct SmpResumeSymbols {
+    pub entries: [u64; 2],
+    pub stacks: [u64; 8],
+}
+
+#[cfg(all(kvm, target_arch = "x86_64"))]
+impl SmpResumeSymbols {
+    fn read(elf: &Elf<'_>, count: usize) -> Option<Self> {
+        const ENTRIES: [&str; 2] = ["_hyperlight_bsp_dispatch", "_hyperlight_ap_resume"];
+        const STACKS: [&str; 8] = [
+            "_hyperlight_bsp_stack_top",
+            "_hyperlight_ap1_stack_top",
+            "_hyperlight_ap2_stack_top",
+            "_hyperlight_ap3_stack_top",
+            "_hyperlight_ap4_stack_top",
+            "_hyperlight_ap5_stack_top",
+            "_hyperlight_ap6_stack_top",
+            "_hyperlight_ap7_stack_top",
+        ];
+        if !(2..=8).contains(&count) || elf.syms.len() > 65536 {
+            return None;
+        }
+        let mut result = Self {
+            entries: [0; 2],
+            stacks: [0; 8],
+        };
+        for sym in &elf.syms {
+            let name = elf.strtab.get_at(sym.st_name)?;
+            let slot = if let Some(i) = ENTRIES.iter().position(|&n| n == name) {
+                &mut result.entries[i]
+            } else if let Some(i) = STACKS[..count].iter().position(|&n| n == name) {
+                &mut result.stacks[i]
+            } else {
+                continue;
+            };
+            if *slot != 0 || sym.st_shndx == 0 || sym.st_value == 0 {
+                return None;
+            }
+            *slot = sym.st_value;
+        }
+        (!result.entries.contains(&0) && !result.stacks[..count].contains(&0)).then_some(result)
+    }
 }
 
 #[cfg(feature = "mem_profile")]
@@ -292,6 +339,10 @@ impl ElfInfo {
         // hyperlight-guest-bin.
         let guest_bin_version = Self::read_version_note(&elf, &bytes);
         let guest_features = Self::read_features_note(&elf, &bytes);
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        let resume_symbols = guest_features
+            .filter(|f| f.smp_snapshot_resume())
+            .and_then(|f| SmpResumeSymbols::read(&elf, f.cpu_maxcount.min(8) as usize));
 
         let phdrs = std::mem::take(&mut elf.program_headers);
         let entry = elf.entry;
@@ -324,7 +375,14 @@ impl ElfInfo {
             is_pie,
             guest_bin_version,
             guest_features,
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            resume_symbols,
         })
+    }
+
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    pub(crate) fn take_resume_symbols(&mut self) -> Option<SmpResumeSymbols> {
+        self.resume_symbols.take()
     }
 
     /// Read the optional capability note. The note stream is parsed within

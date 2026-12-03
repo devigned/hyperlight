@@ -738,8 +738,14 @@ impl SmpSandbox {
         self.machine.is_some()
     }
 
-    pub(crate) fn supports_guest_resume(&self) -> bool {
-        self.image.snapshot_resume
+    pub(crate) fn check_guest_resume(&self) -> Result<()> {
+        if !self.image.snapshot_resume {
+            return Err(crate::HyperlightError::GuestNotSmpResumeCapable);
+        }
+        for id in 0..self.cfg.get_num_vcpus() {
+            self.image.resume_boundary(id as usize)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -749,9 +755,7 @@ impl SmpSandbox {
         use crate::hypervisor::regs::MSR_TSC;
         use crate::sandbox::snapshot::smp::{PartitionConfig, RESUME_FEATURES, VcpuConfig};
 
-        if !self.supports_guest_resume() {
-            return Err(crate::HyperlightError::GuestNotSmpResumeCapable);
-        }
+        self.check_guest_resume()?;
         let invalid = |reason| crate::HyperlightError::InvalidSmpSnapshot { reason };
         let machine = self
             .machine
@@ -793,6 +797,9 @@ impl SmpSandbox {
                 vcpus.push(VcpuConfig::Offline { id });
                 continue;
             };
+            if self.image.resume_boundary(index)? != (entry, stack) {
+                return Err(invalid("vCPU resume tuple differs from the ELF boundary"));
+            }
             if ap.as_ref().is_some_and(|ap| ap.park != Some((None, true))) {
                 return Err(invalid("AP has not retired an indefinite park"));
             }
@@ -842,9 +849,7 @@ impl SmpSandbox {
 
         use crate::mem::virtq::VirtqSnapshot;
 
-        if !self.supports_guest_resume() {
-            return Err(crate::HyperlightError::GuestNotSmpResumeCapable);
-        }
+        self.check_guest_resume()?;
         let Machine {
             mut partition,
             host,
