@@ -33,7 +33,7 @@ use crate::hypervisor::regs::{
 };
 use crate::hypervisor::virtual_machine::{
     CreateVmError, MapMemoryError, RegisterError, ResetVcpuError, RunVcpuError, UnmapMemoryError,
-    VirtualMachine, VmExit,
+    Vcpu, VirtualMachine, VmExit,
 };
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
 
@@ -177,7 +177,9 @@ impl VirtualMachine for MshvVm {
         });
         Ok(())
     }
+}
 
+impl Vcpu for MshvVm {
     fn run_vcpu(
         &mut self,
         #[cfg(feature = "trace_guest")] _tc: &mut crate::sandbox::trace::TraceContext,

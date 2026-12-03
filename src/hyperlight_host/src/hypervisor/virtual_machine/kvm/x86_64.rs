@@ -31,8 +31,8 @@ use crate::hypervisor::virtual_machine::XSAVE_BUFFER_SIZE;
 #[cfg(feature = "hw-interrupts")]
 use crate::hypervisor::virtual_machine::x86_64::hw_interrupts::TimerThread;
 use crate::hypervisor::virtual_machine::{
-    CreateVmError, MapMemoryError, RegisterError, RunVcpuError, UnmapMemoryError, VirtualMachine,
-    VmExit, VmPartition, validate_guest_msrs,
+    CreateVmError, MapMemoryError, RegisterError, RunVcpuError, UnmapMemoryError, Vcpu,
+    VirtualMachine, VmExit, VmPartition, validate_guest_msrs,
 };
 use crate::mem::memory_region::MemoryRegion;
 #[cfg(feature = "trace_guest")]
@@ -466,7 +466,9 @@ impl VirtualMachine for KvmVm {
     ) -> std::result::Result<(), UnmapMemoryError> {
         self.partition.unmap_memory(region)
     }
+}
 
+impl Vcpu for KvmVm {
     fn run_vcpu(
         &mut self,
         #[cfg(feature = "trace_guest")] tc: &mut SandboxTraceContext,

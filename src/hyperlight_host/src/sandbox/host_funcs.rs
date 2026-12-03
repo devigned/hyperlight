@@ -16,7 +16,7 @@ use crate::HyperlightError::HostFunctionNotFound;
 use crate::Result;
 use crate::func::host_functions::TypeErasedHostFunction;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 /// A Wrapper around details of functions exposed by the Host
 pub struct FunctionRegistry {
     functions_map: HashMap<String, FunctionEntry>,
@@ -110,6 +110,7 @@ impl From<&FunctionRegistry> for HostFunctionDetails {
     }
 }
 
+#[derive(Clone)]
 pub struct FunctionEntry {
     pub function: TypeErasedHostFunction,
     pub parameter_types: &'static [ParameterType],
@@ -135,8 +136,7 @@ impl FunctionRegistry {
 
     /// Return a shared handle to the function named `name`.
     ///
-    /// Callers release any registry lock before invoking the handle, so
-    /// concurrent-safe functions can run in parallel.
+    /// Concurrent-safe functions invoked through the handle run in parallel.
     pub(crate) fn host_function(&self, name: &str) -> Result<TypeErasedHostFunction> {
         self.functions_map
             .get(name)
@@ -168,7 +168,7 @@ impl FunctionRegistry {
     /// and `Err` otherwise.
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
     #[allow(dead_code)]
-    pub(super) fn host_print(&mut self, msg: String) -> Result<i32> {
+    pub(super) fn host_print(&self, msg: String) -> Result<i32> {
         let res = self.call_host_func_impl("HostPrint", vec![ParameterValue::String(msg)])?;
         res.try_into()
             .map_err(|_| HostFunctionNotFound("HostPrint".to_string()))

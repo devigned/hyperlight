@@ -15,7 +15,7 @@ use tracing::{Span, instrument};
 use crate::hypervisor::regs::{CommonFpu, CommonRegisters, CommonSpecialRegisters};
 use crate::hypervisor::virtual_machine::{
     CreateVmError, HypervisorError, MapMemoryError, RegisterError, ResetVcpuError, RunVcpuError,
-    UnmapMemoryError, VirtualMachine, VmExit,
+    UnmapMemoryError, Vcpu, VirtualMachine, VmExit,
 };
 
 static KVM: LazyLock<std::result::Result<Kvm, CreateVmError>> =
@@ -129,7 +129,9 @@ impl VirtualMachine for KvmVm {
         unsafe { self.vm_fd.set_user_memory_region(kvm_region) }
             .map_err(|e| UnmapMemoryError::Hypervisor(e.into()))
     }
+}
 
+impl Vcpu for KvmVm {
     fn run_vcpu(
         &mut self,
         #[cfg(feature = "trace_guest")] tc: &mut SandboxTraceContext,

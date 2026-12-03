@@ -69,7 +69,7 @@ use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
 
 use super::{
     CreateVmError, HvfSyncError, HypervisorError, MapMemoryError, MemorySpaceInstallError,
-    RegisterError, ResetVcpuError, RunVcpuError, UnmapMemoryError, VirtualMachine, VmExit,
+    RegisterError, ResetVcpuError, RunVcpuError, UnmapMemoryError, Vcpu, VirtualMachine, VmExit,
 };
 use crate::hypervisor::InterruptHandleImpl;
 use crate::hypervisor::regs::{
@@ -1114,7 +1114,9 @@ impl VirtualMachine for HvfVm {
             .unmap_memory(region)
             .map_err(UnmapMemoryError::Hypervisor)
     }
+}
 
+impl Vcpu for HvfVm {
     fn run_vcpu(
         &mut self,
         #[cfg(feature = "trace_guest")] tc: &mut SandboxTraceContext,

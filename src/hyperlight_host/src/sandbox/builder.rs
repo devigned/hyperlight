@@ -2,7 +2,7 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
@@ -137,7 +137,7 @@ impl SandboxBuilder {
             Source::GuestBinary(guest_binary) => {
                 let mut uninitialized_sandbox = UninitializedSandbox::new(guest_binary, Some(cfg))?;
 
-                uninitialized_sandbox.host_funcs = Arc::new(Mutex::new(host_funcs.into_inner()));
+                uninitialized_sandbox.host_funcs = Arc::new(host_funcs.into_inner());
 
                 for (path, guest_base) in mapped_file_cow {
                     uninitialized_sandbox.map_file_cow(&path, guest_base)?;

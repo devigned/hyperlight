@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
-use std::sync::{Arc, Mutex};
-
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
 use hyperlight_common::flatbuffer_wrappers::function_types::{
     FunctionCallResult, ParameterValue, ReturnValue,
@@ -178,7 +176,7 @@ fn outb_abort(
 #[instrument(err(Debug), skip_all, parent = Span::current(), level= "Trace")]
 pub(crate) fn handle_outb(
     mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-    host_funcs: &Arc<Mutex<FunctionRegistry>>,
+    host_funcs: &FunctionRegistry,
     port: u16,
     data: u32,
     #[cfg(feature = "mem_profile")] regs: &CommonRegisters,
@@ -212,18 +210,15 @@ pub(crate) fn handle_outb(
 
 /// Look up `name` and call it.
 ///
-/// The registry lock covers only the lookup, so concurrent-safe functions
-/// called from several vCPUs run in parallel. `FnMut` registrations serialize
-/// on their own mutex.
+/// The registry is immutable for the duration of execution, so lookup takes no
+/// lock and concurrent-safe functions called from several vCPUs run in
+/// parallel. `FnMut` registrations serialize on their own mutex.
 fn invoke_host_function(
-    host_funcs: &Mutex<FunctionRegistry>,
+    host_funcs: &FunctionRegistry,
     name: &str,
     args: Vec<ParameterValue>,
 ) -> Result<crate::Result<ReturnValue>, HandleOutbError> {
-    let function = host_funcs
-        .lock()
-        .map_err(|err| HandleOutbError::LockFailed(file!(), line!(), err.to_string()))?
-        .host_function(name);
+    let function = host_funcs.host_function(name);
     Ok(function.and_then(|function| {
         crate::metrics::maybe_time_and_emit_host_call(name, || function.call(args))
     }))
@@ -232,7 +227,7 @@ fn invoke_host_function(
 /// Drain G2H messages published before this notification.
 fn outb_virtq_call(
     mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-    host_funcs: &Arc<Mutex<FunctionRegistry>>,
+    host_funcs: &FunctionRegistry,
 ) -> Result<(), HandleOutbError> {
     let max_recv_len = mem_mgr.layout.get_g2h_queue_dims().pool_len();
 
@@ -506,11 +501,11 @@ mod tests {
         const CALLERS: usize = 8;
         const WAIT: Duration = Duration::from_secs(10);
 
-        fn registry(funcs: HostFunctions) -> Arc<Mutex<FunctionRegistry>> {
-            Arc::new(Mutex::new(funcs.into_inner()))
+        fn registry(funcs: HostFunctions) -> Arc<FunctionRegistry> {
+            Arc::new(funcs.into_inner())
         }
 
-        fn call_from_threads(registry: &Arc<Mutex<FunctionRegistry>>) -> Vec<ReturnValue> {
+        fn call_from_threads(registry: &Arc<FunctionRegistry>) -> Vec<ReturnValue> {
             let handles: Vec<_> = (0..CALLERS)
                 .map(|_| {
                     let registry = registry.clone();

@@ -506,7 +506,12 @@ pub(crate) trait VmPartition: Debug + Send + Sync {
     ) -> std::result::Result<(), UnmapMemoryError>;
 }
 
-pub(crate) trait VirtualMachine: Debug + Send {
+/// A single-vCPU VM: one partition paired with the vCPU that runs in it.
+///
+/// This is the unit `HyperlightVm` owns. Partition-wide operations live here
+/// and vCPU-local execution and register state live in [`Vcpu`]. Backends keep
+/// their partition and vCPU thread affinity inside one object.
+pub(crate) trait VirtualMachine: Vcpu {
     /// Map memory region into this VM
     ///
     /// # Safety
@@ -526,6 +531,14 @@ pub(crate) trait VirtualMachine: Debug + Send {
         region: (u32, &MemoryRegion),
     ) -> std::result::Result<(), UnmapMemoryError>;
 
+    /// Get partition handle
+    #[cfg(target_os = "windows")]
+    fn partition_handle(&self) -> windows::Win32::System::Hypervisor::WHV_PARTITION_HANDLE;
+}
+
+/// vCPU-local execution and register state. A vCPU is `Send` and is driven
+/// by one thread at a time.
+pub(crate) trait Vcpu: Debug + Send {
     /// Runs the vCPU until it exits.
     /// Note: this function emits traces spans for guests
     /// and the span setup is called right before the run virtual processor call of each hypervisor
@@ -613,10 +626,6 @@ pub(crate) trait VirtualMachine: Debug + Send {
     fn reset_vcpu(&mut self) -> std::result::Result<(), ResetVcpuError> {
         Err(ResetVcpuError::NotSupported)
     }
-    /// Get partition handle
-    #[cfg(target_os = "windows")]
-    fn partition_handle(&self) -> windows::Win32::System::Hypervisor::WHV_PARTITION_HANDLE;
-
     /// Replaces the interrupt handle that `run_vcpu` updates.
     #[cfg(hvf)]
     fn set_interrupt_handle(

@@ -4,7 +4,7 @@
 use std::fmt::Debug;
 use std::option::Option;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
@@ -34,7 +34,7 @@ use crate::{Result, Sandbox, new_error};
 /// this into an initialized [`Sandbox`].
 pub struct UninitializedSandbox {
     /// Registered host functions
-    pub(crate) host_funcs: Arc<Mutex<FunctionRegistry>>,
+    pub(crate) host_funcs: Arc<FunctionRegistry>,
     /// The memory manager for the sandbox.
     pub(crate) mgr: SandboxMemoryManager<ExclusiveSharedMemory>,
     pub(crate) config: SandboxConfiguration,
@@ -99,7 +99,7 @@ impl UninitializedSandbox {
         let mem_mgr_wrapper =
             SandboxMemoryManager::<ExclusiveSharedMemory>::from_snapshot(snapshot.as_ref())?;
 
-        let host_funcs = Arc::new(Mutex::new(FunctionRegistry::with_default_host_print()));
+        let host_funcs = Arc::new(FunctionRegistry::with_default_host_print());
 
         let sandbox = Self {
             host_funcs,
@@ -287,7 +287,7 @@ mod tests {
 
     use crate::sandbox::SandboxConfiguration;
     use crate::sandbox::uninitialized::GuestBinary;
-    use crate::{Result, Sandbox, UninitializedSandbox, new_error};
+    use crate::{Result, Sandbox, UninitializedSandbox};
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -375,15 +375,9 @@ mod tests {
             assert!(sandbox.is_ok());
             let sandbox = sandbox.unwrap();
 
-            let host_funcs = sandbox
-                .host_funcs
-                .try_lock()
-                .map_err(|_| new_error!("Error locking"));
-
-            assert!(host_funcs.is_ok());
+            let host_funcs = sandbox.host_funcs.as_ref();
 
             let res = host_funcs
-                .unwrap()
                 .call_host_function("test0", vec![ParameterValue::Int(1)])
                 .unwrap();
 
@@ -400,15 +394,9 @@ mod tests {
             assert!(sandbox.is_ok());
             let sandbox = sandbox.unwrap();
 
-            let host_funcs = sandbox
-                .host_funcs
-                .try_lock()
-                .map_err(|_| new_error!("Error locking"));
-
-            assert!(host_funcs.is_ok());
+            let host_funcs = sandbox.host_funcs.as_ref();
 
             let res = host_funcs
-                .unwrap()
                 .call_host_function(
                     "test1",
                     vec![ParameterValue::Int(1), ParameterValue::Int(2)],
@@ -433,14 +421,9 @@ mod tests {
             assert!(sandbox.is_ok());
             let sandbox = sandbox.unwrap();
 
-            let host_funcs = sandbox
-                .host_funcs
-                .try_lock()
-                .map_err(|_| new_error!("Error locking"));
+            let host_funcs = sandbox.host_funcs.as_ref();
 
-            assert!(host_funcs.is_ok());
-
-            let res = host_funcs.unwrap().call_host_function("test2", vec![]);
+            let res = host_funcs.call_host_function("test2", vec![]);
             assert!(res.is_err());
         }
 
@@ -451,14 +434,9 @@ mod tests {
             assert!(sandbox.is_ok());
             let sandbox = sandbox.unwrap();
 
-            let host_funcs = sandbox
-                .host_funcs
-                .try_lock()
-                .map_err(|_| new_error!("Error locking"));
+            let host_funcs = sandbox.host_funcs.as_ref();
 
-            assert!(host_funcs.is_ok());
-
-            let res = host_funcs.unwrap().call_host_function("test4", vec![]);
+            let res = host_funcs.call_host_function("test4", vec![]);
             assert!(res.is_err());
         }
     }
@@ -484,14 +462,9 @@ mod tests {
             .register_print(writer)
             .expect("Failed to register host print function");
 
-        let host_funcs = sandbox
-            .host_funcs
-            .try_lock()
-            .map_err(|_| new_error!("Error locking"));
+        let host_funcs = sandbox.host_funcs.as_ref();
 
-        assert!(host_funcs.is_ok());
-
-        host_funcs.unwrap().host_print("test".to_string()).unwrap();
+        host_funcs.host_print("test".to_string()).unwrap();
 
         drop(sandbox);
 
@@ -550,7 +523,7 @@ mod tests {
         //
         // assert!(host_funcs.is_ok());
         //
-        // host_funcs.unwrap().host_print("test2".to_string()).unwrap();
+        // host_funcs.host_print("test2".to_string()).unwrap();
         //
         // let mut buffer = String::new();
         // file.read_to_string(&mut buffer).unwrap();
@@ -571,14 +544,9 @@ mod tests {
             .register_print(fn_writer)
             .expect("Failed to register host print function");
 
-        let host_funcs = sandbox
-            .host_funcs
-            .try_lock()
-            .map_err(|_| new_error!("Error locking"));
+        let host_funcs = sandbox.host_funcs.as_ref();
 
-        assert!(host_funcs.is_ok());
-
-        host_funcs.unwrap().host_print("test2".to_string()).unwrap();
+        host_funcs.host_print("test2".to_string()).unwrap();
 
         // writer as a method
 
@@ -596,14 +564,9 @@ mod tests {
             .register_print(writer_closure)
             .expect("Failed to register host print function");
 
-        let host_funcs = sandbox
-            .host_funcs
-            .try_lock()
-            .map_err(|_| new_error!("Error locking"));
+        let host_funcs = sandbox.host_funcs.as_ref();
 
-        assert!(host_funcs.is_ok());
-
-        host_funcs.unwrap().host_print("test3".to_string()).unwrap();
+        host_funcs.host_print("test3".to_string()).unwrap();
     }
 
     struct TestHostPrint {}
@@ -652,15 +615,9 @@ mod tests {
                         panic!("Failed to pop UninitializedSandbox thread {}", i)
                     });
 
-                    let host_funcs = uninitialized_sandbox
-                        .host_funcs
-                        .try_lock()
-                        .map_err(|_| new_error!("Error locking"));
-
-                    assert!(host_funcs.is_ok());
+                    let host_funcs = uninitialized_sandbox.host_funcs.as_ref();
 
                     host_funcs
-                        .unwrap()
                         .host_print(format!("Print from UninitializedSandbox on Thread {}\n", i))
                         .unwrap();
 
@@ -687,15 +644,9 @@ mod tests {
                         .pop()
                         .unwrap_or_else(|| panic!("Failed to pop Sandbox thread {}", i));
 
-                    let host_funcs = sandbox
-                        .host_funcs
-                        .try_lock()
-                        .map_err(|_| new_error!("Error locking"));
-
-                    assert!(host_funcs.is_ok());
+                    let host_funcs = sandbox.host_funcs.as_ref();
 
                     host_funcs
-                        .unwrap()
                         .host_print(format!("Print from Sandbox on Thread {}\n", i))
                         .unwrap();
                 })
@@ -1086,10 +1037,7 @@ mod tests {
             let evolved = sandbox.evolve().expect("Failed to evolve sandbox");
 
             // Verify the host function was registered
-            let host_funcs = evolved
-                .host_funcs
-                .try_lock()
-                .expect("Failed to lock host funcs");
+            let host_funcs = evolved.host_funcs.as_ref();
 
             let result = host_funcs
                 .call_host_function(

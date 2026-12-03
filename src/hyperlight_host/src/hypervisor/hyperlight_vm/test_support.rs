@@ -2,6 +2,7 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use std::collections::VecDeque;
+use std::sync::Mutex;
 
 use super::*;
 #[cfg(target_arch = "x86_64")]
@@ -11,7 +12,7 @@ use crate::hypervisor::regs::{
 };
 #[cfg(target_arch = "x86_64")]
 use crate::hypervisor::virtual_machine::CreateVmError;
-use crate::hypervisor::virtual_machine::{HypervisorError, VirtualMachine};
+use crate::hypervisor::virtual_machine::{HypervisorError, Vcpu, VirtualMachine};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VmOperation {
@@ -125,6 +126,13 @@ impl VirtualMachine for FaultInjectingVirtualMachine {
         self.inner_mut().unmap_memory(region)
     }
 
+    #[cfg(target_os = "windows")]
+    fn partition_handle(&self) -> windows::Win32::System::Hypervisor::WHV_PARTITION_HANDLE {
+        self.inner().partition_handle()
+    }
+}
+
+impl Vcpu for FaultInjectingVirtualMachine {
     fn run_vcpu(
         &mut self,
         #[cfg(feature = "trace_guest")] tc: &mut crate::sandbox::trace::TraceContext,
@@ -276,11 +284,6 @@ impl VirtualMachine for FaultInjectingVirtualMachine {
             return Err(ResetVcpuError::Hypervisor(Self::injected_error()));
         }
         self.inner_mut().reset_vcpu()
-    }
-
-    #[cfg(target_os = "windows")]
-    fn partition_handle(&self) -> windows::Win32::System::Hypervisor::WHV_PARTITION_HANDLE {
-        self.inner().partition_handle()
     }
 
     #[cfg(hvf)]

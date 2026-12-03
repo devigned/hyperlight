@@ -28,18 +28,13 @@ impl Registerable for UninitializedSandbox {
         name: &str,
         hf: impl Into<HostFunction<Output, Args>>,
     ) -> Result<()> {
-        let mut hfs = self
-            .host_funcs
-            .try_lock()
-            .map_err(|e| new_error!("Error locking at {}:{}: {}", file!(), line!(), e))?;
-
         let entry = FunctionEntry {
             function: hf.into().into(),
             parameter_types: Args::TYPE,
             return_type: Output::TYPE,
         };
 
-        (*hfs).register_host_function(name.to_string(), entry);
+        Arc::make_mut(&mut self.host_funcs).register_host_function(name.to_string(), entry);
         Ok(())
     }
 }
@@ -87,28 +82,23 @@ impl crate::HostFunctions {
 /// In those cases the caller never had a chance to register up front,
 /// so we expose the same trait implementation here for late
 /// registration.
-/// The guest's host-function dispatcher resolves by name at call
-/// time, so inserting into the registry after the sandbox is built is
-/// semantically safe as long as the first host-function invocation
-/// happens after registration completes.
+/// The guest's host-function dispatcher resolves by name against the registry
+/// the sandbox owns. Registration takes `&mut self`, so no call is in flight,
+/// and later calls see the updated registry. A registry shared with another
+/// sandbox is copied first.
 impl Registerable for crate::Sandbox {
     fn register_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
         &mut self,
         name: &str,
         hf: impl Into<HostFunction<Output, Args>>,
     ) -> Result<()> {
-        let mut hfs = self
-            .host_funcs
-            .try_lock()
-            .map_err(|e| new_error!("Error locking at {}:{}: {}", file!(), line!(), e))?;
-
         let entry = FunctionEntry {
             function: hf.into().into(),
             parameter_types: Args::TYPE,
             return_type: Output::TYPE,
         };
 
-        (*hfs).register_host_function(name.to_string(), entry);
+        Arc::make_mut(&mut self.host_funcs).register_host_function(name.to_string(), entry);
 
         // Registration mutates the host-function set captured in
         // snapshots. Invalidate the cached snapshot so the next
@@ -306,11 +296,7 @@ pub(crate) fn register_host_function<Args: ParameterTuple, Output: SupportedRetu
         return_type: Output::TYPE,
     };
 
-    sandbox
-        .host_funcs
-        .try_lock()
-        .map_err(|e| new_error!("Error locking at {}:{}: {}", file!(), line!(), e))?
-        .register_host_function(name.to_string(), entry);
+    Arc::make_mut(&mut sandbox.host_funcs).register_host_function(name.to_string(), entry);
 
     Ok(())
 }
