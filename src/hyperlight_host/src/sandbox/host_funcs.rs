@@ -133,6 +133,17 @@ impl FunctionRegistry {
             .map(|entry| (entry.parameter_types, entry.return_type))
     }
 
+    /// Return a shared handle to the function named `name`.
+    ///
+    /// Callers release any registry lock before invoking the handle, so
+    /// concurrent-safe functions can run in parallel.
+    pub(crate) fn host_function(&self, name: &str) -> Result<TypeErasedHostFunction> {
+        self.functions_map
+            .get(name)
+            .map(|entry| entry.function.clone())
+            .ok_or_else(|| HostFunctionNotFound(name.to_string()))
+    }
+
     /// Create a `FunctionRegistry` pre-populated with the default
     /// `HostPrint` function (writes to stdout with green text).
     pub(crate) fn with_default_host_print() -> Self {
@@ -169,6 +180,7 @@ impl FunctionRegistry {
     /// Return `Err` if no such function exists,
     /// its parameter list doesn't match `args`, or there was another error
     /// getting, configuring or calling the function.
+    #[cfg(test)]
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
     pub(super) fn call_host_function(
         &self,

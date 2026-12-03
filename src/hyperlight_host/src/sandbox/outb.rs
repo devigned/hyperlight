@@ -4,7 +4,9 @@
 use std::sync::{Arc, Mutex};
 
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
-use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
+use hyperlight_common::flatbuffer_wrappers::function_types::{
+    FunctionCallResult, ParameterValue, ReturnValue,
+};
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
 use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
 use hyperlight_common::flatbuffer_wrappers::guest_log_level::LogLevel;
@@ -125,7 +127,9 @@ fn outb_abort(
     mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
     data: u32,
 ) -> Result<(), HandleOutbError> {
-    let buffer = mem_mgr.get_abort_buffer_mut();
+    let buffer = mem_mgr
+        .get_abort_buffer_mut()
+        .map_err(|e| HandleOutbError::ReadHostFunctionCall(e.to_string()))?;
 
     let bytes = data.to_le_bytes(); // [len, b1, b2, b3]
     let len = bytes[0].min(3);
@@ -206,6 +210,25 @@ pub(crate) fn handle_outb(
     }
 }
 
+/// Look up `name` and call it.
+///
+/// The registry lock covers only the lookup, so concurrent-safe functions
+/// called from several vCPUs run in parallel. `FnMut` registrations serialize
+/// on their own mutex.
+fn invoke_host_function(
+    host_funcs: &Mutex<FunctionRegistry>,
+    name: &str,
+    args: Vec<ParameterValue>,
+) -> Result<crate::Result<ReturnValue>, HandleOutbError> {
+    let function = host_funcs
+        .lock()
+        .map_err(|err| HandleOutbError::LockFailed(file!(), line!(), err.to_string()))?
+        .host_function(name);
+    Ok(function.and_then(|function| {
+        crate::metrics::maybe_time_and_emit_host_call(name, || function.call(args))
+    }))
+}
+
 /// Drain G2H messages published before this notification.
 fn outb_virtq_call(
     mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
@@ -213,7 +236,11 @@ fn outb_virtq_call(
 ) -> Result<(), HandleOutbError> {
     let max_recv_len = mem_mgr.layout.get_g2h_queue_dims().pool_len();
 
-    let Some(consumer) = mem_mgr.g2h_consumer.as_mut() else {
+    let consumer = mem_mgr
+        .transports
+        .first_mut()
+        .and_then(|t| t.g2h_consumer.as_mut());
+    let Some(consumer) = consumer else {
         return Err(HandleOutbError::ReadHostFunctionCall(
             "G2H consumer is not attached".into(),
         ));
@@ -296,10 +323,7 @@ fn outb_virtq_call(
     let name = call.function_name;
     let args = call.parameters.unwrap_or_default();
 
-    let result = host_funcs
-        .try_lock()
-        .map_err(|err| HandleOutbError::LockFailed(file!(), line!(), err.to_string()))?
-        .call_host_function(&name, args)
+    let result = invoke_host_function(host_funcs, &name, args)?
         .map_err(|err| GuestError::new(ErrorCode::HostFunctionError, err.to_string()));
 
     let result = FunctionCallResult::new(result);
@@ -464,5 +488,104 @@ mod tests {
                 });
             }
         });
+    }
+
+    mod host_calls {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::thread;
+        use std::time::Duration;
+
+        use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+
+        use super::super::invoke_host_function;
+        use crate::HostFunctions;
+        use crate::func::Registerable;
+        use crate::sandbox::host_funcs::FunctionRegistry;
+
+        const CALLERS: usize = 8;
+        const WAIT: Duration = Duration::from_secs(10);
+
+        fn registry(funcs: HostFunctions) -> Arc<Mutex<FunctionRegistry>> {
+            Arc::new(Mutex::new(funcs.into_inner()))
+        }
+
+        fn call_from_threads(registry: &Arc<Mutex<FunctionRegistry>>) -> Vec<ReturnValue> {
+            let handles: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    let registry = registry.clone();
+                    thread::spawn(move || {
+                        invoke_host_function(&registry, "f", vec![])
+                            .unwrap()
+                            .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        }
+
+        #[test]
+        fn concurrent_function_runs_eight_calls_at_once() {
+            // Every call blocks until all eight are inside the function. A bounded
+            // wait turns a serialized implementation into a failure, not a hang.
+            let arrived = Arc::new((Mutex::new(0usize), Condvar::new()));
+            let mut funcs = HostFunctions::empty();
+            let shared = arrived.clone();
+            funcs
+                .register_concurrent_host_function("f", move || {
+                    let (count, all_here) = &*shared;
+                    let mut count = count.lock().unwrap();
+                    *count += 1;
+                    all_here.notify_all();
+                    let (count, timeout) = all_here
+                        .wait_timeout_while(count, WAIT, |count| *count < CALLERS)
+                        .unwrap();
+                    assert!(!timeout.timed_out(), "only {} calls overlapped", *count);
+                    Ok(1i32)
+                })
+                .unwrap();
+
+            let results = call_from_threads(&registry(funcs));
+            assert!(results.iter().all(|r| *r == ReturnValue::Int(1)));
+        }
+
+        #[test]
+        fn fn_mut_function_stays_serialized() {
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let overlaps = Arc::new(AtomicUsize::new(0));
+            let mut funcs = HostFunctions::empty();
+            let (flight, overlap) = (in_flight.clone(), overlaps.clone());
+            let mut calls = 0i32;
+            funcs
+                .register_host_function("f", move || {
+                    if flight.fetch_add(1, Ordering::SeqCst) != 0 {
+                        overlap.fetch_add(1, Ordering::SeqCst);
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                    calls += 1;
+                    flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(calls)
+                })
+                .unwrap();
+
+            let results = call_from_threads(&registry(funcs));
+            assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+            let mut seen: Vec<_> = results
+                .into_iter()
+                .map(|r| i32::try_from(r).unwrap())
+                .collect();
+            seen.sort_unstable();
+            assert_eq!(seen, (1..=CALLERS as i32).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn unknown_function_is_an_error_result() {
+            let registry = registry(HostFunctions::empty());
+            assert!(
+                invoke_host_function(&registry, "missing", vec![])
+                    .unwrap()
+                    .is_err()
+            );
+        }
     }
 }

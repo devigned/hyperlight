@@ -9,7 +9,7 @@ use std::time::Duration;
 use hyperlight_common::func::{ParameterTuple, SupportedReturnType};
 use tracing_core::LevelFilter;
 
-use crate::func::HostFunction;
+use crate::func::{HostFunction, IntoConcurrentHostFunction};
 use crate::mem::memory_region::MemoryRegion;
 #[cfg(gdb)]
 use crate::sandbox::config::DebugInfo;
@@ -243,6 +243,18 @@ impl SandboxBuilder {
             .inner_mut()
             .register_host_function(name, entry);
         self
+    }
+
+    /// Registers a host function that guest calls may run concurrently.
+    ///
+    /// The function is not wrapped in a mutex, so it must synchronize its own
+    /// shared state.
+    pub fn concurrent_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
+        self,
+        name: impl AsRef<str>,
+        host_func: impl IntoConcurrentHostFunction<Output, Args>,
+    ) -> Self {
+        self.host_function(name, HostFunction::concurrent(host_func))
     }
 
     /// Registers the special "HostPrint" function for guest printing.

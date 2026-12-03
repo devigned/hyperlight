@@ -483,6 +483,29 @@ pub enum HvfSyncError {
 
 /// Trait for single-vCPU VMs. Provides a common interface for basic VM operations.
 /// Abstracts over differences between KVM, MSHV and WHP implementations.
+/// Partition-wide memory operations, shared by all vCPUs of one VM.
+///
+/// Methods take `&self`, so a partition can be held in an `Arc` by several
+/// vCPUs. Only backends whose kernel interface permits concurrent memory
+/// slot updates implement it.
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
+pub(crate) trait VmPartition: Debug + Send + Sync {
+    /// Map memory region into this partition.
+    ///
+    /// # Safety
+    /// Same contract as [`VirtualMachine::map_memory`].
+    unsafe fn map_memory(
+        &self,
+        region: (u32, &MemoryRegion),
+    ) -> std::result::Result<(), MapMemoryError>;
+
+    /// Unmap a region previously mapped with `map_memory`.
+    fn unmap_memory(
+        &self,
+        region: (u32, &MemoryRegion),
+    ) -> std::result::Result<(), UnmapMemoryError>;
+}
+
 pub(crate) trait VirtualMachine: Debug + Send {
     /// Map memory region into this VM
     ///

@@ -92,6 +92,118 @@ unsafe impl MemOps for HostMemOps {
     }
 }
 
+/// Disjoint per-vCPU windows over one scratch mapping.
+///
+/// Windows are validated once against the scratch bounds and against each
+/// other. Each window is handed out as a [`SubSliceMemOps`], which only
+/// copies bytes and never exposes a borrowed slice.
+#[derive(Clone)]
+#[allow(dead_code)] // Consumed by per-vCPU transports once secondary vCPUs exist.
+pub(crate) struct EpochScratchLease {
+    mem: HostMemOps,
+    windows: Vec<Range<u64>>,
+}
+
+#[allow(dead_code)]
+impl EpochScratchLease {
+    /// Lease `windows` of `scratch`, given as guest virtual address ranges.
+    ///
+    /// Fails if a window is empty, leaves scratch, or overlaps another.
+    pub(crate) fn new(scratch: &HostSharedMemory, windows: Vec<Range<u64>>) -> Result<Self> {
+        let mem = HostMemOps::new(scratch);
+        let scratch_end = mem
+            .scratch_base_gva
+            .checked_add(scratch.mem_size() as u64)
+            .ok_or_else(|| new_error!("scratch range overflows"))?;
+        for w in &windows {
+            if w.start >= w.end || w.start < mem.scratch_base_gva || w.end > scratch_end {
+                return Err(new_error!("lease window {w:#x?} is outside scratch"));
+            }
+        }
+        let mut sorted: Vec<_> = windows.iter().collect();
+        sorted.sort_by_key(|w| w.start);
+        if sorted.windows(2).any(|p| p[0].end > p[1].start) {
+            return Err(new_error!("lease windows overlap"));
+        }
+        Ok(Self { mem, windows })
+    }
+
+    /// Number of leased windows.
+    pub(crate) fn len(&self) -> usize {
+        self.windows.len()
+    }
+
+    /// Memory accessor confined to the window of `vcpu`.
+    pub(crate) fn for_vcpu(&self, vcpu: usize) -> Result<SubSliceMemOps> {
+        let window = self
+            .windows
+            .get(vcpu)
+            .ok_or_else(|| new_error!("no lease window for vcpu {vcpu}"))?;
+        Ok(SubSliceMemOps {
+            mem: self.mem.clone(),
+            window: window.clone(),
+        })
+    }
+}
+
+/// [`HostMemOps`] restricted to one leased guest address window.
+#[derive(Clone)]
+#[allow(dead_code)]
+pub(crate) struct SubSliceMemOps {
+    mem: HostMemOps,
+    window: Range<u64>,
+}
+
+impl SubSliceMemOps {
+    #[allow(dead_code)]
+    fn check(&self, addr: u64, len: usize) -> Result<()> {
+        let end = addr.checked_add(len as u64);
+        if addr < self.window.start || end.is_none_or(|e| e > self.window.end) {
+            return Err(new_error!(
+                "access {addr:#x}+{len:#x} is outside lease {:#x?}",
+                self.window
+            ));
+        }
+        Ok(())
+    }
+}
+
+// SAFETY: Every access is checked against the leased window, which was checked
+// to lie inside scratch, then forwarded to HostMemOps. Borrowed slices are
+// unsupported, so no reference into shared memory is ever created.
+unsafe impl MemOps for SubSliceMemOps {
+    type Error = HyperlightError;
+
+    fn read(&self, addr: u64, dst: &mut [u8]) -> Result<()> {
+        self.check(addr, dst.len())?;
+        self.mem.read(addr, dst)
+    }
+
+    fn write(&self, addr: u64, src: &[u8]) -> Result<()> {
+        self.check(addr, src.len())?;
+        self.mem.write(addr, src)
+    }
+
+    fn load_acquire(&self, addr: u64) -> Result<u16> {
+        self.check(addr, size_of::<u16>())?;
+        self.mem.load_acquire(addr)
+    }
+
+    fn store_release(&self, addr: u64, val: u16) -> Result<()> {
+        self.check(addr, size_of::<u16>())?;
+        self.mem.store_release(addr, val)
+    }
+
+    unsafe fn as_slice(&self, _addr: u64, _len: usize) -> Result<&[u8]> {
+        Err(new_error!("borrowed slices are unsupported on leases"))
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn as_mut_slice(&self, _addr: u64, _len: usize) -> Result<&mut [u8]> {
+        Err(new_error!("borrowed slices are unsupported on leases"))
+    }
+}
+
 /// Private ring image addressed by its guest virtual base.
 pub(super) struct ImageMem<'a> {
     base: u64,
@@ -228,6 +340,52 @@ mod tests {
         assert!(unsafe { mem.as_slice(base, 1) }.is_err());
         // SAFETY: The byte is valid and no other references to it exist.
         assert!(unsafe { mem.as_mut_slice(base, 1) }.is_err());
+    }
+
+    fn lease(windows: Vec<Range<u64>>) -> Result<EpochScratchLease> {
+        let scratch = ExclusiveSharedMemory::new(SCRATCH_SIZE).unwrap();
+        let (scratch, _) = scratch.build();
+        EpochScratchLease::new(&scratch, windows)
+    }
+
+    #[test]
+    fn lease_rejects_bad_windows() {
+        let base = scratch_base_gva(SCRATCH_SIZE);
+        let end = base + SCRATCH_SIZE as u64;
+        assert!(lease(vec![base..base + 16, base + 16..base + 32]).is_ok());
+        assert!(lease(vec![base..base + 17, base + 16..base + 32]).is_err());
+        assert!(lease(vec![base + 16..base + 32, base..base + 17]).is_err());
+        let one = |r: Range<u64>| lease(Vec::from([r]));
+        assert!(one(base..base).is_err());
+        assert!(one(base - 1..base + 8).is_err());
+        assert!(one(end - 8..end + 1).is_err());
+        assert!(one(end - 8..end).is_ok());
+    }
+
+    #[test]
+    fn lease_confines_each_vcpu_to_its_window() {
+        let base = scratch_base_gva(SCRATCH_SIZE);
+        let l = lease(vec![base..base + 16, base + 16..base + 32]).unwrap();
+        assert_eq!(l.len(), 2);
+        let (a, b) = (l.for_vcpu(0).unwrap(), l.for_vcpu(1).unwrap());
+        assert!(l.for_vcpu(2).is_err());
+
+        a.write(base + 14, &[1, 2]).unwrap();
+        assert!(a.write(base + 15, &[1, 2]).is_err());
+        assert!(a.write(base + 16, &[1]).is_err());
+        assert!(b.write(base + 15, &[1]).is_err());
+        b.write(base + 16, &[9]).unwrap();
+        let mut one = [0];
+        assert!(a.read(base + 16, &mut one).is_err());
+        b.read(base + 16, &mut one).unwrap();
+        assert_eq!(one, [9]);
+        assert!(a.read(u64::MAX, &mut one).is_err());
+        a.store_release(base + 14, 0x4242).unwrap();
+        assert_eq!(a.load_acquire(base + 14).unwrap(), 0x4242);
+        assert!(a.load_acquire(base + 15).is_err());
+        assert!(b.store_release(base + 14, 1).is_err());
+        // SAFETY: The call is rejected before any memory is touched.
+        assert!(unsafe { a.as_mut_slice(base, 1) }.is_err());
     }
 
     #[test]

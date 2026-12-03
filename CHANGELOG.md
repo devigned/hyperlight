@@ -4,6 +4,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Prerelease] - Unreleased
 
+### Added
+* Add `register_concurrent_host_function` and `SandboxBuilder::concurrent_host_function`. They register `Fn + Send + Sync` host functions that may run in several calls at once. `FnMut` functions stay serialized per function.
+
 ## [v0.20.0] - 2026-12-09
 
 ### Added

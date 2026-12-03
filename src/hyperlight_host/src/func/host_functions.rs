@@ -44,6 +44,34 @@ impl Registerable for UninitializedSandbox {
     }
 }
 
+impl UninitializedSandbox {
+    /// Register a host function that guest calls may run concurrently.
+    ///
+    /// Unlike [`Registerable::register_host_function`], the function is not
+    /// wrapped in a mutex, so it must synchronize its own shared state.
+    pub fn register_concurrent_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
+        &mut self,
+        name: &str,
+        func: impl IntoConcurrentHostFunction<Output, Args>,
+    ) -> Result<()> {
+        self.register_host_function(name, HostFunction::concurrent(func))
+    }
+}
+
+impl crate::HostFunctions {
+    /// Register a host function that guest calls may run concurrently.
+    ///
+    /// The function is not wrapped in a mutex, so it must synchronize its own
+    /// shared state.
+    pub fn register_concurrent_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
+        &mut self,
+        name: &str,
+        func: impl IntoConcurrentHostFunction<Output, Args>,
+    ) -> Result<()> {
+        self.register_host_function(name, HostFunction::concurrent(func))
+    }
+}
+
 /// Allow registering host functions on an already-evolved
 /// [`crate::Sandbox`].
 ///
@@ -143,8 +171,25 @@ where
     func: Arc<dyn Function<Output, Args, HyperlightError> + Send + Sync + 'static>,
 }
 
+/// A shared handle to a type-erased host function.
+#[derive(Clone)]
 pub(crate) struct TypeErasedHostFunction {
-    func: Box<dyn Fn(Vec<ParameterValue>) -> Result<ReturnValue> + Send + Sync + 'static>,
+    func: Arc<dyn Fn(Vec<ParameterValue>) -> Result<ReturnValue> + Send + Sync + 'static>,
+}
+
+/// Conversion of a `Fn + Send + Sync` closure into a [`HostFunction`] without
+/// a per-function lock.
+///
+/// The closure may run on several threads at once, so it must synchronize its
+/// own shared state. Closures that need `FnMut` use the ordinary `From`
+/// conversion, which serializes calls with a mutex.
+pub trait IntoConcurrentHostFunction<Output, Args>
+where
+    Args: ParameterTuple,
+    Output: SupportedReturnType,
+{
+    /// Convert into a host function that permits concurrent calls.
+    fn into_concurrent(self) -> HostFunction<Output, Args>;
 }
 
 impl<Args, Output> HostFunction<Output, Args>
@@ -152,6 +197,11 @@ where
     Args: ParameterTuple,
     Output: SupportedReturnType,
 {
+    /// Wrap a `Fn + Send + Sync` closure that permits concurrent calls.
+    pub fn concurrent(func: impl IntoConcurrentHostFunction<Output, Args>) -> Self {
+        func.into_concurrent()
+    }
+
     /// Call the host function with the given arguments.
     pub fn call(&self, args: Args) -> Result<Output> {
         self.func.call(args)
@@ -193,7 +243,7 @@ where
 {
     fn from(func: HostFunction<Output, Args>) -> TypeErasedHostFunction {
         TypeErasedHostFunction {
-            func: Box::new(move |args: Vec<ParameterValue>| {
+            func: Arc::new(move |args: Vec<ParameterValue>| {
                 let args = Args::from_value(args)?;
                 Ok(func.call(args)?.into_value())
             }),
@@ -209,6 +259,18 @@ macro_rules! impl_host_function {
         // However, we can't implement `IntoHostFunction` for `Fn` and `FnMut`
         // because `FnMut` is a supertrait of `Fn`.
          */
+
+        impl<F, R, $($P),*> IntoConcurrentHostFunction<R::ReturnType, ($($P,)*)> for F
+        where
+            F: Fn($($P),*) -> R + Send + Sync + 'static,
+            ($($P,)*): ParameterTuple,
+            R: ResultType<HyperlightError>,
+        {
+            fn into_concurrent(self) -> HostFunction<R::ReturnType, ($($P,)*)> {
+                let func = move |$($p: $P,)*| (self)($($p),*).into_result();
+                HostFunction { func: Arc::new(func) }
+            }
+        }
 
         impl<F, R, $($P),*> From<F> for HostFunction<R::ReturnType, ($($P,)*)>
         where

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use hyperlight_common::outb::VmAction;
 #[cfg(gdb)]
@@ -32,7 +32,7 @@ use crate::hypervisor::virtual_machine::XSAVE_BUFFER_SIZE;
 use crate::hypervisor::virtual_machine::x86_64::hw_interrupts::TimerThread;
 use crate::hypervisor::virtual_machine::{
     CreateVmError, MapMemoryError, RegisterError, RunVcpuError, UnmapMemoryError, VirtualMachine,
-    VmExit, validate_guest_msrs,
+    VmExit, VmPartition, validate_guest_msrs,
 };
 use crate::mem::memory_region::MemoryRegion;
 #[cfg(feature = "trace_guest")]
@@ -89,10 +89,44 @@ pub(crate) fn is_hypervisor_present() -> bool {
     }
 }
 
+/// Memory-slot state of one KVM VM, shared by its vCPUs.
+#[derive(Debug)]
+pub(crate) struct KvmPartition {
+    vm_fd: VmFd,
+}
+
+impl VmPartition for KvmPartition {
+    unsafe fn map_memory(
+        &self,
+        (slot, region): (u32, &MemoryRegion),
+    ) -> std::result::Result<(), MapMemoryError> {
+        let mut kvm_region: kvm_userspace_memory_region = region.into();
+        kvm_region.slot = slot;
+        // SAFETY: The caller upholds the `VmPartition::map_memory` contract.
+        unsafe { self.vm_fd.set_user_memory_region(kvm_region) }
+            .map_err(|e| MapMemoryError::Hypervisor(e.into()))
+    }
+
+    fn unmap_memory(
+        &self,
+        (slot, region): (u32, &MemoryRegion),
+    ) -> std::result::Result<(), UnmapMemoryError> {
+        let mut kvm_region: kvm_userspace_memory_region = region.into();
+        kvm_region.slot = slot;
+        // Setting memory_size to 0 unmaps the slot's region
+        // From https://docs.kernel.org/virt/kvm/api.html
+        // > Deleting a slot is done by passing zero for memory_size.
+        kvm_region.memory_size = 0;
+        // SAFETY: A zero-sized region only removes the slot.
+        unsafe { self.vm_fd.set_user_memory_region(kvm_region) }
+            .map_err(|e| UnmapMemoryError::Hypervisor(e.into()))
+    }
+}
+
 /// A KVM implementation of a single-vcpu VM
 #[derive(Debug)]
 pub(crate) struct KvmVm {
-    vm_fd: VmFd,
+    partition: Arc<KvmPartition>,
     vcpu_fd: VcpuFd,
 
     /// EventFd registered via irqfd for GSI 0 (IRQ0). A timer thread
@@ -245,7 +279,7 @@ impl KvmVm {
             .map_err(|e| CreateVmError::InitializeVm(e.into()))?;
 
         Ok(Self {
-            vm_fd,
+            partition: Arc::new(KvmPartition { vm_fd }),
             vcpu_fd,
             #[cfg(feature = "hw-interrupts")]
             timer_irq_eventfd,
@@ -409,7 +443,8 @@ impl KvmVm {
                 .collect()
         };
 
-        self.vm_fd
+        self.partition
+            .vm_fd
             .set_msr_filter(MsrFilterDefaultAction::DENY, &ranges)
             .map_err(|e| CreateVmError::InitializeVm(e.into()))?;
         Ok(())
@@ -419,26 +454,17 @@ impl KvmVm {
 impl VirtualMachine for KvmVm {
     unsafe fn map_memory(
         &mut self,
-        (slot, region): (u32, &MemoryRegion),
+        region: (u32, &MemoryRegion),
     ) -> std::result::Result<(), MapMemoryError> {
-        let mut kvm_region: kvm_userspace_memory_region = region.into();
-        kvm_region.slot = slot;
-        unsafe { self.vm_fd.set_user_memory_region(kvm_region) }
-            .map_err(|e| MapMemoryError::Hypervisor(e.into()))
+        // SAFETY: The caller upholds the `VirtualMachine::map_memory` contract.
+        unsafe { self.partition.map_memory(region) }
     }
 
     fn unmap_memory(
         &mut self,
-        (slot, region): (u32, &MemoryRegion),
+        region: (u32, &MemoryRegion),
     ) -> std::result::Result<(), UnmapMemoryError> {
-        let mut kvm_region: kvm_userspace_memory_region = region.into();
-        kvm_region.slot = slot;
-        // Setting memory_size to 0 unmaps the slot's region
-        // From https://docs.kernel.org/virt/kvm/api.html
-        // > Deleting a slot is done by passing zero for memory_size.
-        kvm_region.memory_size = 0;
-        unsafe { self.vm_fd.set_user_memory_region(kvm_region) }
-            .map_err(|e| UnmapMemoryError::Hypervisor(e.into()))
+        self.partition.unmap_memory(region)
     }
 
     fn run_vcpu(
