@@ -191,7 +191,6 @@ fn legacy_transport_rejects_smp_arena_before_restoring() {
             .build()
             .0;
         assert_eq!(layout.get_transport_arena().num_vcpus(), n as usize);
-        assert!(VirtqSnapshot::bootstrap(&layout).is_err());
         assert!(create_consumers(&layout, &scratch).is_err());
         assert!(image.restore(&layout, &scratch).is_err());
         assert_eq!(scratch.read::<u64>(layout.mbx_scratch_offset()).unwrap(), 0);
@@ -208,6 +207,43 @@ pub(crate) fn memory_layout() -> SandboxMemoryLayout {
     config.set_h2g_pool_pages(3);
 
     SandboxMemoryLayout::new(config, 4096).unwrap()
+}
+
+#[test]
+fn smp_bootstrap_discards_stale_rings() {
+    for n in [2, 8] {
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_scratch_size(4 << 20);
+        cfg.set_num_vcpus(n).unwrap();
+        let layout = SandboxMemoryLayout::new(cfg, 4096).unwrap();
+        let mut scratch = ExclusiveSharedMemory::new(layout.get_scratch_size()).unwrap();
+        scratch.as_mut_slice().fill(0xa5);
+        VirtqSnapshot::bootstrap(&layout)
+            .unwrap()
+            .write_rings(&layout, |src, offset| {
+                Ok(scratch.copy_from_slice(src, offset)?)
+            })
+            .unwrap();
+        let host = scratch.build().0;
+        let (g2h, mut h2g, _, _) =
+            bind_smp_queues(&layout, &host, host.acquire_scratch_lease().unwrap()).unwrap();
+        for mut queue in g2h {
+            assert!(queue.poll(0).unwrap().is_none());
+        }
+        let (rx, tx) = h2g.poll(0).unwrap().unwrap();
+        let Ok(mut tx) = tx.into_writable() else {
+            panic!("expected a prefilled H2G buffer");
+        };
+        tx.write_all(&[0x5a]).unwrap();
+        h2g.complete(rx, tx).unwrap();
+        drop(h2g);
+        let arena = layout.get_transport_arena();
+        let pool = arena.h2g_pool_addr();
+        let offset = (pool - scratch_base_gpa(host.mem_size())) as usize;
+        let mut payload = vec![0; layout.get_h2g_queue_dims().pool_len()];
+        host.copy_to_slice(&mut payload, offset).unwrap();
+        assert_eq!(payload.iter().filter(|&&b| b == 0x5a).count(), 1);
+    }
 }
 
 #[test]

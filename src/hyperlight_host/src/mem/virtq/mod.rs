@@ -64,6 +64,7 @@ pub(crate) fn create_consumers_with(
     scratch_mem: &HostSharedMemory,
     token: ScratchLeaseToken,
 ) -> Result<(G2hConsumer, H2gConsumer)> {
+    single_vcpu_layout(layout)?;
     let (g2h_layout, h2g_layout) = ring_layouts(layout)?;
     let mem = lease_bsp_scratch(scratch_mem, token)?;
     let g2h = VirtqConsumer::new(g2h_layout, mem.clone(), HostNotifier);
@@ -199,6 +200,12 @@ pub(crate) struct VirtqSnapshot {
 impl VirtqSnapshot {
     /// Build bootstrap images without accessing live guest memory.
     pub(crate) fn bootstrap(layout: &SandboxMemoryLayout) -> Result<Self> {
+        let count = layout.get_transport_arena().num_vcpus();
+        if !(1..=8).contains(&count) {
+            return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                requested: u32::try_from(count)?,
+            });
+        }
         let (g2h, h2g) = ring_layouts(layout)?;
         let h2g_dims = layout.get_h2g_queue_dims();
         let buffer_size = layout.get_h2g_buffer_size();
@@ -226,6 +233,23 @@ impl VirtqSnapshot {
         Ok(Self { g2h_ring, h2g_ring })
     }
 
+    /// The empty G2H image contains no addresses and is identical for every CPU.
+    fn write_rings(
+        &self,
+        layout: &SandboxMemoryLayout,
+        mut write: impl FnMut(&[u8], usize) -> Result<()>,
+    ) -> Result<()> {
+        let arena = layout.get_transport_arena();
+        let size = layout.get_scratch_size();
+        for id in 0..arena.num_vcpus() {
+            let ring = arena
+                .g2h_ring_addr_for(id)
+                .ok_or_else(|| new_error!("missing G2H ring {id}"))?;
+            write(&self.g2h_ring, (ring - scratch_base_gpa(size)) as usize)?;
+        }
+        write(&self.h2g_ring, ring_offsets(layout).1)
+    }
+
     /// Restore these rings using the owning snapshot's transport layout.
     #[cfg(test)]
     pub(crate) fn restore(
@@ -250,21 +274,20 @@ impl VirtqSnapshot {
             return Err(new_error!("lease token belongs to another mapping"));
         }
         single_vcpu_layout(layout)?;
-        let (g2h_offset, h2g_offset) = ring_offsets(layout);
         let mbx_offset = layout.mbx_scratch_offset();
         let status = MailboxValue::InitComplete.as_bytes();
 
         write_published_arena_gpa(scratch_mem, layout.get_transport_arena().base_addr())?;
 
-        scratch_mem.copy_from_slice(&self.g2h_ring, g2h_offset)?;
-        scratch_mem.copy_from_slice(&self.h2g_ring, h2g_offset)?;
+        self.write_rings(layout, |src, offset| {
+            Ok(scratch_mem.copy_from_slice(src, offset)?)
+        })?;
         scratch_mem.copy_from_slice(status, mbx_offset)?;
         create_consumers_with(layout, scratch_mem, token)
     }
 }
 
 fn ring_layouts(layout: &SandboxMemoryLayout) -> Result<(VirtqLayout, VirtqLayout)> {
-    single_vcpu_layout(layout)?;
     let base = hyperlight_common::layout::scratch_base_gva(layout.get_scratch_size());
     let (g2h_offset, h2g_offset) = ring_offsets(layout);
     let g2h = layout.get_g2h_queue_dims();
