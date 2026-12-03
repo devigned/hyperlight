@@ -1010,9 +1010,15 @@ impl SandboxMemoryManager<HostSharedMemory> {
         SnapshotMemoryBacking<GuestSharedMemory>,
         Option<GuestSharedMemory>,
     )> {
+        // Reserved before any scratch read and held until the new consumers
+        // take it, so no other handle can touch scratch in between.
+        self.transport_mut(0)?.g2h_consumer = None;
+        self.h2g_consumer = None;
+        let token = self.scratch_mem.acquire_scratch_lease()?;
+
         if snapshot.layout().get_scratch_size() != self.scratch_mem.mem_size() {
             let requests = self.guest_requests()?;
-            let memory = self.restore_snapshot(snapshot, ScratchReset::Replace)?;
+            let memory = self.restore_snapshot_with(snapshot, ScratchReset::Replace, token)?;
             self.set_guest_requests(requests)?;
             return Ok(memory);
         }
@@ -1022,11 +1028,6 @@ impl SandboxMemoryManager<HostSharedMemory> {
             .ok_or_else(|| new_error!("running snapshot has no canonical transport state"))?;
 
         let used_scratch_end = self.used_scratch_end_gpa()?;
-        self.transport_mut(0)?.g2h_consumer = None;
-        self.h2g_consumer = None;
-        // Held until the new consumers take it, so no other handle can lease
-        // scratch between the destructive writes and the ring restore.
-        let token = self.scratch_mem.acquire_scratch_lease()?;
         let gsnapshot = self.replace_snapshot_memory(snapshot)?;
 
         self.apply_snapshot_metadata(snapshot);
@@ -1080,6 +1081,23 @@ impl SandboxMemoryManager<HostSharedMemory> {
         SnapshotMemoryBacking<GuestSharedMemory>,
         Option<GuestSharedMemory>,
     )> {
+        self.transport_mut(0)?.g2h_consumer = None;
+        self.h2g_consumer = None;
+        let token = self.scratch_mem.acquire_scratch_lease()?;
+        self.restore_snapshot_with(snapshot, reset, token)
+    }
+
+    /// Restore under a reservation of the current scratch held by the caller.
+    /// A replacement mapping is fresh, so its reservation is taken on install.
+    fn restore_snapshot_with(
+        &mut self,
+        snapshot: &Snapshot,
+        reset: ScratchReset,
+        mut token: ScratchLeaseToken,
+    ) -> Result<(
+        SnapshotMemoryBacking<GuestSharedMemory>,
+        Option<GuestSharedMemory>,
+    )> {
         let virtq = snapshot.virtq();
 
         if virtq.is_none() && matches!(snapshot.next_action(), NextAction::Call(_)) {
@@ -1087,12 +1105,6 @@ impl SandboxMemoryManager<HostSharedMemory> {
                 "running snapshot has no canonical transport state"
             ));
         }
-
-        self.transport_mut(0)?.g2h_consumer = None;
-        self.h2g_consumer = None;
-        // Held until the new consumers take it. A replacement mapping is
-        // fresh, so its reservation is taken when it is installed.
-        let mut token = self.scratch_mem.acquire_scratch_lease()?;
 
         let gsnapshot = self.replace_snapshot_memory(snapshot)?;
         let size = snapshot.layout().get_scratch_size();
