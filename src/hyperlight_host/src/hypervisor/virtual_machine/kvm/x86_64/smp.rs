@@ -738,7 +738,10 @@ mod tests {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
-        let (bytes, step) = smp_fixture(&[], &["-DHOLD_TEST_ISR".into()]);
+        let (bytes, step) = smp_fixture(
+            &[],
+            &["-DHOLD_TEST_ISR".into(), "-DSNAPSHOT_QUEUE_ABI".into()],
+        );
         let (entered, handler) = mpsc::sync_channel(1);
         let callbacks = AtomicUsize::new(0);
         let (mut sandbox, registry) = crate::SandboxBuilder::from_bytes(bytes)
@@ -746,7 +749,7 @@ mod tests {
             .unwrap()
             .scratch_size(4 << 20)
             .concurrent_host_function("echo", move |n: u32| {
-                if callbacks.fetch_add(1, Ordering::SeqCst) == 2 {
+                if callbacks.fetch_add(1, Ordering::SeqCst) == 3 {
                     entered.send(()).unwrap();
                 }
                 Ok(n + 10)
@@ -754,7 +757,10 @@ mod tests {
             .prepare_smp_reference()
             .unwrap();
         let timeout = Duration::from_secs(5);
+        sandbox.wait_for_park = true;
         sandbox.boot(&registry, Instant::now() + timeout).unwrap();
+        let saved = sandbox.capture_reference(4 << 20).unwrap();
+        sandbox.restore_reference(&saved, 1).unwrap();
         let handle = sandbox.interrupt_handle();
         let running = sandbox.cpu_in_run(1);
         let deadline = Instant::now() + timeout;
@@ -773,6 +779,15 @@ mod tests {
         });
         assert!(!sandbox.ready());
         assert!(!handle.kill());
+        sandbox.restore_reference(&saved, 2).unwrap();
+        assert_eq!(
+            sandbox
+                .call(&step, &registry, Instant::now() + timeout)
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+            hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue::UInt(17)
+        );
     }
 
     #[test]
@@ -781,7 +796,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use crate::sandbox::snapshot::smp::{PartitionConfig, VcpuConfig};
-        let (bytes, _) = smp_fixture(
+        let (bytes, step) = smp_fixture(
             &[],
             &["-DPRE_AP_BOUNDARY".into(), "-DSNAPSHOT_QUEUE_ABI".into()],
         );
@@ -798,6 +813,7 @@ mod tests {
             .num_vcpus(2)
             .unwrap()
             .scratch_size(4 << 20)
+            .concurrent_host_function("echo", |n: u32| Ok(n + 10))
             .prepare_smp_reference()
             .unwrap();
         sandbox
@@ -821,6 +837,26 @@ mod tests {
         loaded.vcpus.swap(0, 1);
         assert!(loaded.validate(2, boundary).is_err());
         assert!(PartitionConfig::from_json(&vec![b' '; 65537]).is_err());
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+        assert_eq!(
+            sandbox
+                .call(&step, &registry, deadline())
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+            ReturnValue::UInt(17)
+        );
+        let saved = sandbox.capture_reference(2 << 20).unwrap();
+        sandbox.restore_reference(&saved, 1).unwrap();
+        assert_eq!(
+            sandbox
+                .call(&step, &registry, deadline())
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+            ReturnValue::UInt(18)
+        );
     }
 
     const BULK_PAGES: usize = 7680;
@@ -848,9 +884,15 @@ mod tests {
             .prepare_smp_reference()
             .unwrap();
         let deadline = || Instant::now() + Duration::from_secs(5);
+        sandbox.wait_for_park = true;
         sandbox.boot(&registry, deadline()).unwrap();
         for generation in 1..=2 {
-            sandbox.publish_test_generation(generation).unwrap();
+            if generation == 1 {
+                sandbox.publish_test_generation(generation).unwrap();
+            } else {
+                let saved = sandbox.capture_reference(8 << 20).unwrap();
+                sandbox.restore_reference(&saved, generation).unwrap();
+            }
             let result = sandbox.call(&step, &registry, deadline()).unwrap();
             assert_eq!(
                 result.into_inner().unwrap(),

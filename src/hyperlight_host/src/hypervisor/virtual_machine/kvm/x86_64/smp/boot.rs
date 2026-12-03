@@ -258,10 +258,21 @@ impl Image {
         cfg: &SandboxConfiguration,
         reuse: Option<super::image::Backing>,
     ) -> Result<Machine> {
+        self.prepare_with_scratch(kvm, cfg, reuse, |_| Ok(()))
+    }
+
+    fn prepare_with_scratch(
+        &self,
+        kvm: &Kvm,
+        cfg: &SandboxConfiguration,
+        reuse: Option<super::image::Backing>,
+        initialize: impl FnOnce(&mut ExclusiveSharedMemory) -> Result<()>,
+    ) -> Result<Machine> {
         let size = self.layout.get_scratch_size();
         let count = self.layout.get_transport_arena().num_vcpus();
         let mut scratch = ExclusiveSharedMemory::new(size)?;
         self.initialize_scratch(&mut scratch)?;
+        initialize(&mut scratch)?;
         let host = scratch.build().0;
         let (queues, h2g, control, mailbox) =
             bind_smp_queues(&self.layout, &host, host.acquire_scratch_lease()?)?;
@@ -426,6 +437,7 @@ impl Machine {
         registry: &FunctionRegistry,
         interrupt: &Interrupt,
         deadline: Instant,
+        #[cfg(test)] wait_for_park: bool,
     ) -> Result<kvm_regs> {
         let partition = &mut self.partition;
         partition.epoch = std::sync::Arc::new(super::Epoch::new(partition.count, &self.host)?);
@@ -535,6 +547,13 @@ impl Machine {
                     loop {
                         match boot.step(bsp, &mut worker)? {
                             Action::Halt => {
+                                #[cfg(test)]
+                                if wait_for_park {
+                                    boot.epoch.wait_for_parked_aps(
+                                        boot.online.load(Ordering::Acquire) & !1,
+                                        deadline,
+                                    )?;
+                                }
                                 bsp.retire_io(&mut worker)?;
                                 break bsp
                                     .fd
@@ -578,6 +597,10 @@ impl Machine {
 }
 
 pub(crate) struct SmpSandbox {
+    #[cfg(test)]
+    pub(super) wait_for_park: bool,
+    #[cfg(test)]
+    fresh: Option<(std::sync::Arc<Image>, SandboxConfiguration)>,
     machine: Option<Machine>,
     kvm: Kvm,
     image: std::sync::Arc<Image>,
@@ -585,7 +608,139 @@ pub(crate) struct SmpSandbox {
     interrupt: std::sync::Arc<Interrupt>,
 }
 
+#[cfg(test)]
+pub(super) struct ReferenceSnapshot {
+    image: std::sync::Arc<Image>,
+    state: crate::sandbox::snapshot::smp::PartitionConfig,
+}
+
 impl SmpSandbox {
+    /// Recreate the fixed-root reference without executing its boot entry.
+    /// Only accepts state captured directly from this stopped machine.
+    #[cfg(test)]
+    pub(super) fn capture_reference(&mut self, size: usize) -> Result<ReferenceSnapshot> {
+        let state = self.captured_cpus()?;
+        let Machine {
+            mut partition,
+            host,
+            cpus,
+            h2g,
+            mailbox,
+            ..
+        } = self
+            .machine
+            .take()
+            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        drop((cpus, h2g, mailbox));
+        partition.scratch = host.clone();
+        let token = partition.epoch.drain()?;
+        if !token.guards(&host) {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "scratch reservation does not match",
+            });
+        }
+        self.image.check_fixed_tables(&host)?;
+        // SAFETY: run joins its scoped workers and callbacks before returning.
+        // The exclusive sandbox borrow prevents entry until the copy completes.
+        let image = std::sync::Arc::new(unsafe { partition.capture_image(&self.image, size)? });
+        Ok(ReferenceSnapshot { image, state })
+    }
+
+    #[cfg(test)]
+    pub(super) fn restore_reference(
+        &mut self,
+        snapshot: &ReferenceSnapshot,
+        generation: u64,
+    ) -> Result<()> {
+        use hyperlight_common::layout::SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET;
+        use kvm_bindings::{Msrs, kvm_msr_entry};
+
+        use crate::hypervisor::regs::MSR_TSC;
+        use crate::mem::virtq::VirtqSnapshot;
+        use crate::sandbox::snapshot::smp::VcpuConfig;
+        let ReferenceSnapshot { image, state } = snapshot;
+        if self.cfg.get_num_vcpus() != state.num_vcpus {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "different vCPU count",
+            });
+        }
+        let mut machine = image.prepare_with_scratch(&self.kvm, &self.cfg, None, |scratch| {
+            VirtqSnapshot::bootstrap(&image.layout)?
+                .write_rings(&image.layout, |src, offset| {
+                    Ok(scratch.copy_from_slice(src, offset)?)
+                })?;
+            Ok(scratch.copy_from_slice(
+                &generation.to_le_bytes(),
+                image.layout.get_scratch_size() - SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET as usize,
+            )?)
+        })?;
+        let tsc = Msrs::from_entries(&[kvm_msr_entry {
+            index: MSR_TSC,
+            data: state.tsc,
+            ..Default::default()
+        }])
+        .map_err(|e| new_error!("build partition clock restore: {e}"))?;
+        for (cpu, (fd, queue, offline)) in state.vcpus.iter().zip(std::mem::take(&mut machine.cpus))
+        {
+            if fd
+                .set_msrs(&tsc)
+                .map_err(|e| new_error!("restore partition clock: {e}"))?
+                != 1
+            {
+                return Err(new_error!("KVM did not restore the partition clock"));
+            }
+            let VcpuConfig::OnlineParked {
+                id,
+                resume_entry_gva,
+                resume_sp_gva,
+                argument,
+                sregs,
+                ..
+            } = cpu
+            else {
+                machine.cpus.push((fd, queue, offline));
+                continue;
+            };
+            let (id, resume_entry_gva, resume_sp_gva, argument) =
+                (*id, *resume_entry_gva, *resume_sp_gva, *argument);
+            let mut sregs = **sregs;
+            let root = image.layout.get_pt_base_gpa();
+            sregs.cr3 = root;
+            let regs = kvm_regs {
+                rip: resume_entry_gva,
+                rsp: resume_sp_gva,
+                rdi: id.into(),
+                rsi: argument,
+                rflags: 2,
+                ..Default::default()
+            };
+            // Configure topology and reset LAPIC on a fresh vCPU, before any entry.
+            let mut cpu = machine.partition.bind(id as u8, fd);
+            cpu.boot_long_mode(&self.kvm, root, regs, sregs.gs.base)?;
+            cpu.fd
+                .set_sregs(&(&sregs).into())
+                .map_err(|e| new_error!("install resume registers: {e}"))?;
+            let ap = if id == 0 {
+                machine.dispatch = Some((resume_entry_gva, resume_sp_gva));
+                None
+            } else {
+                Some(Ap {
+                    resume: resume_entry_gva,
+                    stack: resume_sp_gva,
+                    argument,
+                    park: Some((None, true)),
+                })
+            };
+            machine.cpus.push((cpu.fd, queue, ap));
+        }
+        machine.next_cid = state.next_cid;
+        self.machine = Some(machine);
+        self.fresh
+            .get_or_insert_with(|| (self.image.clone(), self.cfg));
+        self.cfg.set_scratch_size(image.layout.get_scratch_size());
+        self.image = image.clone();
+        Ok(())
+    }
     pub(crate) fn new(bytes: Vec<u8>, cfg: SandboxConfiguration) -> Result<Self> {
         Self::with_privatization(bytes, cfg, Privatization::HostCow)
     }
@@ -596,6 +751,10 @@ impl SmpSandbox {
         mode: Privatization,
     ) -> Result<Self> {
         Ok(Self {
+            #[cfg(test)]
+            wait_for_park: false,
+            #[cfg(test)]
+            fresh: None,
             machine: None,
             image: std::sync::Arc::new(Image::load(bytes, cfg, mode)?),
             kvm: Kvm::new().map_err(|e| new_error!("open KVM: {e}"))?,
@@ -608,10 +767,15 @@ impl SmpSandbox {
     #[cfg(test)]
     pub(super) fn sibling(&self) -> Result<Self> {
         Ok(Self {
+            wait_for_park: self.wait_for_park,
+            fresh: None,
             machine: None,
-            image: self.image.clone(),
+            image: self
+                .fresh
+                .as_ref()
+                .map_or_else(|| self.image.clone(), |(image, _)| image.clone()),
             kvm: Kvm::new().map_err(|e| new_error!("open KVM: {e}"))?,
-            cfg: self.cfg,
+            cfg: self.fresh.as_ref().map_or(self.cfg, |(_, cfg)| *cfg),
             interrupt: std::sync::Arc::new(Interrupt::new()),
         })
     }
@@ -667,13 +831,25 @@ impl SmpSandbox {
         deadline: Instant,
     ) -> Result<kvm_regs> {
         #[cfg(test)]
+        if let Some((image, cfg)) = self.fresh.take() {
+            (self.image, self.cfg) = (image, cfg);
+        }
+        #[cfg(test)]
         let start = Instant::now();
         let reuse = self.machine.take().and_then(Machine::into_backing);
         #[cfg(test)]
         RESET.set(start.elapsed());
         let (machine, regs) = self.interrupt.operation(|| {
             let mut machine = self.image.prepare(&self.kvm, &self.cfg, reuse)?;
-            let regs = machine.run(&self.image, &self.kvm, registry, &self.interrupt, deadline)?;
+            let regs = machine.run(
+                &self.image,
+                &self.kvm,
+                registry,
+                &self.interrupt,
+                deadline,
+                #[cfg(test)]
+                self.wait_for_park,
+            )?;
             if machine
                 .mailbox
                 .read::<u64>(self.image.layout.mbx_scratch_offset())?
@@ -715,7 +891,15 @@ impl SmpSandbox {
                 call,
             )
             .inspect_err(|e| unchanged = !e.is_poison_error())?;
-            machine.run(&self.image, &self.kvm, registry, &self.interrupt, deadline)?;
+            machine.run(
+                &self.image,
+                &self.kvm,
+                registry,
+                &self.interrupt,
+                deadline,
+                #[cfg(test)]
+                self.wait_for_park,
+            )?;
             crate::mem::mgr::read_bsp_result(
                 &mut machine.cpus[0].1,
                 self.image.layout.get_g2h_queue_dims().pool_len(),
@@ -821,6 +1005,19 @@ impl SmpSandbox {
                 .map_err(|e| new_error!("read vCPU {id} special registers: {e}"))?;
             if sregs.cr3 != self.image.layout.get_pt_base_gpa() {
                 return Err(invalid("vCPU uses a different page-table root"));
+            }
+            self.image
+                .check_table_range(sregs.gdt.base, sregs.gdt.limit.into())?;
+            self.image
+                .check_table_range(sregs.idt.base, sregs.idt.limit.into())?;
+            self.image
+                .check_table_range(sregs.tr.base, sregs.tr.limit.into())?;
+            for segment in [
+                sregs.cs, sregs.ds, sregs.es, sregs.fs, sregs.gs, sregs.ss, sregs.ldt,
+            ] {
+                if segment.base != 0 && !self.image.contains(segment.base, true, false) {
+                    return Err(invalid("vCPU segment references memory outside the image"));
+                }
             }
             vcpus.push(VcpuConfig::OnlineParked {
                 id,

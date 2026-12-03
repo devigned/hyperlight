@@ -79,13 +79,15 @@ dispatch:
 #ifdef SNAPSHOT_QUEUE_ABI
 .global _hyperlight_bsp_dispatch
 _hyperlight_bsp_dispatch:
-#endif
-#ifdef SNAPSHOT_QUEUE_ABI
     xor %edi, %edi
     call refresh_queues
 #endif
+#ifndef PRE_AP_BOUNDARY
 #ifdef HOLD_TEST_ISR
+    cmpq $1, -0x1020
+    jne 2f
     movl $1, hold_isr(%rip)
+2:
 #endif
     mov irq_count(%rip), %r12d
     inc %r12d
@@ -96,6 +98,7 @@ _hyperlight_bsp_dispatch:
     jne 1b
 #ifdef SNAPSHOT_QUEUE_ABI
     call wait_ap_generation
+#endif
 #endif
     call step_call
     xor %eax, %eax
@@ -206,8 +209,7 @@ on_ipi:
     je 2f
     and $-16, %rsp
     mov $1, %edi
-    mov $2, %esi
-    call echo_at
+    call echo
 1:  pause
     jmp 1b
 2:

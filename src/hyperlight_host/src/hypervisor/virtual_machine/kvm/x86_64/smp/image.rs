@@ -42,6 +42,56 @@ pub(super) struct Image {
 }
 
 impl Image {
+    #[cfg(test)]
+    pub(super) fn check_table_range(&self, base: u64, limit: u64) -> Result<()> {
+        let end = base
+            .checked_add(limit)
+            .and_then(|end| end.checked_sub(self.base));
+        if !self.segments.iter().any(|(r, p)| {
+            p.writable
+                && base
+                    .checked_sub(self.base)
+                    .is_some_and(|start| r.contains(&(start as usize)))
+                && end.is_some_and(|e| r.contains(&(e as usize)))
+        }) {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "descriptor table outside writable image memory",
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_fixed_tables(
+        &self,
+        host: &crate::mem::shared_mem::HostSharedMemory,
+    ) -> Result<()> {
+        use hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET;
+        let allocator = host
+            .read::<u64>(self.layout.get_scratch_size() - SCRATCH_TOP_ALLOCATOR_OFFSET as usize)?;
+        if allocator != self.layout.get_pt_base_gpa() + self.tables.len() as u64 {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "guest allocated scratch pages",
+            });
+        }
+        let mut page = [0; PAGE_SIZE];
+        for (n, original) in self.tables.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
+            host.copy_to_slice(
+                &mut page,
+                self.layout.get_pt_base_scratch_offset() + n * PAGE_SIZE,
+            )?;
+            for (a, b) in original.as_chunks::<8>().0.iter().zip(page.as_chunks::<8>().0) {
+                // Hardware can set accessed and dirty bits on present entries.
+                let mask = if a[0] & 1 == 1 { 0x60 } else { 0 };
+                if a[0] & !mask != b[0] & !mask || a[1..] != b[1..] {
+                    return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                        reason: "guest changed the fixed page tables",
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
     pub(super) fn load(
         bytes: Vec<u8>,
         config: crate::sandbox::SandboxConfiguration,
@@ -143,8 +193,28 @@ impl Image {
             Some((template, file)) => (template, Some(file)),
             None => (staged.freeze(len)?, None),
         };
+        let tables = Self::build_tables(&layout, &segments, base)?;
+        Ok(Self {
+            template,
+            baseline,
+            segments,
+            base,
+            entry,
+            snapshot_resume,
+            resume_symbols,
+            layout,
+            tables,
+        })
+    }
+
+    fn build_tables(
+        layout: &SandboxMemoryLayout,
+        segments: &[(Range<usize>, BasicMapping)],
+        base: u64,
+    ) -> Result<Box<[u8]>> {
+        let gpa = layout.get_guest_code_gpa() as u64;
         let pt = GuestPageTableBuffer::new(layout.get_pt_base_gpa() as usize);
-        for (r, perms) in &segments {
+        for (r, perms) in segments {
             let mapping = Mapping {
                 phys_base: gpa + r.start as u64,
                 virt_base: base + r.start as u64,
@@ -169,17 +239,7 @@ impl Image {
         }
         let tables = pt.into_bytes();
         layout.ensure_page_tables_fit(tables.len())?;
-        Ok(Self {
-            template,
-            baseline,
-            segments,
-            base,
-            entry,
-            snapshot_resume,
-            resume_symbols,
-            layout,
-            tables,
-        })
+        Ok(tables)
     }
 
     pub(super) fn initialize_scratch(&self, scratch: &mut ExclusiveSharedMemory) -> Result<()> {
@@ -433,6 +493,73 @@ impl Backing {
 }
 
 impl Partition {
+    /// Capture the image with no writable mapping shared with the source.
+    ///
+    /// # Safety
+    ///
+    /// All vCPU workers and host callbacks must have joined.
+    #[cfg(test)]
+    pub(super) unsafe fn capture_image(&mut self, image: &Image, size: usize) -> Result<Image> {
+        let layout = image.layout.with_scratch_size(size)?;
+        if image
+            .base
+            .checked_add(image.template.mem_size() as u64)
+            .is_none_or(|end| end > scratch_base_gva(size))
+        {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "scratch overlaps the image",
+            });
+        }
+        let tables = Image::build_tables(&layout, &image.segments, image.base)?;
+        let mut bytes = ExclusiveSharedMemory::new(image.template.mem_size())?;
+        bytes.copy_from_slice(image.template.as_slice(), 0)?;
+        let pages = if image.baseline.is_some() {
+            self.dirty_pages(image)?
+        } else {
+            Vec::new()
+        };
+        let backing = self
+            .image
+            .as_mut()
+            .ok_or_else(|| new_error!("missing image backing"))?;
+        let (template, baseline) = match &mut backing.writable {
+            Writable::HostCow { views, .. } => {
+                for ((_, range), view) in image.writable_slots().zip(views) {
+                    // SAFETY: All writers joined before capture.
+                    let src = unsafe { view.as_slice() };
+                    let first = range.start / PAGE_SIZE;
+                    let end = range.end / PAGE_SIZE;
+                    for &page in &pages
+                        [pages.partition_point(|p| *p < first)..pages.partition_point(|p| *p < end)]
+                    {
+                        let offset = (page - first) * PAGE_SIZE;
+                        bytes
+                            .copy_from_slice(&src[offset..offset + PAGE_SIZE], page * PAGE_SIZE)?;
+                    }
+                }
+                let (template, file) = ReadonlySharedMemory::sealed(bytes.as_slice())?;
+                (template, Some(file))
+            }
+            Writable::Eager(copies) => {
+                for ((_, range), copy) in image.writable_slots().zip(copies) {
+                    copy.with_contents(|src| bytes.copy_from_slice(src, range.start))??;
+                }
+                (bytes.freeze(image.template.mem_size())?, None)
+            }
+        };
+        Ok(Image {
+            template,
+            baseline,
+            segments: image.segments.clone(),
+            base: image.base,
+            entry: image.entry,
+            snapshot_resume: image.snapshot_resume,
+            resume_symbols: image.resume_symbols.clone(),
+            layout,
+            tables,
+        })
+    }
+
     /// Image pages written since the backing was last reset, as page indices.
     /// Valid only between runs. KVM logs every guest write. The host never
     /// writes the private views, so the log is exact. A host writer would

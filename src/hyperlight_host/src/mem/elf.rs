@@ -94,6 +94,7 @@ pub(crate) struct ElfInfo {
 }
 
 #[cfg(all(kvm, target_arch = "x86_64"))]
+#[derive(Clone)]
 pub(crate) struct SmpResumeSymbols {
     pub entries: [u64; 2],
     pub stacks: [u64; 8],

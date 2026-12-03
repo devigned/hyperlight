@@ -26,6 +26,8 @@ pub(crate) enum ParkExit {
 }
 
 struct State {
+    #[cfg(all(test, kvm, target_arch = "x86_64"))]
+    indefinitely_parked: u8,
     closed: bool,
     finishing: bool,
     #[cfg(all(kvm, target_arch = "x86_64"))]
@@ -64,6 +66,8 @@ impl Epoch {
         Ok(Self {
             scratch: scratch.scratch_reservation(),
             state: Mutex::new(State {
+                #[cfg(all(test, kvm, target_arch = "x86_64"))]
+                indefinitely_parked: 0,
                 closed: false,
                 finishing: false,
                 #[cfg(all(kvm, target_arch = "x86_64"))]
@@ -228,6 +232,20 @@ impl Epoch {
         Ok(self.scratch.acquire()?)
     }
 
+    #[cfg(all(test, kvm, target_arch = "x86_64"))]
+    pub(crate) fn wait_for_parked_aps(&self, mask: u8, until: Instant) -> Result<()> {
+        let mut state = self.state.lock();
+        while !state.closed && state.indefinitely_parked & mask != mask {
+            if self.changed.wait_until(&mut state, until).timed_out() {
+                return Err(new_error!("timed out waiting for parked APs"));
+            }
+        }
+        if state.closed {
+            return Err(crate::HyperlightError::ExecutionCanceledByHost());
+        }
+        Ok(())
+    }
+
     pub(crate) fn wait_idle(&self) -> u8 {
         let mut state = self.state.lock();
         self.changed.wait_while(&mut state, |s| {
@@ -284,6 +302,11 @@ impl<L> Worker<'_, L> {
         if id == 0 || state.workers[id] != Phase::Admitted {
             return Err(new_error!("vCPU {id} cannot park"));
         }
+        #[cfg(all(test, kvm, target_arch = "x86_64"))]
+        if deadline.is_none() {
+            state.indefinitely_parked |= 1 << id;
+            epoch.changed.notify_all();
+        }
         while !state.closed && state.wakes & (1 << id) == 0 {
             if let Some(deadline) = deadline {
                 if epoch.changed.wait_until(&mut state, deadline).timed_out() {
@@ -292,6 +315,10 @@ impl<L> Worker<'_, L> {
             } else {
                 epoch.changed.wait(&mut state);
             }
+        }
+        #[cfg(all(test, kvm, target_arch = "x86_64"))]
+        {
+            state.indefinitely_parked &= !(1 << id);
         }
         if state.closed {
             Ok(ParkExit::Closed)
