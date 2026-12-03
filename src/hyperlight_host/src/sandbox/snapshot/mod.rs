@@ -475,6 +475,11 @@ fn packed_data_len(page_count: usize, host_page_size: usize) -> Result<usize> {
         .ok_or_else(|| crate::new_error!("snapshot data padding overflows"))
 }
 
+/// Guest-physical page reserved for the xAPIC MMIO mapping. No blob may
+/// be placed over it.
+const XAPIC_GPA_RANGE: core::ops::Range<u64> =
+    hyperlight_common::layout::XAPIC_BASE_GPA..hyperlight_common::layout::XAPIC_BASE_GPA + 0x1000;
+
 fn first_fit_blob_gpa(
     data_len: usize,
     layers: &[Arc<SnapshotBlob>],
@@ -486,12 +491,18 @@ fn first_fit_blob_gpa(
     }
     let data_len = u64::try_from(data_len).ok()?;
     let mut candidate = minimum_gpa;
-    for range in layers.iter().map(|layer| layer.gpa_range()) {
+    let mut ranges: Vec<_> = layers.iter().map(|layer| layer.gpa_range()).collect();
+    ranges.push(XAPIC_GPA_RANGE);
+    ranges.sort_unstable_by_key(|r| r.start);
+    for range in ranges {
         let end = candidate.checked_add(data_len)?;
-        if end <= range.start {
+        if end <= range.start && end <= scratch_base {
             return Some(candidate);
         }
         candidate = candidate.max(range.end);
+        if range == XAPIC_GPA_RANGE {
+            candidate = candidate.checked_next_multiple_of(self::memory::host_page_size() as u64)?;
+        }
     }
     (candidate.checked_add(data_len)? <= scratch_base).then_some(candidate)
 }
@@ -509,7 +520,8 @@ fn snapshot_mapping_kind(kind: MappingKind) -> Option<MappingKind> {
             executable: mapping.executable,
         })),
         MappingKind::ZeroInit(mapping) => Some(MappingKind::ZeroInit(mapping)),
-        MappingKind::Unmapped => None,
+        // Device pages have no RAM backing to snapshot.
+        MappingKind::Unmapped | MappingKind::Mmio(_) => None,
     }
 }
 
@@ -584,6 +596,17 @@ impl Snapshot {
                 guest_bin_version: v.to_string(),
                 host_version: host_version.to_string(),
             });
+        }
+
+        let requested = cfg.get_num_vcpus();
+        if requested > 1 {
+            let Some(max) = exe_info.guest_features().and_then(|f| f.smp_max_vcpus()) else {
+                return Err(crate::HyperlightError::GuestNotSmpCapable { requested });
+            };
+            if requested > max {
+                return Err(crate::HyperlightError::InvalidVcpuCount { requested, max });
+            }
+            return Err(crate::HyperlightError::MultiVcpuUnsupported { requested });
         }
 
         let mut layout = crate::mem::layout::SandboxMemoryLayout::new(cfg, exe_info.loaded_size())?;
@@ -782,7 +805,10 @@ impl Snapshot {
                     })?;
                 }
                 if validate_mapping(mapping)? && !mapping_has_skipped_pages(mapping, scratch_gva)? {
-                    if matches!(mapping.kind, MappingKind::ZeroInit(_)) {
+                    if matches!(
+                        mapping.kind,
+                        MappingKind::ZeroInit(_) | MappingKind::Mmio(_)
+                    ) {
                         continue;
                     }
                     let mapping_len = usize::try_from(mapping.len)?;
@@ -798,7 +824,8 @@ impl Snapshot {
                     }
                 }
                 for_each_mapping_page(mapping, |source_gpa, virt_gva, kind| {
-                    if skip_virt(virt_gva, scratch_gva) || matches!(kind, MappingKind::ZeroInit(_))
+                    if skip_virt(virt_gva, scratch_gva)
+                        || matches!(kind, MappingKind::ZeroInit(_) | MappingKind::Mmio(_))
                     {
                         return Ok(());
                     }
@@ -897,6 +924,11 @@ impl Snapshot {
                             // self-map; both are re-mapped
                             // freshly by `map_specials`.
                             if skip_virt(virt_gva, scratch_gva) {
+                                flush_mapping(&mut pending_mapping);
+                                return Ok(());
+                            }
+                            // Device pages are not part of a snapshot.
+                            if matches!(kind, MappingKind::Mmio(_)) {
                                 flush_mapping(&mut pending_mapping);
                                 return Ok(());
                             }
@@ -1229,6 +1261,72 @@ mod tests {
         SandboxMemoryManager,
     };
     use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory};
+
+    fn vcpu_cfg(n: u32) -> crate::sandbox::SandboxConfiguration {
+        let mut cfg = crate::sandbox::SandboxConfiguration::default();
+        cfg.set_num_vcpus(n).unwrap();
+        cfg
+    }
+
+    fn from_elf(notes: &[(&str, u32, &[u8])], n: u32) -> crate::Result<super::Snapshot> {
+        let elf = crate::mem::elf::tests::elf_with_features(notes);
+        super::Snapshot::from_binary(crate::GuestBinary::Buffer(elf), vcpu_cfg(n))
+    }
+
+    #[test]
+    fn multi_vcpu_requests_fail_cleanly() {
+        use crate::HyperlightError as E;
+        use hyperlight_common::version_note::{
+            FEATURE_SMP, GuestFeatures, HYPERLIGHT_FEATURES_NOTE_TYPE as T,
+        };
+        let desc = |features, cpu_maxcount| {
+            GuestFeatures {
+                features,
+                cpu_maxcount,
+            }
+            .to_desc()
+        };
+
+        // Legacy guest (no note), and a note without the SMP bit.
+        assert!(matches!(
+            from_elf(&[], 2),
+            Err(E::GuestNotSmpCapable { requested: 2 })
+        ));
+        let d = desc(0, 8);
+        assert!(matches!(
+            from_elf(&[("Hyperlight", T, &d)], 2),
+            Err(E::GuestNotSmpCapable { requested: 2 })
+        ));
+        // maxcount zero is no capability.
+        let d = desc(FEATURE_SMP, 0);
+        assert!(matches!(
+            from_elf(&[("Hyperlight", T, &d)], 2),
+            Err(E::GuestNotSmpCapable { .. })
+        ));
+        // Above the guest's declared maximum.
+        let d = desc(FEATURE_SMP, 2);
+        assert!(matches!(
+            from_elf(&[("Hyperlight", T, &d)], 3),
+            Err(E::InvalidVcpuCount {
+                requested: 3,
+                max: 2
+            })
+        ));
+        // Capable guest: still no active SMP path.
+        assert!(matches!(
+            from_elf(&[("Hyperlight", T, &d)], 2),
+            Err(E::MultiVcpuUnsupported { requested: 2 })
+        ));
+    }
+
+    #[test]
+    fn xapic_page_is_never_used_for_blobs() {
+        let xapic = hyperlight_common::layout::XAPIC_BASE_GPA;
+        let got = super::first_fit_blob_gpa(0x2000, &[], xapic - 0x1000, u64::MAX).unwrap();
+        assert!(got >= xapic + 0x1000);
+        let got = super::first_fit_blob_gpa(0x1000, &[], xapic - 0x1000, u64::MAX).unwrap();
+        assert_eq!(got, xapic - 0x1000);
+    }
 
     fn default_sregs() -> CommonSpecialRegisters {
         CommonSpecialRegisters::default()

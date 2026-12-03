@@ -1,0 +1,70 @@
+# SMP ABI
+
+## NAME
+
+smp-abi - multi-vCPU guest/host contract (groundwork)
+
+## DESCRIPTION
+
+This page describes the ABI reserved for guests running on more than
+one vCPU. Only the declarations, validation and layout arithmetic exist.
+No multi-vCPU execution does: a request for more than one vCPU fails.
+One-vCPU sandboxes are unchanged byte for byte.
+
+### Capability note
+
+A guest declares SMP support in an optional ELF section,
+`.note.hyperlight-features`. Owner `Hyperlight`, type 2, descriptor of
+16 little-endian bytes:
+
+    0..8    u64  features   bit 0 is FEATURE_SMP
+    8..12   u32  cpu_maxcount
+    12..16  u32  reserved, zero
+
+The host reads the first matching note. A descriptor shorter than 16
+bytes, a malformed note stream, a missing FEATURE_SMP bit, or a
+`cpu_maxcount` of zero all mean "no SMP". Longer descriptors and unknown
+feature bits are ignored. The effective limit is
+`min(cpu_maxcount, 64)`. A guest without the note supports one vCPU.
+
+### Configuration
+
+`SandboxConfiguration::set_num_vcpus` and `SandboxBuilder::num_vcpus`
+take 1..=64 (`MAX_VCPUS`); other values are errors. The default is 1.
+For a count above 1, `Snapshot::from_binary` fails with:
+
+- `GuestNotSmpCapable` - no valid note, or no FEATURE_SMP;
+- `InvalidVcpuCount` - above the guest's `cpu_maxcount`;
+- `MultiVcpuUnsupported` - the guest is capable, but this host cannot
+  yet run it. Snapshots are rejected likewise at build time.
+
+### Scratch metadata
+
+The 8-byte slot at scratch-top offset 0x70, formerly padding, is
+`num_vcpus`. Zero reads as 1, 1..=64 as itself, anything else is
+invalid. One-vCPU hosts never write it. All other offsets are unchanged.
+
+### Transport arena
+
+`TransportArena::new` is the one-vCPU arena. `TransportArena::new_smp`
+with `num_vcpus == 1` returns identical offsets. For N > 1 it adds, with
+checked arithmetic, after the mailbox: N-1 extra G2H rings (16-byte
+aligned), `VcpuStartBlock[N]` and `VcpuIpiControl[N]` (64 bytes, 64-byte
+aligned), padded to a page. Pools follow: G2H[0], H2G[0], G2H[1..N].
+It returns `None` for zero or more than 64 vCPUs, unaligned bases, or
+overflow.
+
+### Actions and MMIO
+
+`VmAction` 110 (`StartVcpu`), 111 (`SendIpi`) and 112 (`ParkVcpu`) are
+reserved. Backends do not handle them; they fail as unknown ports.
+Port 112 is 0x70, the CMOS index port.
+
+`MappingKind::Mmio` describes an uncached, non-executable device page
+(x86-64 only). Snapshots never copy it. The xAPIC page at
+`0xFEE0_0000` (`XAPIC_BASE_GPA`) is reserved: snapshot blobs are never
+placed on it.
+
+## SEE ALSO
+
+snapshot-versioning.md, virtio-host-guest-communication.md

@@ -178,7 +178,8 @@ unsafe fn map_page<
             SOFTWARE_USE_COW,
             false,
         ),
-        MappingKind::Unmapped => 0,
+        // Device mappings are x86-64 only: leave the page unmapped.
+        MappingKind::Unmapped | MappingKind::Mmio(_) => 0,
         MappingKind::ZeroInit(bm) => {
             let mut desc = (INVALID_KIND_ZERO_INIT as u64) << INVALID_KIND_MIN_BIT;
             if bm.readable {

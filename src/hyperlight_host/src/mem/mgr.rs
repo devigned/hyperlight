@@ -55,7 +55,9 @@ fn mapping_kind_to_flags(kind: &MappingKind) -> (MemoryRegionFlags, MemoryRegion
             }
             (flags, MemoryRegionType::Scratch)
         }
-        MappingKind::Unmapped => (MemoryRegionFlags::empty(), MemoryRegionType::Snapshot),
+        MappingKind::Unmapped | MappingKind::Mmio(_) => {
+            (MemoryRegionFlags::empty(), MemoryRegionType::Snapshot)
+        }
         MappingKind::ZeroInit(bm) => {
             let mut flags = MemoryRegionFlags::empty();
             if bm.readable {

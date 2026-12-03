@@ -286,6 +286,11 @@ impl Sandbox {
     ) -> Result<Self> {
         use rand::RngExt;
 
+        if config.get_num_vcpus() > 1 {
+            return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                requested: config.get_num_vcpus(),
+            });
+        }
         use crate::sandbox::uninitialized_evolve::set_up_hypervisor_partition;
 
         // Validate that the provided host functions are a superset of

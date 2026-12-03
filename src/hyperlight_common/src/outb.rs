@@ -96,6 +96,7 @@ pub enum OutBAction {
 /// before they ever reach the sandbox outb handler.  These are split
 /// from [`OutBAction`] so the outb handler does not need unreachable
 /// match arms for ports it can never see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmAction {
     /// IO port for PV timer configuration. The guest writes a 32-bit
     /// LE value representing the desired timer period in microseconds.
@@ -106,6 +107,28 @@ pub enum VmAction {
     /// KVM's in-kernel LAPIC (which absorbs HLT exits) does not interfere
     /// with hyperlight's halt-based guest-host protocol.
     Halt = 108,
+    /// SMP only. vCPU 0 writes the 32-bit target CPU index to start an
+    /// offline application processor. Port 109 is [`OutBAction::VirtqNotify`].
+    /// Reserved: no backend handles it, so the sandbox rejects it as an
+    /// invalid port until multi-vCPU execution exists.
+    StartVcpu = 110,
+    /// SMP only. The guest writes `(vector << 16) | target` to send an
+    /// inter-processor interrupt; target `0xFFFF` selects the mask in the
+    /// caller's control block. Reserved, as above.
+    SendIpi = 111,
+    /// SMP only. An application processor writes flags (0 = normal) to park
+    /// until kicked or its deadline expires. Reserved, as above.
+    ParkVcpu = 112,
+}
+
+impl VmAction {
+    /// Whether the action exists only for guests with more than one vCPU.
+    pub const fn is_smp_only(&self) -> bool {
+        matches!(
+            self,
+            VmAction::StartVcpu | VmAction::SendIpi | VmAction::ParkVcpu
+        )
+    }
 }
 
 impl TryFrom<u16> for OutBAction {
@@ -132,6 +155,9 @@ impl TryFrom<u16> for VmAction {
         match val {
             107 => Ok(VmAction::PvTimerConfig),
             108 => Ok(VmAction::Halt),
+            110 => Ok(VmAction::StartVcpu),
+            111 => Ok(VmAction::SendIpi),
+            112 => Ok(VmAction::ParkVcpu),
             _ => Err(anyhow::anyhow!("Invalid VmAction value: {}", val)),
         }
     }
@@ -139,11 +165,33 @@ impl TryFrom<u16> for VmAction {
 
 #[cfg(test)]
 mod tests {
-    use super::OutBAction;
+    use super::{OutBAction, VmAction};
 
     #[test]
     fn rejects_legacy_stack_actions() {
         assert!(OutBAction::try_from(99).is_err());
         assert!(OutBAction::try_from(101).is_err());
+    }
+
+    #[test]
+    fn smp_vm_actions_do_not_collide() {
+        for (port, action) in [
+            (110, VmAction::StartVcpu),
+            (111, VmAction::SendIpi),
+            (112, VmAction::ParkVcpu),
+        ] {
+            assert_eq!(action as u16, port);
+            assert!(action.is_smp_only());
+            assert!(OutBAction::try_from(port).is_err());
+            assert!(matches!(VmAction::try_from(port), Ok(a) if a as u16 == port));
+        }
+        // In-kernel PIC, PIT and speaker ports, which never exit to the host.
+        for port in [0x20, 0x21, 0xA0, 0xA1, 0x40, 0x41, 0x42, 0x43, 0x61] {
+            assert!(VmAction::try_from(port).is_err());
+        }
+        assert!(!VmAction::Halt.is_smp_only());
+        assert!(!VmAction::PvTimerConfig.is_smp_only());
+        assert!(VmAction::try_from(109).is_err());
+        assert!(VmAction::try_from(113).is_err());
     }
 }

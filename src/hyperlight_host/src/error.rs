@@ -103,6 +103,31 @@ pub enum HyperlightError {
         host_version: String,
     },
 
+    /// The requested vCPU count is zero, above the supported maximum, or
+    /// above the maximum the guest binary declares.
+    #[error("Invalid vCPU count {requested}: the supported range is 1..={max}")]
+    InvalidVcpuCount {
+        /// Requested vCPU count.
+        requested: u32,
+        /// Largest count accepted for this request.
+        max: u32,
+    },
+
+    /// More than one vCPU was requested for a guest binary that does not
+    /// declare SMP support in its `.note.hyperlight-features` note.
+    #[error("Guest binary does not declare SMP support, so {requested} vCPUs cannot be used")]
+    GuestNotSmpCapable {
+        /// Requested vCPU count.
+        requested: u32,
+    },
+
+    /// More than one vCPU was requested but this host cannot run them yet.
+    #[error("Running {requested} vCPUs is not supported by this host")]
+    MultiVcpuUnsupported {
+        /// Requested vCPU count.
+        requested: u32,
+    },
+
     /// A Host function was called by the guest but it was not registered.
     #[error("HostFunction {0} was not found")]
     HostFunctionNotFound(String),
@@ -340,6 +365,9 @@ impl HyperlightError {
             | HyperlightError::Error(_)
             | HyperlightError::FieldIsMissingInGuestLogData(_)
             | HyperlightError::GuestBinVersionMismatch { .. }
+            | HyperlightError::GuestNotSmpCapable { .. }
+            | HyperlightError::InvalidVcpuCount { .. }
+            | HyperlightError::MultiVcpuUnsupported { .. }
             | HyperlightError::GuestError(_, _)
             | HyperlightError::GuestExecutionHungOnHostFunctionCall()
             | HyperlightError::GuestFunctionCallAlreadyInProgress()

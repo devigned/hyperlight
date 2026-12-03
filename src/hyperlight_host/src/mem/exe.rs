@@ -102,6 +102,13 @@ impl ExeInfo {
             ExeInfo::Elf(elf) => elf.guest_bin_version(),
         }
     }
+    /// Returns the capabilities declared by the guest's optional
+    /// `.note.hyperlight-features` note, or `None` if it has none.
+    pub fn guest_features(&self) -> Option<hyperlight_common::version_note::GuestFeatures> {
+        match self {
+            ExeInfo::Elf(elf) => elf.guest_features(),
+        }
+    }
     // todo: this doesn't morally need to be &mut self, since we're
     // copying into target, but the PE loader chooses to apply
     // relocations in its owned representation of the PE contents,

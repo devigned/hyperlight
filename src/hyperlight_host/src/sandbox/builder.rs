@@ -418,6 +418,23 @@ impl SandboxBuilder {
         self.cfg.get_interrupt_vcpu_sigrtmin_offset()
     }
 
+    /// Set the number of logical vCPUs. The default is 1.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless `1 <= count <= 64`. Counts above 1 also need a
+    /// guest declaring SMP support and are rejected by [`build`](Self::build)
+    /// until multi-vCPU execution is available.
+    pub fn num_vcpus(mut self, count: u32) -> Result<Self> {
+        self.cfg.set_num_vcpus(count)?;
+        Ok(self)
+    }
+
+    /// The configured number of logical vCPUs.
+    pub fn get_num_vcpus(&self) -> u32 {
+        self.cfg.get_num_vcpus()
+    }
+
     /// Toggle guest core dump generation.
     #[cfg(crashdump)]
     pub fn guest_core_dump(mut self, enabled: bool) -> Self {

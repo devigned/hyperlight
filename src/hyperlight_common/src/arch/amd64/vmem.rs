@@ -13,9 +13,9 @@
 //! allocating intermediate tables as needed and setting appropriate flags on leaf PTEs
 
 use crate::vmem::{
-    BasicMapping, CowMapping, MapRequest, MapResponse, Mapping, MappingKind, TableMovabilityBase,
-    TableOps, TableReadOps, UpdateParent, UpdateParentNone, UpdateParentTable, Void, modify_ptes,
-    write_entry_updating,
+    BasicMapping, CowMapping, MapRequest, MapResponse, Mapping, MappingKind, MmioMapping,
+    TableMovabilityBase, TableOps, TableReadOps, UpdateParent, UpdateParentNone, UpdateParentTable,
+    Void, modify_ptes, write_entry_updating,
 };
 
 #[derive(Copy, Clone)]
@@ -95,12 +95,15 @@ const PAGE_DIRTY_SET: u64 = 1 << 6; // D - dirty bit
 const PAGE_ACCESSED_SET: u64 = 1 << 5; // A - accessed bit
 const PAGE_CACHE_ENABLED: u64 = 0 << 4; // PCD - page cache disable bit not set (caching enabled)
 const PAGE_WRITE_BACK: u64 = 0 << 3; // PWT - page write-through bit not set (write-back caching)
+const PAGE_CACHE_DISABLE: u64 = 1 << 4; // PCD - page cache disable bit
+const PAGE_WRITE_THROUGH: u64 = 1 << 3; // PWT - page write-through bit
 const PAGE_PAT_WB: u64 = 0 << 7; // PAT - page attribute table index bit (0 for write-back memory when PCD=0, PWT=0)
 
 // We use various patterns of the available-for-software-use bits to
 // represent certain special mappings.
 const PTE_AVL_MASK: u64 = 0x0000_0000_0000_0E00;
 const PAGE_AVL_COW: u64 = 1 << 9;
+const PAGE_AVL_MMIO: u64 = 1 << 10;
 
 const INVALID_KIND_MIN_BIT: u8 = 2;
 const INVALID_KIND_MAX_BIT: u8 = 2;
@@ -280,6 +283,20 @@ unsafe fn map_page<
                 PAGE_USER_ACCESS_DISABLED | // dont allow user access (no code runs in user mode for now)
                 0 | // R/W - Cow page is never writable
                 PAGE_PRESENT // P   - this entry is present
+        }
+        // PCD|PWT selects the uncacheable PAT entry; a software bit
+        // distinguishes device pages from RAM when the table is read back.
+        MappingKind::Mmio(mm) => {
+            (mapping.phys_base + (r.vmin - mapping.virt_base)) |
+                PAGE_NX | // never executable
+                PAGE_AVL_MMIO |
+                PAGE_DIRTY_SET |
+                PAGE_ACCESSED_SET |
+                PAGE_CACHE_DISABLE |
+                PAGE_WRITE_THROUGH |
+                PAGE_USER_ACCESS_DISABLED |
+                page_rw_flag(mm.writable) |
+                PAGE_PRESENT
         }
         MappingKind::Unmapped => 0,
         MappingKind::ZeroInit(bm) => {
@@ -464,7 +481,11 @@ unsafe fn read_and_decode_pte<Op: TableReadOps, P: UpdateParent<Op>>(
 
     let executable = (pte & PAGE_NX) == 0;
     let avl = pte & PTE_AVL_MASK;
-    let kind = if avl == PAGE_AVL_COW {
+    let kind = if avl == PAGE_AVL_MMIO {
+        MappingKind::Mmio(MmioMapping {
+            writable: (pte & PAGE_RW) != 0,
+        })
+    } else if avl == PAGE_AVL_COW {
         MappingKind::Cow(CowMapping {
             readable: true,
             executable,
@@ -725,6 +746,50 @@ mod tests {
         assert_ne!(pte & PAGE_RW, 0, "PTE should be writable");
         assert_ne!(pte & PAGE_NX, 0, "PTE should have NX set (not executable)");
         assert_eq!(pte & PTE_ADDR_MASK, 0x1000, "PTE should map to phys 0x1000");
+    }
+
+    #[test]
+    fn test_map_mmio_page_is_uncached_nx_and_round_trips() {
+        use crate::vmem::MmioMapping;
+        let ops = MockTableOps::new();
+        let mapping = Mapping {
+            phys_base: 0xFEE0_0000,
+            virt_base: 0x1000,
+            len: PAGE_SIZE as u64,
+            kind: MappingKind::Mmio(MmioMapping { writable: true }),
+        };
+        unsafe { map(&ops, mapping) };
+        let pte = ops.get_entry(3, 1);
+        assert_ne!(pte & PAGE_NX, 0);
+        assert_eq!(
+            pte & (PAGE_CACHE_DISABLE | PAGE_WRITE_THROUGH),
+            PAGE_CACHE_DISABLE | PAGE_WRITE_THROUGH
+        );
+        assert_eq!(pte & PTE_ADDR_MASK, 0xFEE0_0000);
+        let got = unsafe { virt_to_phys(&ops, 0x1000, 1).next() }.unwrap();
+        assert_eq!(got.kind, MappingKind::Mmio(MmioMapping { writable: true }));
+
+        // Cache policy alone does not make RAM a device page.
+        let ops = MockTableOps::new();
+        unsafe {
+            map(
+                &ops,
+                Mapping {
+                    phys_base: 0x1000,
+                    virt_base: 0x1000,
+                    len: PAGE_SIZE as u64,
+                    kind: MappingKind::Basic(BasicMapping {
+                        readable: true,
+                        writable: true,
+                        executable: false,
+                    }),
+                },
+            )
+        };
+        let pte = ops.get_entry(3, 1) | PAGE_CACHE_DISABLE | PAGE_WRITE_THROUGH;
+        ops.tables.borrow_mut()[3][1] = pte;
+        let got = unsafe { virt_to_phys(&ops, 0x1000, 1).next() }.unwrap();
+        assert!(matches!(got.kind, MappingKind::Basic(_)));
     }
 
     #[test]
