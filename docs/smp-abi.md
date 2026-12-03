@@ -59,7 +59,10 @@ single-vCPU transport rejects a multi-vCPU arena before writing rings
 or mailbox state. Both BSP queues and their outstanding chains retain
 the scratch reservation. For two through eight vCPUs the host can bind
 one G2H queue per vCPU and one BSP H2G queue. Ring access and payload
-copies use separate windows. Binding queues does not start a vCPU.
+copies use separate windows. Host clones of a window serialize their
+access. Unrestricted scratch handles cannot access bytes until the
+last window drops. This excludes other host accesses, not guest
+instructions. Binding queues does not start a vCPU.
 
 ### Actions and MMIO
 

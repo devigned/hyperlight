@@ -149,10 +149,8 @@ fn smp_queues_copy_from_their_own_pools() {
         let arena = layout.get_transport_arena();
         let gva = |addr| scratch_base_gva(size) + (addr - scratch_base_gpa(size));
         let mem = HostMemOps::new(&scratch);
-        let (mut g2h, h2g) =
-            bind_smp_queues(&layout, &scratch, scratch.acquire_scratch_lease().unwrap()).unwrap();
-        assert_eq!(g2h.len(), n as usize);
-        for (id, queue) in g2h.iter_mut().enumerate() {
+        let mut producers = Vec::new();
+        for id in 0..n as usize {
             let ring = gva(arena.g2h_ring_addr_for(id).unwrap());
             let pool = gva(arena.g2h_pool_addr_for(id).unwrap());
             // SAFETY: The arena reserves the full ring in the test mapping.
@@ -162,17 +160,21 @@ fn smp_queues_copy_from_their_own_pools() {
             let expected = [id as u8; 8];
             mem.write(pool, &expected).unwrap();
             producer.submit_one(pool, 8, false).unwrap();
+            producer
+                .submit_one(gva(arena.h2g_pool_addr()), 8, false)
+                .unwrap();
+            producers.push(producer);
+        }
+        let (mut g2h, h2g) =
+            bind_smp_queues(&layout, &scratch, scratch.acquire_scratch_lease().unwrap()).unwrap();
+        assert_eq!(g2h.len(), n as usize);
+        let mut copies = Vec::new();
+        for queue in &mut g2h {
             let (mut recv, reply) = queue.poll(8).unwrap().unwrap();
             let mut copy = [0; 8];
             recv.read_exact(&mut copy).unwrap();
             queue.complete(recv, reply).unwrap();
-            producer.poll_used().unwrap();
-            mem.write(pool, &[0xff; 8]).unwrap();
-            assert_eq!(copy, expected);
-
-            producer
-                .submit_one(gva(arena.h2g_pool_addr()), 8, false)
-                .unwrap();
+            copies.push(copy);
             let (mut recv, _reply) = queue.poll(8).unwrap().unwrap();
             assert!(recv.read_exact(&mut copy).is_err());
         }
@@ -180,6 +182,12 @@ fn smp_queues_copy_from_their_own_pools() {
         assert!(scratch.acquire_scratch_lease().is_err());
         drop(h2g);
         assert!(scratch.acquire_scratch_lease().is_ok());
+        for (id, producer) in producers.iter_mut().enumerate() {
+            producer.poll_used().unwrap();
+            mem.write(gva(arena.g2h_pool_addr_for(id).unwrap()), &[0xff; 8])
+                .unwrap();
+            assert_eq!(copies[id], [id as u8; 8]);
+        }
     }
 }
 

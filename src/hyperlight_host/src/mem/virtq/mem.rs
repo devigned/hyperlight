@@ -3,9 +3,8 @@
 
 //! Host [`MemOps`] implementations for scratch and private ring images.
 //!
-//! Live scratch operations use [`HostSharedMemory`]'s checked API and acquire
-//! its lifecycle read lock. This preserves exclusive-memory coordination but
-//! makes descriptor traversal pay for one lock acquisition per field access.
+//! Legacy scratch operations take the mapping's lifecycle read lock.
+//! Partitioned scratch operations take the lock for their assigned window.
 
 use core::cell::RefCell;
 use core::mem::{align_of, size_of};
@@ -160,7 +159,7 @@ impl EpochScratchLease {
         Ok(SubSliceMemOps {
             mem: self.mem.clone(),
             window,
-            _token: self.token.clone(),
+            _token: Some(self.token.clone()),
         })
     }
 }
@@ -172,10 +171,34 @@ impl EpochScratchLease {
 pub(crate) struct SubSliceMemOps {
     mem: HostMemOps,
     window: Range<u64>,
-    _token: Arc<ScratchLeaseToken>,
+    _token: Option<Arc<ScratchLeaseToken>>,
 }
 
 impl SubSliceMemOps {
+    /// Partition the mapping at the GVA windows. Host clones without a window
+    /// cannot touch scratch until the last window is dropped.
+    pub(super) fn partition(
+        scratch: &HostSharedMemory,
+        token: ScratchLeaseToken,
+        windows: Vec<Range<u64>>,
+    ) -> Result<Vec<Self>> {
+        let mem = HostMemOps::new(scratch);
+        let offsets = windows
+            .iter()
+            .map(|r| Ok(mem.to_offset(r.start)?..mem.to_offset(r.end)?))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(scratch
+            .partition(token, &offsets)?
+            .into_iter()
+            .zip(windows)
+            .map(|(scratch, window)| Self {
+                mem: HostMemOps::new(&scratch),
+                window,
+                _token: None,
+            })
+            .collect())
+    }
+
     fn check(&self, addr: u64, len: usize) -> Result<()> {
         let end = addr
             .checked_add(len as u64)

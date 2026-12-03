@@ -138,16 +138,20 @@ pub(crate) fn bind_smp_queues(
         layout.get_h2g_queue_dims(),
     )?;
 
-    let mut lease = EpochScratchLease::with_token(scratch, windows, token)?;
+    let mut windows = SubSliceMemOps::partition(scratch, token, windows)?.into_iter();
     let mut queues = Vec::with_capacity(n + 1);
-    for (index, (base, dims)) in rings.into_iter().enumerate() {
+    for (base, dims) in rings {
         // SAFETY: The lease covers the aligned arena ring for its full length.
         let ring = unsafe { VirtqLayout::from_base(base, dims.size()) }
             .map_err(|error| new_error!("invalid SMP ring: {error}"))?;
         queues.push(VirtqConsumer::new_split(
             ring,
-            lease.take_window(2 * index)?,
-            lease.take_window(2 * index + 1)?,
+            windows
+                .next()
+                .ok_or_else(|| new_error!("missing ring window"))?,
+            windows
+                .next()
+                .ok_or_else(|| new_error!("missing payload window"))?,
             HostNotifier,
         ));
     }
