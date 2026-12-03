@@ -44,6 +44,13 @@ static uint64_t generation[8];
 static uint64_t ap_ack;
 void echo(unsigned id);
 
+#ifdef START_AP_ON_RESUME
+void acknowledge_ap_start(unsigned id) {
+    generation[id] = meta(0x20);
+    __atomic_store_n(&ap_ack, generation[id], __ATOMIC_RELEASE);
+}
+#endif
+
 void refresh_queues(unsigned id) {
     uint64_t current = meta(0x20);
     if (generation[id] != current) {

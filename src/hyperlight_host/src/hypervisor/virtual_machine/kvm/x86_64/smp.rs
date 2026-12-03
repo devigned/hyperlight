@@ -798,7 +798,11 @@ mod tests {
         use crate::sandbox::snapshot::smp::{PartitionConfig, VcpuConfig};
         let (bytes, step) = smp_fixture(
             &[],
-            &["-DPRE_AP_BOUNDARY".into(), "-DSNAPSHOT_QUEUE_ABI".into()],
+            &[
+                "-DPRE_AP_BOUNDARY".into(),
+                "-DSNAPSHOT_QUEUE_ABI".into(),
+                "-DSTART_AP_ON_RESUME".into(),
+            ],
         );
         let elf = goblin::elf::Elf::parse(&bytes).unwrap();
         let symbol = |name| {
@@ -809,11 +813,16 @@ mod tests {
                 .st_value
         };
         let bsp = (symbol("dispatch"), symbol("bsp_stack_top"), 0);
+        let callbacks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = callbacks.clone();
         let (mut sandbox, registry) = crate::SandboxBuilder::from_bytes(bytes)
             .num_vcpus(2)
             .unwrap()
             .scratch_size(4 << 20)
-            .concurrent_host_function("echo", |n: u32| Ok(n + 10))
+            .concurrent_host_function("echo", move |n: u32| {
+                observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(n + 10)
+            })
             .prepare_smp_reference()
             .unwrap();
         sandbox
@@ -848,6 +857,7 @@ mod tests {
             ReturnValue::UInt(17)
         );
         let saved = persisted_checkpoint(&mut sandbox, 2 << 20);
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 1);
         sandbox.restore_reference(&saved).unwrap();
         assert_eq!(
             sandbox
@@ -857,6 +867,7 @@ mod tests {
                 .unwrap(),
             ReturnValue::UInt(18)
         );
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 3);
     }
 
     const BULK_PAGES: usize = 7680;

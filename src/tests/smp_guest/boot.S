@@ -29,13 +29,22 @@ _start:
     mov $1, %r12d
 start_next:
     mov %r12d, %edi
+    call start_ap
+    inc %r12d
+    cmp -0x1070, %r12
+    jb start_next
+    jmp all_started
+
+start_ap:
+    push %rdi
     call start_block
     mov %rax, %rsi
     lea ap_entry(%rip), %rax
     mov %rax, 0(%rsi)
     lea _hyperlight_ap_resume(%rip), %rax
     mov %rax, 8(%rsi)
-    mov %r12, %rax
+    pop %rdi
+    mov %rdi, %rax
     shl $12, %rax
     lea stacks(%rip), %rdx
     add %rdx, %rax
@@ -43,11 +52,10 @@ start_next:
     lea counter(%rip), %rax
     mov %rax, 24(%rsi)
     mov %rax, 32(%rsi)
-    mov %r12d, %eax
+    mov %edi, %eax
     outl %eax, $110
-    inc %r12d
-    cmp -0x1070, %r12
-    jb start_next
+    ret
+all_started:
     xor %edi, %edi
     call echo
     lea -1(%r12), %eax
@@ -81,6 +89,16 @@ dispatch:
 _hyperlight_bsp_dispatch:
     xor %edi, %edi
     call refresh_queues
+#endif
+#ifdef START_AP_ON_RESUME
+    cmpq $0, -0x1020
+    je 3f
+    cmpl $40, counter(%rip)
+    jne 3f
+    mov $1, %edi
+    call start_ap
+    call wait_ap_generation
+3:
 #endif
 #ifndef PRE_AP_BOUNDARY
 #ifdef HOLD_TEST_ISR
@@ -122,6 +140,10 @@ ap_entry:
     mov %gs:0, %ebx
     mov %r12d, %edi
     call echo
+#ifdef START_AP_ON_RESUME
+    mov %r12d, %edi
+    call acknowledge_ap_start
+#endif
     mov %r12d, %edi
     call start_block
     mov -0x1070, %rdx
