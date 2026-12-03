@@ -9,9 +9,9 @@ use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall;
 use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
 use hyperlight_common::transport::{EncodedMessage, ExternalValues, MsgHeader, MsgKind};
-use hyperlight_common::virtq::{RecvChain, WritableChain};
+use hyperlight_common::virtq::{MemOps, RecvChain, WritableChain};
 
-use super::mem::HostMemOps;
+use super::mem::SubSliceMemOps;
 
 /// One received G2H message with a validated header.
 ///
@@ -19,12 +19,12 @@ use super::mem::HostMemOps;
 /// Unconsumed trailing bytes are rejected.
 pub(crate) struct RecvMessage {
     header: MsgHeader,
-    chain: RecvChain<HostMemOps>,
+    chain: RecvChain<SubSliceMemOps>,
 }
 
 impl RecvMessage {
     /// Read the header and check its payload length against the chain.
-    pub(crate) fn new(mut chain: RecvChain<HostMemOps>) -> anyhow::Result<Self> {
+    pub(crate) fn new(mut chain: RecvChain<SubSliceMemOps>) -> anyhow::Result<Self> {
         let mut bytes = [0u8; MsgHeader::SIZE];
         chain.read_exact(&mut bytes)?;
 
@@ -66,7 +66,7 @@ impl RecvMessage {
     }
 
     /// Return the chain for completion.
-    pub(crate) fn into_chain(self) -> RecvChain<HostMemOps> {
+    pub(crate) fn into_chain(self) -> RecvChain<SubSliceMemOps> {
         self.chain
     }
 
@@ -81,8 +81,8 @@ impl RecvMessage {
 /// Append a complete response when it fits the remaining writable space.
 ///
 /// `false` leaves the writable chain unchanged.
-pub(crate) fn try_write_response(
-    reply: &mut WritableChain<HostMemOps>,
+pub(crate) fn try_write_response<M: MemOps>(
+    reply: &mut WritableChain<M>,
     cid: u32,
     result: &FunctionCallResult,
 ) -> anyhow::Result<bool> {
@@ -124,7 +124,7 @@ mod tests {
     use crate::mem::virtq::tests::TestCase;
 
     /// Submit `message` as readable descriptors of `lens` bytes and poll it.
-    fn with_message(message: &[u8], lens: &[u32], test: impl FnOnce(RecvChain<HostMemOps>)) {
+    fn with_message(message: &[u8], lens: &[u32], test: impl FnOnce(RecvChain<SubSliceMemOps>)) {
         let case = TestCase::new();
 
         let mut producer = RingProducer::new(case.g2h_layout, case.mem.clone());

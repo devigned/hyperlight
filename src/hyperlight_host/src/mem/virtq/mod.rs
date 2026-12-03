@@ -23,14 +23,16 @@ use hyperlight_common::transport::MailboxValue;
 use hyperlight_common::virtq::{
     BootstrapInfo, Layout as VirtqLayout, Notifier, QueueStats, VirtqConsumer, h2g_pool_layout,
 };
-use mem::{HostMemOps, ImageMem};
+use mem::{EpochScratchLease, HostMemOps, ImageMem, SubSliceMemOps};
 
 use super::layout::SandboxMemoryLayout;
 use super::shared_mem::{HostSharedMemory, SharedMemory};
 use crate::{Result, new_error};
 
 /// Host-side G2H virtqueue consumer.
-pub(crate) type G2hConsumer = VirtqConsumer<HostMemOps, HostNotifier>;
+///
+/// Confined to the scratch lease of vCPU 0.
+pub(crate) type G2hConsumer = VirtqConsumer<SubSliceMemOps, HostNotifier>;
 
 /// Host-side H2G virtqueue consumer.
 pub(crate) type H2gConsumer = VirtqConsumer<HostMemOps, HostNotifier>;
@@ -54,10 +56,23 @@ pub(crate) fn create_consumers(
     let (g2h_layout, h2g_layout) = ring_layouts(layout)?;
     let mem = HostMemOps::new(scratch_mem);
 
-    let g2h = VirtqConsumer::new(g2h_layout, mem.clone(), HostNotifier);
+    let g2h_mem = lease_g2h(scratch_mem)?;
+    let g2h = VirtqConsumer::new(g2h_layout, g2h_mem, HostNotifier);
     let h2g = VirtqConsumer::new(h2g_layout, mem, HostNotifier);
 
     Ok((g2h, h2g))
+}
+
+/// Lease all of scratch to vCPU 0 and issue its G2H accessor.
+///
+/// Guest descriptors may name any scratch address as payload, so the single
+/// vCPU's window is the whole of scratch. Narrower per-vCPU windows need the
+/// multi-vCPU payload rules. The lease lives as long as the accessor and its
+/// clones.
+fn lease_g2h(scratch_mem: &HostSharedMemory) -> Result<SubSliceMemOps> {
+    let base = hyperlight_common::layout::scratch_base_gva(scratch_mem.mem_size());
+    let window = base..base + scratch_mem.mem_size() as u64;
+    EpochScratchLease::new(scratch_mem, vec![vec![window]])?.for_vcpu(0)
 }
 
 /// Bootstrap ring images cached outside ordinary snapshot pages.

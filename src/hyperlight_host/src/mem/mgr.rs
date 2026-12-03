@@ -1522,6 +1522,17 @@ mod tests {
     }
 
     #[test]
+    fn vcpu0_transport_holds_the_scratch_lease() {
+        let case = TestCase::new();
+        let mut mgr = manager(&case);
+        mgr.transports[0].g2h_consumer = Some(case.g2h_consumer());
+
+        assert!(virtq::create_consumers(&memory_layout(), &case.scratch).is_err());
+        mgr.transports[0].g2h_consumer = None;
+        assert!(virtq::create_consumers(&memory_layout(), &case.scratch).is_ok());
+    }
+
+    #[test]
     fn initialization_status_preserves_consumer_cursors() {
         let case = TestCase::new();
         let mut mgr = manager(&case);

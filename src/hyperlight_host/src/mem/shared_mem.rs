@@ -6,7 +6,7 @@ use std::io::Error;
 use std::mem::{align_of, size_of};
 #[cfg(unix)]
 use std::ptr::null_mut;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use bytemuck::Pod;
@@ -121,6 +121,10 @@ pub enum SharedMemoryError {
     /// Calling code attempted to freeze memory that still has writable aliases.
     #[error("Cannot freeze shared memory that still has other owners")]
     SharedMemoryNotExclusive,
+
+    /// The scratch of this mapping is already leased.
+    #[error("Scratch is already leased")]
+    ScratchLeaseHeld,
 
     /// An error was encountered when trying to convert a slice of raw
     /// bytes into some logical data
@@ -1048,6 +1052,7 @@ impl ExclusiveSharedMemory {
         let hshm = HostSharedMemory {
             region: self.region.clone(),
             lock: lock.clone(),
+            lease: Arc::new(AtomicBool::new(false)),
         };
         (
             hshm,
@@ -1338,8 +1343,20 @@ impl SharedMemory for GuestSharedMemory {
 pub struct HostSharedMemory {
     region: Arc<HostMapping>,
     lock: Arc<RwLock<()>>,
+    /// Set while a scratch lease is live. Shared by every clone.
+    lease: Arc<AtomicBool>,
 }
 unsafe impl Send for HostSharedMemory {}
+
+/// Proof that this mapping's scratch is leased. Dropping it ends the lease.
+#[derive(Debug)]
+pub(crate) struct ScratchLeaseToken(Arc<AtomicBool>);
+
+impl Drop for ScratchLeaseToken {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 impl HostSharedMemory {
     /// Read a [`Pod`] value of type `T`, whose representation is the same
@@ -1570,6 +1587,14 @@ impl HostSharedMemory {
 }
 
 impl HostSharedMemory {
+    /// Take the single scratch lease of this mapping and all its clones.
+    pub(crate) fn acquire_scratch_lease(&self) -> Result<ScratchLeaseToken> {
+        self.lease
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| SharedMemoryError::ScratchLeaseHeld)?;
+        Ok(ScratchLeaseToken(self.lease.clone()))
+    }
+
     pub(crate) fn zero_in_place(&mut self) -> Result<()> {
         self.with_exclusivity(|e| e.as_mut_slice().fill(0))
     }
