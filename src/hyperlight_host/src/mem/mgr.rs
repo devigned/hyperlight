@@ -1006,10 +1006,11 @@ impl SandboxMemoryManager<HostSharedMemory> {
             .ok_or_else(|| new_error!("running snapshot has no canonical transport state"))?;
 
         let used_scratch_end = self.used_scratch_end_gpa()?;
-        let gsnapshot = self.replace_snapshot_memory(snapshot)?;
-
         self.transport_mut(0)?.g2h_consumer = None;
         self.h2g_consumer = None;
+        self.scratch_mem.ensure_scratch_unleased()?;
+        let gsnapshot = self.replace_snapshot_memory(snapshot)?;
+
         self.apply_snapshot_metadata(snapshot);
         self.update_snapshot_scratch_bookkeeping()?;
         self.zero_freed_scratch(used_scratch_end)?;
@@ -1071,6 +1072,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
 
         self.transport_mut(0)?.g2h_consumer = None;
         self.h2g_consumer = None;
+        self.scratch_mem.ensure_scratch_unleased()?;
 
         let gsnapshot = self.replace_snapshot_memory(snapshot)?;
         let size = snapshot.layout().get_scratch_size();

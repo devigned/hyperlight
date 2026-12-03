@@ -278,3 +278,21 @@ fn malformed_descriptors_fail_when_polled() {
         Err(VirtqError::RingError(RingError::BadChain))
     ));
 }
+
+/// A restore that cannot lease scratch leaves the live rings untouched.
+#[test]
+fn leased_restore_fails_before_writing() {
+    let layout = memory_layout();
+    let case = TestCase::new();
+    let (_g2h, _h2g) = create_consumers(&layout, &case.scratch).unwrap();
+    let (g2h_offset, _) = ring_offsets(&layout);
+    let mut before = vec![0; layout.get_g2h_queue_dims().ring_len()];
+    case.scratch.copy_to_slice(&mut before, g2h_offset).unwrap();
+
+    let captured = VirtqSnapshot::bootstrap(&layout).unwrap();
+    assert!(captured.restore(&layout, &case.scratch.clone()).is_err());
+
+    let mut after = vec![0; before.len()];
+    case.scratch.copy_to_slice(&mut after, g2h_offset).unwrap();
+    assert_eq!(before, after);
+}

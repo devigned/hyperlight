@@ -53,10 +53,17 @@ pub(crate) fn create_consumers(
     layout: &SandboxMemoryLayout,
     scratch_mem: &HostSharedMemory,
 ) -> Result<(G2hConsumer, H2gConsumer)> {
+    create_leased_consumers(layout, scratch_mem, lease_g2h(scratch_mem)?)
+}
+
+fn create_leased_consumers(
+    layout: &SandboxMemoryLayout,
+    scratch_mem: &HostSharedMemory,
+    g2h_mem: SubSliceMemOps,
+) -> Result<(G2hConsumer, H2gConsumer)> {
     let (g2h_layout, h2g_layout) = ring_layouts(layout)?;
     let mem = HostMemOps::new(scratch_mem);
 
-    let g2h_mem = lease_g2h(scratch_mem)?;
     let g2h = VirtqConsumer::new(g2h_layout, g2h_mem, HostNotifier);
     let h2g = VirtqConsumer::new(h2g_layout, mem, HostNotifier);
 
@@ -120,6 +127,7 @@ impl VirtqSnapshot {
         layout: &SandboxMemoryLayout,
         scratch_mem: &HostSharedMemory,
     ) -> Result<(G2hConsumer, H2gConsumer)> {
+        let g2h_mem = lease_g2h(scratch_mem)?;
         let (g2h_offset, h2g_offset) = ring_offsets(layout);
         let mbx_offset = layout.mbx_scratch_offset();
         let status = MailboxValue::InitComplete.as_bytes();
@@ -129,7 +137,7 @@ impl VirtqSnapshot {
         scratch_mem.copy_from_slice(&self.g2h_ring, g2h_offset)?;
         scratch_mem.copy_from_slice(&self.h2g_ring, h2g_offset)?;
         scratch_mem.copy_from_slice(status, mbx_offset)?;
-        create_consumers(layout, scratch_mem)
+        create_leased_consumers(layout, scratch_mem, g2h_mem)
     }
 }
 

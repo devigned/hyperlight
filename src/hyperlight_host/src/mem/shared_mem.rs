@@ -249,6 +249,8 @@ pub struct HostMapping {
     len: usize,
     #[cfg(target_os = "windows")]
     mapping: WindowsMapping,
+    /// Set while a scratch lease is live. Every handle to this mapping shares it.
+    lease: Arc<AtomicBool>,
 }
 
 /// Windows-side flavors of a [`HostMapping`].
@@ -843,6 +845,7 @@ impl ExclusiveSharedMemory {
                 _reservation: mmap,
                 base: base as *mut u8,
                 len: total_size,
+                lease: Arc::new(AtomicBool::new(false)),
             }),
         })
     }
@@ -942,6 +945,7 @@ impl ExclusiveSharedMemory {
             #[allow(clippy::arc_with_non_send_sync)]
             region: Arc::new(HostMapping {
                 mapping: WindowsMapping::Anonymous { view, file_mapping },
+                lease: Arc::new(AtomicBool::new(false)),
             }),
         })
     }
@@ -1052,7 +1056,6 @@ impl ExclusiveSharedMemory {
         let hshm = HostSharedMemory {
             region: self.region.clone(),
             lock: lock.clone(),
-            lease: Arc::new(AtomicBool::new(false)),
         };
         (
             hshm,
@@ -1343,8 +1346,6 @@ impl SharedMemory for GuestSharedMemory {
 pub struct HostSharedMemory {
     region: Arc<HostMapping>,
     lock: Arc<RwLock<()>>,
-    /// Set while a scratch lease is live. Shared by every clone.
-    lease: Arc<AtomicBool>,
 }
 unsafe impl Send for HostSharedMemory {}
 
@@ -1589,10 +1590,19 @@ impl HostSharedMemory {
 impl HostSharedMemory {
     /// Take the single scratch lease of this mapping and all its clones.
     pub(crate) fn acquire_scratch_lease(&self) -> Result<ScratchLeaseToken> {
-        self.lease
+        self.region
+            .lease
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| SharedMemoryError::ScratchLeaseHeld)?;
-        Ok(ScratchLeaseToken(self.lease.clone()))
+        Ok(ScratchLeaseToken(self.region.lease.clone()))
+    }
+
+    /// Fail if a scratch lease is live. Used before destructive scratch resets.
+    pub(crate) fn ensure_scratch_unleased(&self) -> Result<()> {
+        if self.region.lease.load(Ordering::Acquire) {
+            return Err(SharedMemoryError::ScratchLeaseHeld);
+        }
+        Ok(())
     }
 
     pub(crate) fn zero_in_place(&mut self) -> Result<()> {
@@ -1823,6 +1833,7 @@ impl ReadonlySharedMemory {
             base: reservation.base as *mut u8,
             len: total_size,
             _reservation: reservation,
+            lease: Arc::new(AtomicBool::new(false)),
         }))
     }
 
@@ -1878,6 +1889,7 @@ impl ReadonlySharedMemory {
                 trailing,
                 file_mapping,
             },
+            lease: Arc::new(AtomicBool::new(false)),
         }))
     }
 

@@ -492,7 +492,7 @@ impl Vcpu for MshvVm {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommonFpu, CommonRegisters, MshvVm, VirtualMachine, mmio_write_info};
+    use super::{CommonFpu, CommonRegisters, MshvVm, Vcpu, mmio_write_info};
 
     #[test]
     fn general_registers_round_trip() {

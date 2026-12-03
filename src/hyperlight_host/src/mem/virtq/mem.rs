@@ -434,6 +434,19 @@ mod tests {
     }
 
     #[test]
+    fn rebuilt_handle_shares_the_lease() {
+        let base = scratch_base_gva(SCRATCH_SIZE);
+        let mut scratch = scratch();
+        let _held = EpochScratchLease::new(&scratch, vec![vec![base..base + 16]]).unwrap();
+        let spare = ExclusiveSharedMemory::new(SCRATCH_SIZE).unwrap();
+        let original = scratch
+            .with_exclusivity(|excl| std::mem::replace(excl, spare))
+            .unwrap();
+        let (rebuilt, _) = original.build();
+        assert!(EpochScratchLease::new(&rebuilt, vec![vec![base + 32..base + 48]]).is_err());
+    }
+
+    #[test]
     fn image_access_is_bounded() {
         let mut bytes = [1, 2, 3, 4];
         let mem = ImageMem::new(0x1000, &mut bytes);
