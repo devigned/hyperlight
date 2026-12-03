@@ -20,6 +20,7 @@ pub(crate) struct PartitionConfig {
     pub tsc: u64,
     pub next_cid: u32,
     pub generation: u64,
+    pub root_count: u32,
     pub vcpus: Vec<VcpuConfig>,
 }
 
@@ -62,6 +63,7 @@ impl PartitionConfig {
             || self.num_vcpus as usize != count
             || self.vcpus.len() != count
             || self.next_cid == 0
+            || !(1..=8).contains(&self.root_count)
         {
             return Err(invalid(
                 "invalid partition topology, resume features or call ID",
@@ -79,7 +81,7 @@ impl PartitionConfig {
                     root_pt_index,
                     sregs,
                 } if *id as usize == index
-                    && *root_pt_index == 0
+                    && *root_pt_index < self.root_count
                     && *resume_entry_gva != 0
                     && *resume_entry_gva < 1 << 47
                     && *resume_sp_gva != 0

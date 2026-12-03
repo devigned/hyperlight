@@ -28,7 +28,6 @@ use crate::mem::shared_mem::{HostSharedMemory, SharedMemory as _};
 use crate::metrics::{
     METRIC_GUEST_ERROR, METRIC_GUEST_ERROR_LABEL_CODE, maybe_time_and_emit_guest_call,
 };
-use crate::sandbox::snapshot::SnapshotMemoryBacking;
 use crate::{HyperlightError, Result, log_then_return};
 
 /// The lifecycle state of a [`Sandbox`].
@@ -151,13 +150,29 @@ pub type MultiUseSandbox = Sandbox;
 
 /// Read-only access to live snapshot memory by guest physical address.
 pub struct SnapshotMemoryReader<'a> {
-    memory: &'a SnapshotMemoryBacking<HostSharedMemory>,
+    source: SnapshotReadSource<'a>,
 }
 
-impl SnapshotMemoryReader<'_> {
+enum SnapshotReadSource<'a> {
+    Single(&'a crate::sandbox::snapshot::SnapshotMemoryBacking<HostSharedMemory>),
+    #[cfg(all(test, kvm, target_arch = "x86_64"))]
+    Smp(&'a (dyn Fn(u64, &mut [u8]) -> Result<()> + Sync)),
+}
+
+impl<'a> SnapshotMemoryReader<'a> {
+    #[cfg(all(test, kvm, target_arch = "x86_64"))]
+    pub(crate) fn smp(read: &'a (impl Fn(u64, &mut [u8]) -> Result<()> + Sync)) -> Self {
+        Self {
+            source: SnapshotReadSource::Smp(read),
+        }
+    }
     /// Copy live snapshot bytes at `gpa` into `destination`.
     pub fn read_exact(&self, gpa: u64, destination: &mut [u8]) -> Result<()> {
-        self.memory.read_snapshot_gpa(gpa, destination)
+        match self.source {
+            SnapshotReadSource::Single(memory) => memory.read_snapshot_gpa(gpa, destination),
+            #[cfg(all(test, kvm, target_arch = "x86_64"))]
+            SnapshotReadSource::Smp(read) => read(gpa, destination),
+        }
     }
 }
 
@@ -587,7 +602,7 @@ impl Sandbox {
         // Use the callback if set, otherwise just CR3
         let root_pt_gpas = if let Some(finder) = &self.pt_root_finder {
             let snapshot = SnapshotMemoryReader {
-                memory: &cpu.mem_mgr.shared_mem,
+                source: SnapshotReadSource::Single(&cpu.mem_mgr.shared_mem),
             };
             let roots = cpu
                 .mem_mgr
@@ -4131,6 +4146,13 @@ mod tests {
                 name
             )) if name == "GetStatic"
         ));
+    }
+
+    #[test]
+    #[cfg(not(unshared_snapshot_mem))]
+    fn shared_snapshot_reader_is_send_and_sync() {
+        fn assert_shared<T: Send + Sync>() {}
+        assert_shared::<super::SnapshotMemoryReader<'_>>();
     }
 
     #[test]

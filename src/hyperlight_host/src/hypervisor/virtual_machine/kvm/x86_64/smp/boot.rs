@@ -671,14 +671,28 @@ impl SmpSandbox {
             original.check_resume_registers(sregs)?;
         }
         state.validate(self.cfg.get_num_vcpus() as usize, |id| boundaries[id])?;
-        let image = std::sync::Arc::new(original.with_checkpoint_bytes(&bytes, cfg.scratch_size)?);
+        let image = std::sync::Arc::new(original.with_checkpoint_bytes(
+            &bytes,
+            cfg.scratch_size,
+            state.root_count,
+        )?);
         Ok(ReferenceSnapshot { image, state })
     }
     /// Recreate the fixed-root reference without executing its boot entry.
     /// Only accepts state captured directly from this stopped machine.
     #[cfg(test)]
     pub(super) fn capture_reference(&mut self, size: usize) -> Result<ReferenceSnapshot> {
-        let state = self.captured_cpus()?;
+        self.capture_reference_with_roots(size, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn capture_reference_with_roots(
+        &mut self,
+        size: usize,
+        finder: Option<&crate::sandbox::PtRootFinder>,
+    ) -> Result<ReferenceSnapshot> {
+        use crate::sandbox::snapshot::smp::VcpuConfig;
+        let mut state = self.captured_cpus()?;
         let Machine {
             mut partition,
             host,
@@ -698,10 +712,35 @@ impl SmpSandbox {
                 reason: "scratch reservation does not match",
             });
         }
-        self.image.check_fixed_tables(&host)?;
+        state.root_count = self.image.check_fixed_tables(&host)?;
         // SAFETY: run joins its scoped workers and callbacks before returning.
         // The exclusive sandbox borrow prevents entry until the copy completes.
-        let image = std::sync::Arc::new(unsafe { partition.capture_image(&self.image, size)? });
+        let image = std::sync::Arc::new(unsafe {
+            partition.capture_image(&self.image, size, state.root_count)?
+        });
+        let mut claimed = 1u32;
+        for cpu in &state.vcpus {
+            if let VcpuConfig::OnlineParked { root_pt_index, .. } = cpu {
+                claimed |= 1 << root_pt_index;
+            }
+        }
+        if let Some(finder) = finder {
+            let read = |gpa, dst: &mut [u8]| image.read_checkpoint_gpa(gpa, dst);
+            let reader = crate::sandbox::SnapshotMemoryReader::smp(&read);
+            let VcpuConfig::OnlineParked { sregs, .. } = &state.vcpus[0] else {
+                return Err(new_error!("missing BSP root"));
+            };
+            let roots =
+                host.with_exclusive_contents(|scratch| finder(&reader, scratch, sregs.cr3))??;
+            for root in roots {
+                claimed |= 1 << self.image.root_index(root)?;
+            }
+        }
+        if claimed != (1 << state.root_count) - 1 {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "unaccounted scratch root",
+            });
+        }
         Ok(ReferenceSnapshot { image, state })
     }
 
@@ -754,6 +793,7 @@ impl SmpSandbox {
                 resume_entry_gva,
                 resume_sp_gva,
                 argument,
+                root_pt_index,
                 sregs,
                 ..
             } = cpu
@@ -764,7 +804,7 @@ impl SmpSandbox {
             let (id, resume_entry_gva, resume_sp_gva, argument) =
                 (*id, *resume_entry_gva, *resume_sp_gva, *argument);
             let mut sregs = **sregs;
-            let root = image.layout.get_pt_base_gpa();
+            let root = image.root_gpa(*root_pt_index)?;
             sregs.cr3 = root;
             let regs = kvm_regs {
                 rip: resume_entry_gva,
@@ -1042,6 +1082,7 @@ impl SmpSandbox {
         {
             return Err(invalid("KVM returned no partition clock"));
         }
+        let mut roots = 1u32;
         let mut vcpus = Vec::with_capacity(machine.cpus.len());
         for (index, (fd, _, ap)) in machine.cpus.iter().enumerate() {
             let id = u32::try_from(index)?;
@@ -1093,9 +1134,8 @@ impl SmpSandbox {
             let sregs = fd
                 .get_sregs()
                 .map_err(|e| new_error!("read vCPU {id} special registers: {e}"))?;
-            if sregs.cr3 != self.image.layout.get_pt_base_gpa() {
-                return Err(invalid("vCPU uses a different page-table root"));
-            }
+            let root_pt_index = self.image.root_index(sregs.cr3)?;
+            roots |= 1 << root_pt_index;
             let sregs = (&sregs).into();
             self.image.check_resume_registers(&sregs)?;
             vcpus.push(VcpuConfig::OnlineParked {
@@ -1103,11 +1143,13 @@ impl SmpSandbox {
                 resume_entry_gva: entry,
                 resume_sp_gva: stack,
                 argument,
-                root_pt_index: 0,
+                root_pt_index,
                 sregs: Box::new(sregs),
             });
         }
+        let root_count = u32::BITS - roots.leading_zeros();
         let config = PartitionConfig {
+            root_count,
             guest_features: RESUME_FEATURES,
             num_vcpus: machine.cpus.len() as u32,
             tsc: clock.as_slice()[0].data,

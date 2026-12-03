@@ -48,7 +48,11 @@ The KVM reference tests write a v7 OCI checkpoint to a new directory.
 The host retains the manifest digest returned by capture. Reload requires
 that digest, the original ELF, the same CPU count and matching transport
 geometry. One layer holds the image bytes. The host checks immutable
-ranges against the ELF and rebuilds the fixed page tables and queues.
+ranges against the ELF and rebuilds the page tables and queues. Up to
+eight roots can share the original lower-level mappings. Capture checks
+the BSP root, each online AP root and roots supplied by the root finder.
+Unaccounted scratch pages and changed mappings are rejected. Each online
+CPU receives its own recorded root index when scratch is rebuilt.
 This format is experimental. The public snapshot writer still emits v6.
 
 ### Configuration

@@ -913,7 +913,25 @@ mod tests {
 
         use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
 
-        let (bytes, step) = smp_fixture(&[], &["-DSNAPSHOT_QUEUE_ABI".into()]);
+        let (bytes, step) = smp_fixture(
+            &[],
+            &["-DSNAPSHOT_QUEUE_ABI".into(), "-DDISTINCT_AP_ROOT".into()],
+        );
+        let elf = goblin::elf::Elf::parse(&bytes).unwrap();
+        let base = elf
+            .program_headers
+            .iter()
+            .filter(|p| p.p_type == goblin::elf::program_header::PT_LOAD)
+            .map(|p| p.p_vaddr)
+            .min()
+            .unwrap();
+        let counter_offset = elf
+            .syms
+            .iter()
+            .find(|s| elf.strtab.get_at(s.st_name) == Some("counter"))
+            .unwrap()
+            .st_value
+            - base;
         let callbacks = Arc::new(AtomicUsize::new(0));
         let seen = callbacks.clone();
         let (mut sandbox, registry) = crate::SandboxBuilder::from_bytes(bytes)
@@ -933,7 +951,24 @@ mod tests {
             if generation == 1 {
                 sandbox.publish_test_generation(generation).unwrap();
             } else {
-                let saved = persisted_checkpoint(&mut sandbox, 8 << 20);
+                let counter = sandbox.image().layout.get_guest_code_gpa() as u64 + counter_offset;
+                let finder: crate::sandbox::PtRootFinder = Box::new(move |image, scratch, bsp| {
+                    use hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET;
+                    let mut value = [0; 4];
+                    image.read_exact(counter, &mut value)?;
+                    assert_eq!(u32::from_le_bytes(value), 42);
+                    assert!(image.read_exact(u64::MAX, &mut value).is_err());
+                    let offset = scratch.len() - SCRATCH_TOP_ALLOCATOR_OFFSET as usize;
+                    let end = u64::from_le_bytes(scratch[offset..offset + 8].try_into().unwrap());
+                    Ok(vec![bsp, end - 8192])
+                });
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("checkpoint");
+                let saved = sandbox
+                    .capture_reference_with_roots(8 << 20, Some(&finder))
+                    .unwrap();
+                let pin = saved.save(&path).unwrap();
+                let saved = sandbox.load_reference(&path, pin).unwrap();
                 sandbox.restore_reference(&saved).unwrap();
             }
             let result = sandbox.call(&step, &registry, deadline()).unwrap();
@@ -946,6 +981,16 @@ mod tests {
                 2 + generation as usize * 2
             );
         }
+        assert!(matches!(
+            sandbox.capture_reference(8 << 20),
+            Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "unaccounted scratch root"
+            })
+        ));
+        assert!(matches!(
+            sandbox.call(&step, &registry, deadline()),
+            Err(crate::HyperlightError::UnrecoverableSandbox)
+        ));
     }
     const BULK_TAG: u64 = 0x5a5a_0000_0000_0000;
 

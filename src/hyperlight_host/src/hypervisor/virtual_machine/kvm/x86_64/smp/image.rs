@@ -31,6 +31,8 @@ pub(super) enum Privatization {
 pub(super) struct Image {
     #[cfg(test)]
     pub(super) elf_sha256: [u8; 32],
+    #[cfg(test)]
+    roots: u32,
     template: ReadonlySharedMemory,
     /// Sealed baseline behind `template` under [`Privatization::HostCow`].
     baseline: Option<std::fs::File>,
@@ -99,17 +101,25 @@ impl Image {
     pub(super) fn check_fixed_tables(
         &self,
         host: &crate::mem::shared_mem::HostSharedMemory,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         use hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET;
         let allocator = host
             .read::<u64>(self.layout.get_scratch_size() - SCRATCH_TOP_ALLOCATOR_OFFSET as usize)?;
-        if allocator != self.layout.get_pt_base_gpa() + self.tables.len() as u64 {
-            return Err(crate::HyperlightError::InvalidSmpSnapshot {
-                reason: "guest allocated scratch pages",
-            });
-        }
+        let extra = allocator
+            .checked_sub(self.layout.get_pt_base_gpa() + self.tables.len() as u64)
+            .filter(|n| n.is_multiple_of(PAGE_SIZE as u64) && *n <= 7 * PAGE_SIZE as u64)
+            .ok_or(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "invalid scratch allocator",
+            })?;
+        let roots = 1 + (extra / PAGE_SIZE as u64) as u32;
+        self.table_len(roots)?;
         let mut page = [0; PAGE_SIZE];
-        for (n, original) in self.tables.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
+        let pages = self.tables.as_chunks::<PAGE_SIZE>().0;
+        for (n, original) in pages
+            .iter()
+            .chain(std::iter::repeat_n(&pages[0], roots as usize - 1))
+            .enumerate()
+        {
             host.copy_to_slice(
                 &mut page,
                 self.layout.get_pt_base_scratch_offset() + n * PAGE_SIZE,
@@ -129,7 +139,50 @@ impl Image {
                 }
             }
         }
-        Ok(())
+        Ok(roots)
+    }
+
+    #[cfg(test)]
+    fn table_len(&self, roots: u32) -> Result<usize> {
+        if !(1..=8).contains(&roots) {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "invalid root count",
+            });
+        }
+        let len = self.tables.len() + (roots as usize - 1) * PAGE_SIZE;
+        self.layout.ensure_page_tables_fit(len)?;
+        Ok(len)
+    }
+
+    #[cfg(test)]
+    pub(super) fn root_index(&self, gpa: u64) -> Result<u32> {
+        let base = self.layout.get_pt_base_gpa();
+        if gpa == base {
+            return Ok(0);
+        }
+        gpa.checked_sub(base + self.tables.len() as u64)
+            .filter(|offset| {
+                offset.is_multiple_of(PAGE_SIZE as u64) && *offset < 7 * PAGE_SIZE as u64
+            })
+            .map(|offset| 1 + (offset / PAGE_SIZE as u64) as u32)
+            .ok_or(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "unsupported page-table root",
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn root_gpa(&self, index: u32) -> Result<u64> {
+        if index >= self.roots {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "root index outside rebuilt tables",
+            });
+        }
+        Ok(self.layout.get_pt_base_gpa()
+            + if index == 0 {
+                0
+            } else {
+                self.table_len(index)? as u64
+            })
     }
     pub(super) fn load(
         bytes: Vec<u8>,
@@ -238,6 +291,8 @@ impl Image {
         Ok(Self {
             #[cfg(test)]
             elf_sha256,
+            #[cfg(test)]
+            roots: 1,
             template,
             baseline,
             segments,
@@ -292,6 +347,19 @@ impl Image {
         use hyperlight_common::layout::*;
         let size = scratch.mem_size();
         let arena = self.layout.get_transport_arena();
+        let table_len = self.tables.len();
+        #[cfg(test)]
+        let table_len = {
+            for index in 1..self.roots {
+                scratch.copy_from_slice(
+                    &self.tables[..PAGE_SIZE],
+                    self.layout.get_pt_base_scratch_offset()
+                        + table_len
+                        + (index as usize - 1) * PAGE_SIZE,
+                )?;
+            }
+            self.table_len(self.roots)?
+        };
         for (offset, value) in [
             (SCRATCH_TOP_NUM_VCPUS_OFFSET, arena.num_vcpus() as u64),
             (SCRATCH_TOP_SIZE_OFFSET, size as u64),
@@ -322,7 +390,7 @@ impl Image {
             ),
             (
                 SCRATCH_TOP_ALLOCATOR_OFFSET,
-                self.layout.get_pt_base_gpa() + self.tables.len() as u64,
+                self.layout.get_pt_base_gpa() + table_len as u64,
             ),
             (
                 SCRATCH_TOP_SNAPSHOT_PT_GPA_BASE_OFFSET,
@@ -490,7 +558,37 @@ impl Image {
     }
 
     #[cfg(test)]
-    pub(super) fn with_checkpoint_bytes(&self, bytes: &[u8], size: usize) -> Result<Self> {
+    pub(super) fn read_checkpoint_gpa(&self, gpa: u64, dst: &mut [u8]) -> Result<()> {
+        let invalid = || crate::HyperlightError::InvalidSmpSnapshot {
+            reason: "root finder read outside an image segment",
+        };
+        let start = gpa
+            .checked_sub(self.layout.get_guest_code_gpa() as u64)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(invalid)?;
+        let end = start.checked_add(dst.len()).ok_or_else(invalid)?;
+        if !self
+            .segments
+            .iter()
+            .any(|(r, _)| r.contains(&start) && end <= r.end)
+        {
+            return Err(invalid());
+        }
+        dst.copy_from_slice(
+            self.checkpoint_bytes()
+                .get(start..end)
+                .ok_or_else(invalid)?,
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_checkpoint_bytes(
+        &self,
+        bytes: &[u8],
+        size: usize,
+        roots: u32,
+    ) -> Result<Self> {
         let layout = self.layout.with_scratch_size(size)?;
         let source = self.template.as_slice();
         let invalid = || crate::HyperlightError::InvalidSmpSnapshot {
@@ -520,6 +618,7 @@ impl Image {
         };
         Ok(Self {
             elf_sha256: self.elf_sha256,
+            roots,
             template,
             baseline,
             segments: self.segments.clone(),
@@ -590,7 +689,12 @@ impl Partition {
     ///
     /// All vCPU workers and host callbacks must have joined.
     #[cfg(test)]
-    pub(super) unsafe fn capture_image(&mut self, image: &Image, size: usize) -> Result<Image> {
+    pub(super) unsafe fn capture_image(
+        &mut self,
+        image: &Image,
+        size: usize,
+        roots: u32,
+    ) -> Result<Image> {
         let layout = image.layout.with_scratch_size(size)?;
         if image
             .base
@@ -640,6 +744,7 @@ impl Partition {
         };
         Ok(Image {
             elf_sha256: image.elf_sha256,
+            roots,
             template,
             baseline,
             segments: image.segments.clone(),

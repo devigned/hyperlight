@@ -123,6 +123,25 @@ _hyperlight_bsp_dispatch:
     outl %eax, $108
 
 ap_entry:
+#ifdef DISTINCT_AP_ROOT
+    push %rdi
+    push %rsi
+    mov %cr3, %rsi
+    mov -0x1010, %rax
+    movabs $0xffffffeffffff000, %rdx
+    lea (%rax,%rdx), %rdi
+    add %rdx, %rsi
+    mov $512, %ecx
+    rep movsq
+    lea (%rax,%rdx), %rsi
+    mov $512, %ecx
+    rep movsq
+    add $4096, %rax
+    addq $8192, -0x1010
+    mov %rax, %cr3
+    pop %rsi
+    pop %rdi
+#endif
     mov %rdi, %r12
     rdtscp
     cmp %r12d, %ecx
@@ -155,6 +174,12 @@ ap_entry:
 .global _hyperlight_ap_resume
 _hyperlight_ap_resume:
     mov %cr3, %rax
+#ifdef DISTINCT_AP_ROOT
+    mov -0x1010, %rcx
+    sub $4096, %rcx
+    cmp %rcx, %rax
+    jne bad_boot
+#endif
     mov %rax, %cr3
 #ifdef SNAPSHOT_QUEUE_ABI
     push %rdi
