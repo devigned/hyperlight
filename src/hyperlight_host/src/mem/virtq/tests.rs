@@ -296,3 +296,33 @@ fn leased_restore_fails_before_writing() {
     case.scratch.copy_to_slice(&mut after, g2h_offset).unwrap();
     assert_eq!(before, after);
 }
+
+/// A reservation blocks other leases before any consumer exists and is
+/// released when dropped or when a restore rejects it.
+#[test]
+fn reservation_covers_restore_and_releases() {
+    let layout = memory_layout();
+    let captured = VirtqSnapshot::bootstrap(&layout).unwrap();
+    let case = TestCase::new();
+    let other = host_scratch();
+
+    let token = case.scratch.acquire_scratch_lease().unwrap();
+    assert!(case.scratch.clone().acquire_scratch_lease().is_err());
+
+    // A token for another mapping is rejected before any write.
+    let (g2h_offset, _) = ring_offsets(&layout);
+    let mut before = vec![0; layout.get_g2h_queue_dims().ring_len()];
+    other.copy_to_slice(&mut before, g2h_offset).unwrap();
+    assert!(captured.restore_with(&layout, &other, token).is_err());
+    let mut after = vec![0; before.len()];
+    other.copy_to_slice(&mut after, g2h_offset).unwrap();
+    assert_eq!(before, after);
+    assert!(case.scratch.acquire_scratch_lease().is_ok());
+
+    // A matching token moves into the consumers and holds until they drop.
+    let token = other.acquire_scratch_lease().unwrap();
+    let consumers = captured.restore_with(&layout, &other, token).unwrap();
+    assert!(other.acquire_scratch_lease().is_err());
+    drop(consumers);
+    assert!(other.acquire_scratch_lease().is_ok());
+}

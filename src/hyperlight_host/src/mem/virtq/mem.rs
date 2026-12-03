@@ -112,8 +112,21 @@ impl EpochScratchLease {
     /// Lease per-vCPU sets of guest virtual address ranges of `scratch`.
     ///
     /// Fails if a range is empty, leaves scratch, or overlaps another, or if
-    /// the scratch is already leased.
+    /// the scratch is already leased. A failed lease releases its reservation.
+    #[cfg(test)]
     pub(crate) fn new(scratch: &HostSharedMemory, windows: Vec<Vec<Range<u64>>>) -> Result<Self> {
+        Self::with_token(scratch, windows, scratch.acquire_scratch_lease()?)
+    }
+
+    /// Like [`new`](Self::new), taking over a reservation already held on `scratch`.
+    pub(crate) fn with_token(
+        scratch: &HostSharedMemory,
+        windows: Vec<Vec<Range<u64>>>,
+        token: ScratchLeaseToken,
+    ) -> Result<Self> {
+        if !token.guards(scratch) {
+            return Err(new_error!("lease token belongs to another mapping"));
+        }
         let mem = HostMemOps::new(scratch);
         let scratch_end = mem
             .scratch_base_gva
@@ -129,7 +142,7 @@ impl EpochScratchLease {
         if all.windows(2).any(|p| p[0].end > p[1].start) {
             return Err(new_error!("lease windows overlap"));
         }
-        let token = Arc::new(scratch.acquire_scratch_lease()?);
+        let token = Arc::new(token);
         let issued = vec![false; windows.len()];
         let windows = windows.into_iter().map(Arc::from).collect();
         Ok(Self {

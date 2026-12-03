@@ -13,6 +13,7 @@ use hyperlight_common::vmem::{BasicMapping, MappingKind};
 use tracing::{Span, instrument};
 
 use super::layout::SandboxMemoryLayout;
+use super::shared_mem::ScratchLeaseToken;
 #[cfg(kvm)]
 use super::shared_mem::SharedMemoryError;
 use super::shared_mem::{ExclusiveSharedMemory, GuestSharedMemory, HostSharedMemory, SharedMemory};
@@ -752,11 +753,16 @@ impl SandboxMemoryManager<HostSharedMemory> {
     /// The consumers begin at cursor zero and observe descriptors published
     /// during the first guest entry.
     fn create_virtq_consumers(&mut self) -> Result<()> {
+        let token = self.scratch_mem.acquire_scratch_lease()?;
+        self.create_virtq_consumers_with(token)
+    }
+
+    fn create_virtq_consumers_with(&mut self, token: ScratchLeaseToken) -> Result<()> {
         if self.has_g2h_consumer() || self.h2g_consumer.is_some() {
             return Err(new_error!("virtqueue consumers already exist"));
         }
 
-        let (g2h, h2g) = virtq::create_consumers(&self.layout, &self.scratch_mem)?;
+        let (g2h, h2g) = virtq::create_consumers_with(&self.layout, &self.scratch_mem, token)?;
         self.transport_mut(0)?.g2h_consumer = Some(g2h);
         self.h2g_consumer = Some(h2g);
         Ok(())
@@ -764,11 +770,21 @@ impl SandboxMemoryManager<HostSharedMemory> {
 
     /// Restore admitted ring images into this scratch mapping.
     pub(crate) fn restore_virtq(&mut self, snapshot: &VirtqSnapshot) -> Result<()> {
+        let token = self.scratch_mem.acquire_scratch_lease()?;
+        self.restore_virtq_with(snapshot, token)
+    }
+
+    /// Restore under a scratch reservation held since before the reset writes.
+    fn restore_virtq_with(
+        &mut self,
+        snapshot: &VirtqSnapshot,
+        token: ScratchLeaseToken,
+    ) -> Result<()> {
         if self.has_g2h_consumer() || self.h2g_consumer.is_some() {
             return Err(new_error!("virtqueue consumers are already attached"));
         }
 
-        let (g2h, h2g) = snapshot.restore(&self.layout, &self.scratch_mem)?;
+        let (g2h, h2g) = snapshot.restore_with(&self.layout, &self.scratch_mem, token)?;
         self.transport_mut(0)?.g2h_consumer = Some(g2h);
         self.h2g_consumer = Some(h2g);
         Ok(())
@@ -1008,13 +1024,15 @@ impl SandboxMemoryManager<HostSharedMemory> {
         let used_scratch_end = self.used_scratch_end_gpa()?;
         self.transport_mut(0)?.g2h_consumer = None;
         self.h2g_consumer = None;
-        self.scratch_mem.ensure_scratch_unleased()?;
+        // Held until the new consumers take it, so no other handle can lease
+        // scratch between the destructive writes and the ring restore.
+        let token = self.scratch_mem.acquire_scratch_lease()?;
         let gsnapshot = self.replace_snapshot_memory(snapshot)?;
 
         self.apply_snapshot_metadata(snapshot);
         self.update_snapshot_scratch_bookkeeping()?;
         self.zero_freed_scratch(used_scratch_end)?;
-        self.restore_virtq(virtq)?;
+        self.restore_virtq_with(virtq, token)?;
 
         Ok((gsnapshot, None))
     }
@@ -1072,7 +1090,9 @@ impl SandboxMemoryManager<HostSharedMemory> {
 
         self.transport_mut(0)?.g2h_consumer = None;
         self.h2g_consumer = None;
-        self.scratch_mem.ensure_scratch_unleased()?;
+        // Held until the new consumers take it. A replacement mapping is
+        // fresh, so its reservation is taken when it is installed.
+        let mut token = self.scratch_mem.acquire_scratch_lease()?;
 
         let gsnapshot = self.replace_snapshot_memory(snapshot)?;
         let size = snapshot.layout().get_scratch_size();
@@ -1105,19 +1125,20 @@ impl SandboxMemoryManager<HostSharedMemory> {
                 let (host, guest) = memory.build();
                 // The VM holds the old scratch allocation until it is unmapped.
                 self.scratch_mem = host;
+                token = self.scratch_mem.acquire_scratch_lease()?;
                 Some(guest)
             }
         };
         self.apply_snapshot_metadata(snapshot);
         self.update_scratch_bookkeeping()?;
         if let Some(virtq) = virtq {
-            self.restore_virtq(virtq)?;
+            self.restore_virtq_with(virtq, token)?;
         } else if matches!(snapshot.next_action(), NextAction::Initialise(_)) {
             self.scratch_mem.copy_from_slice(
                 MailboxValue::InitPending.as_bytes(),
                 self.layout.mbx_scratch_offset(),
             )?;
-            self.create_virtq_consumers()?;
+            self.create_virtq_consumers_with(token)?;
         }
         Ok((gsnapshot, gscratch))
     }

@@ -26,7 +26,7 @@ use hyperlight_common::virtq::{
 use mem::{EpochScratchLease, HostMemOps, ImageMem, SubSliceMemOps};
 
 use super::layout::SandboxMemoryLayout;
-use super::shared_mem::{HostSharedMemory, SharedMemory};
+use super::shared_mem::{HostSharedMemory, ScratchLeaseToken, SharedMemory};
 use crate::{Result, new_error};
 
 /// Host-side G2H virtqueue consumer.
@@ -49,18 +49,21 @@ impl Notifier for HostNotifier {
 ///
 /// Rings must be uninitialized or contain a validated canonical image.
 /// Their contents are not inspected here.
+#[cfg(test)]
 pub(crate) fn create_consumers(
     layout: &SandboxMemoryLayout,
     scratch_mem: &HostSharedMemory,
 ) -> Result<(G2hConsumer, H2gConsumer)> {
-    create_leased_consumers(layout, scratch_mem, lease_g2h(scratch_mem)?)
+    create_consumers_with(layout, scratch_mem, scratch_mem.acquire_scratch_lease()?)
 }
 
-fn create_leased_consumers(
+/// Bind both host consumers under a reservation the caller already holds.
+pub(crate) fn create_consumers_with(
     layout: &SandboxMemoryLayout,
     scratch_mem: &HostSharedMemory,
-    g2h_mem: SubSliceMemOps,
+    token: ScratchLeaseToken,
 ) -> Result<(G2hConsumer, H2gConsumer)> {
+    let g2h_mem = lease_g2h(scratch_mem, token)?;
     let (g2h_layout, h2g_layout) = ring_layouts(layout)?;
     let mem = HostMemOps::new(scratch_mem);
 
@@ -76,10 +79,10 @@ fn create_leased_consumers(
 /// vCPU's window is the whole of scratch. Narrower per-vCPU windows need the
 /// multi-vCPU payload rules. The lease lives as long as the accessor and its
 /// clones.
-fn lease_g2h(scratch_mem: &HostSharedMemory) -> Result<SubSliceMemOps> {
+fn lease_g2h(scratch_mem: &HostSharedMemory, token: ScratchLeaseToken) -> Result<SubSliceMemOps> {
     let base = hyperlight_common::layout::scratch_base_gva(scratch_mem.mem_size());
     let window = base..base + scratch_mem.mem_size() as u64;
-    EpochScratchLease::new(scratch_mem, vec![vec![window]])?.for_vcpu(0)
+    EpochScratchLease::with_token(scratch_mem, vec![vec![window]], token)?.for_vcpu(0)
 }
 
 /// Bootstrap ring images cached outside ordinary snapshot pages.
@@ -122,12 +125,28 @@ impl VirtqSnapshot {
     }
 
     /// Restore these rings using the owning snapshot's transport layout.
+    #[cfg(test)]
     pub(crate) fn restore(
         &self,
         layout: &SandboxMemoryLayout,
         scratch_mem: &HostSharedMemory,
     ) -> Result<(G2hConsumer, H2gConsumer)> {
-        let g2h_mem = lease_g2h(scratch_mem)?;
+        self.restore_with(layout, scratch_mem, scratch_mem.acquire_scratch_lease()?)
+    }
+
+    /// Restore under a reservation the caller already holds.
+    ///
+    /// The reservation moves into the new consumers. Nothing is written if it
+    /// does not guard `scratch_mem`.
+    pub(crate) fn restore_with(
+        &self,
+        layout: &SandboxMemoryLayout,
+        scratch_mem: &HostSharedMemory,
+        token: ScratchLeaseToken,
+    ) -> Result<(G2hConsumer, H2gConsumer)> {
+        if !token.guards(scratch_mem) {
+            return Err(new_error!("lease token belongs to another mapping"));
+        }
         let (g2h_offset, h2g_offset) = ring_offsets(layout);
         let mbx_offset = layout.mbx_scratch_offset();
         let status = MailboxValue::InitComplete.as_bytes();
@@ -137,7 +156,7 @@ impl VirtqSnapshot {
         scratch_mem.copy_from_slice(&self.g2h_ring, g2h_offset)?;
         scratch_mem.copy_from_slice(&self.h2g_ring, h2g_offset)?;
         scratch_mem.copy_from_slice(status, mbx_offset)?;
-        create_leased_consumers(layout, scratch_mem, g2h_mem)
+        create_consumers_with(layout, scratch_mem, token)
     }
 }
 

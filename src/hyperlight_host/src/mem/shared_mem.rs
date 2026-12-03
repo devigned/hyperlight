@@ -1353,6 +1353,13 @@ unsafe impl Send for HostSharedMemory {}
 #[derive(Debug)]
 pub(crate) struct ScratchLeaseToken(Arc<AtomicBool>);
 
+impl ScratchLeaseToken {
+    /// Whether this token reserves the scratch of `mem`.
+    pub(crate) fn guards(&self, mem: &HostSharedMemory) -> bool {
+        Arc::ptr_eq(&self.0, &mem.region.lease)
+    }
+}
+
 impl Drop for ScratchLeaseToken {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
@@ -1595,14 +1602,6 @@ impl HostSharedMemory {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| SharedMemoryError::ScratchLeaseHeld)?;
         Ok(ScratchLeaseToken(self.region.lease.clone()))
-    }
-
-    /// Fail if a scratch lease is live. Used before destructive scratch resets.
-    pub(crate) fn ensure_scratch_unleased(&self) -> Result<()> {
-        if self.region.lease.load(Ordering::Acquire) {
-            return Err(SharedMemoryError::ScratchLeaseHeld);
-        }
-        Ok(())
     }
 
     pub(crate) fn zero_in_place(&mut self) -> Result<()> {
