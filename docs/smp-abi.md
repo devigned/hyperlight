@@ -77,10 +77,18 @@ a registered callback or guest log delivery. Cancellation prevents a
 callback from starting a new reply copy. Public sandbox construction
 still rejects SMP.
 
+The private Linux x86-64 KVM reference boots an SMP ELF with 2 to 8
+vCPUs. Each boot shares the template's read-only pages and copies its
+writable pages before entry. The interrupt handle belongs to the sandbox.
+A kill during setup or execution applies only to that boot. A fresh boot
+does not preserve registers, writable pages, or host-to-guest calls.
+
 ### Actions and MMIO
 
-`VmAction` 110 (`StartVcpu`), 111 (`SendIpi`) and 112 (`ParkVcpu`) are
-reserved. Backends do not handle them; they fail as unknown ports.
+In the KVM reference, BSP port 110 starts an AP from its start block.
+Port 111 sends a physical xAPIC interrupt to one CPU or an online mask.
+AP port 112 parks until a wake or a relative deadline. The host retires
+the I/O before setting the AP's fixed resume address.
 Port 112 is 0x70, the CMOS index port. A single-vCPU KVM guest's OUT
 to that port follows the ordinary unhandled-port path. Do not treat it
 as an AP park outside an admitted SMP epoch.

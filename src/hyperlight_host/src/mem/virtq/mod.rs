@@ -138,10 +138,20 @@ pub(crate) fn bind_smp_queues(
         layout.get_h2g_queue_dims(),
     )?;
 
-    let windows = SubSliceMemOps::partition(scratch, token, windows)?;
+    let start = arena
+        .start_block_addr(0)
+        .ok_or_else(|| new_error!("missing SMP start block"))?;
+    let end = arena
+        .ipi_control_addr(n - 1)
+        .and_then(|addr| {
+            addr.checked_add(size_of::<hyperlight_common::layout::VcpuIpiControl>() as u64)
+        })
+        .ok_or_else(|| new_error!("missing SMP IPI control"))?;
+    windows.push(gva(start)?..gva(end)?);
+    let mut windows = SubSliceMemOps::partition(scratch, token, windows)?;
     let run_window = windows
-        .first()
-        .ok_or_else(|| new_error!("missing BSP window"))?
+        .pop()
+        .ok_or_else(|| new_error!("missing control window"))?
         .host_window();
     let mut windows = windows.into_iter();
     let mut queues = Vec::with_capacity(n + 1);

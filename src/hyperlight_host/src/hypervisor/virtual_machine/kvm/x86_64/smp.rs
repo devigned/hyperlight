@@ -14,13 +14,21 @@ use crate::hypervisor::epoch::{Epoch, Worker};
 use crate::mem::shared_mem::{HostSharedMemory, SharedMemory};
 use crate::{Result, new_error};
 
+#[cfg_attr(not(test), allow(dead_code))]
+mod boot;
+#[cfg_attr(not(test), allow(dead_code))]
+mod image;
+pub(crate) use boot::SmpSandbox;
+
 // Only the hardware fixture constructs this backend until SMP boot is available.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct Partition {
     vm: VmFd,
+    image: Option<image::Backing>,
+    scratch_gpa: u64,
     scratch: HostSharedMemory,
     count: usize,
-    kicks: Kicks,
+    kicks: std::sync::Arc<Kicks>,
     epoch: std::sync::Arc<Epoch>,
 }
 
@@ -62,6 +70,30 @@ impl Drop for Registered<'_> {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl Partition {
+    fn send_ipi(vm: &VmFd, epoch: &Epoch, count: usize, payload: u32) -> Result<()> {
+        let target = payload & 0xffff;
+        let vector = payload >> 16;
+        if target >= count as u32 || !(32..=255).contains(&vector) {
+            return Err(new_error!(
+                "invalid physical IPI target {target} or vector {vector}"
+            ));
+        }
+        let delivered = vm
+            .signal_msi(kvm_bindings::kvm_msi {
+                address_lo: hyperlight_common::layout::XAPIC_BASE_GPA as u32 | (target << 12),
+                data: vector,
+                ..Default::default()
+            })
+            .map_err(|e| new_error!("inject physical IPI: {e}"))?;
+        if delivered == 0 {
+            return Err(new_error!("KVM blocked physical IPI"));
+        }
+        if target != 0 {
+            epoch.wake(target as usize)?;
+        }
+        Ok(())
+    }
+
     fn cancel(&self, deadline: std::time::Instant) -> Result<()> {
         self.epoch
             .cancel_runs(deadline, |mask| self.kicks.send(mask))
@@ -88,6 +120,8 @@ impl Partition {
             (Cap::MpState, "MP_STATE"),
             (Cap::ImmediateExit, "IMMEDIATE_EXIT"),
             (Cap::UserMemory, "USER_MEMORY"),
+            (Cap::ReadonlyMem, "READONLY_MEM"),
+            (Cap::X86MsrFilter, "X86_MSR_FILTER"),
         ] {
             if !kvm.check_extension(cap) {
                 return Err(new_error!("missing KVM capability {name}"));
@@ -99,6 +133,19 @@ impl Partition {
             ..Default::default()
         })
         .map_err(|e| new_error!("enable split irqchip: {e}"))?;
+        if !config.get_guest_msrs().is_empty() {
+            return Err(new_error!("SMP boot does not support custom guest MSRs"));
+        }
+        vm.set_msr_filter(
+            kvm_ioctls::MsrFilterDefaultAction::DENY,
+            &[kvm_ioctls::MsrFilterRange {
+                flags: kvm_ioctls::MsrFilterRangeFlags::READ,
+                base: crate::hypervisor::regs::MSR_TSC_AUX,
+                msr_count: 1,
+                bitmap: &[1],
+            }],
+        )
+        .map_err(|e| new_error!("configure SMP MSR filter: {e}"))?;
         // Reserve Intel's real-mode TSS and identity page outside the fixture slot.
         vm.set_tss_address(0xfffb_d000)
             .map_err(|e| new_error!("set TSS address: {e}"))?;
@@ -120,12 +167,14 @@ impl Partition {
         Ok(Self {
             epoch,
             vm,
+            image: None,
+            scratch_gpa: gpa,
             scratch,
             count,
-            kicks: Kicks {
+            kicks: std::sync::Arc::new(Kicks {
                 signal: libc::SIGRTMIN() + i32::from(config.get_interrupt_vcpu_sigrtmin_offset()),
                 targets: (0..count).map(|_| Mutex::new(None)).collect(),
-            },
+            }),
         })
     }
 
@@ -162,6 +211,116 @@ struct Cpu<'a> {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl Cpu<'_> {
+    fn boot_long_mode(
+        &mut self,
+        kvm: &Kvm,
+        root: u64,
+        regs: kvm_bindings::kvm_regs,
+        gs_base: u64,
+    ) -> Result<()> {
+        use kvm_bindings::{
+            CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, Msrs, kvm_cpuid_entry2, kvm_msr_entry,
+        };
+        let id = u32::from(self.id);
+        let count = self.kicks.targets.len() as u32;
+        let base =
+            super::KvmVm::guest_cpuid(kvm).map_err(|e| new_error!("get guest CPUID: {e}"))?;
+        let max_leaf = base
+            .as_slice()
+            .iter()
+            .find(|e| e.function == 0)
+            .ok_or_else(|| new_error!("missing basic CPUID leaf"))?
+            .eax;
+        let mut entries = base.as_slice().to_vec();
+        entries.retain(|e| !matches!(e.function, 0xb | 0x1f));
+        for e in &mut entries {
+            match e.function {
+                1 => {
+                    e.ebx = (e.ebx & 0xffff) | (count << 16) | (id << 24);
+                    e.edx |= 1 << 28;
+                }
+                0x8000_0008 => {
+                    e.ecx =
+                        (e.ecx & !0xf0ff) | (count - 1) | (count.next_power_of_two().ilog2() << 12)
+                }
+                0x8000_001e => {
+                    e.eax = id;
+                    e.ebx = id;
+                    e.ecx = 0;
+                }
+                _ => {}
+            }
+        }
+        for function in [0xb, 0x1f].into_iter().filter(|v| *v <= max_leaf) {
+            for (index, shift, n, ty) in [
+                (0, 0, 1, 1),
+                (1, count.next_power_of_two().ilog2(), count, 2),
+                (2, 0, 0, 0),
+            ] {
+                entries.push(kvm_cpuid_entry2 {
+                    function,
+                    index,
+                    flags: KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+                    eax: shift,
+                    ebx: n,
+                    ecx: index | (ty << 8),
+                    edx: id,
+                    ..Default::default()
+                });
+            }
+        }
+        self.fd
+            .set_cpuid2(
+                &CpuId::from_entries(&entries).map_err(|e| new_error!("build SMP CPUID: {e}"))?,
+            )
+            .map_err(|e| new_error!("set SMP CPUID: {e}"))?;
+        let mut sregs =
+            crate::hypervisor::regs::CommonSpecialRegisters::standard_64bit_defaults(root);
+        sregs.apic_base =
+            hyperlight_common::layout::XAPIC_BASE_GPA | if id == 0 { 0x900 } else { 0x800 };
+        sregs.gs.base = gs_base;
+        self.fd
+            .set_sregs(&(&sregs).into())
+            .map_err(|e| new_error!("set SMP special registers: {e}"))?;
+        let mut lapic = self
+            .fd
+            .get_lapic()
+            .map_err(|e| new_error!("read LAPIC: {e}"))?;
+        for (reg, value) in [
+            (0x80, 0u32),
+            (0xf0, 0x1ff),
+            (0x320, 1 << 16),
+            (0x330, 1 << 16),
+            (0x340, 1 << 16),
+            (0x350, 1 << 16),
+            (0x360, 1 << 16),
+            (0x370, 1 << 16),
+        ] {
+            lapic.regs[reg..reg + 4].copy_from_slice(&value.to_le_bytes().map(|b| b as i8));
+        }
+        self.fd
+            .set_lapic(&lapic)
+            .map_err(|e| new_error!("install LAPIC: {e}"))?;
+        let msrs = Msrs::from_entries(&[kvm_msr_entry {
+            index: crate::hypervisor::regs::MSR_TSC_AUX,
+            data: id.into(),
+            ..Default::default()
+        }])
+        .map_err(|e| new_error!("build TSC_AUX: {e}"))?;
+        if self
+            .fd
+            .set_msrs(&msrs)
+            .map_err(|e| new_error!("set TSC_AUX: {e}"))?
+            != 1
+        {
+            return Err(new_error!("KVM did not set TSC_AUX for vCPU {id}"));
+        }
+        self.fd
+            .set_regs(&regs)
+            .map_err(|e| new_error!("set SMP registers: {e}"))?;
+        self.runnable()
+    }
+
     /// Retry an interrupted entry through the admission gate. Never replay a
     /// queue transaction: acquire the copy permit before advancing any cursor.
     fn run_notification(
@@ -246,6 +405,153 @@ mod tests {
     use super::*;
     use crate::hypervisor::epoch::ParkExit;
     use crate::mem::shared_mem::ExclusiveSharedMemory;
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn parallel_elf_boot() {
+        use std::time::{Duration, Instant};
+
+        use hyperlight_common::flatbuffer_wrappers::function_call::{
+            FunctionCall, FunctionCallType,
+        };
+        use hyperlight_common::flatbuffer_wrappers::function_types::{
+            FunctionCallResult, ParameterValue, ReturnType, ReturnValue,
+        };
+        use hyperlight_common::transport::{EncodedMessage, ExternalValues, MsgKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boot");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/smp_guest");
+        let mut buf = Vec::new();
+        let mut ext = ExternalValues::new();
+        let call = FunctionCall::new(
+            "echo".into(),
+            Some(vec![ParameterValue::UInt(7)]),
+            FunctionCallType::Host,
+            ReturnType::UInt,
+        );
+        let ctrl = call.encode(&mut buf, &mut ext).unwrap();
+        let request = EncodedMessage::new(MsgKind::Request, 1, ctrl, ext).unwrap();
+        std::fs::write(
+            dir.path().join("request.bin"),
+            request.chunks().flatten().copied().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let result = FunctionCallResult::new(Ok(ReturnValue::UInt(17)));
+        let mut ext = ExternalValues::new();
+        let ctrl = result.encode(&mut buf, &mut ext).unwrap();
+        let response = EncodedMessage::new(MsgKind::Response, 1, ctrl, ext).unwrap();
+        std::fs::write(
+            dir.path().join("reply.bin"),
+            response.chunks().flatten().copied().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let cc = std::process::Command::new("cc")
+            .current_dir(dir.path())
+            .args([
+                "-O2",
+                "-ffreestanding",
+                "-fno-pie",
+                "-fno-stack-protector",
+                "-mno-red-zone",
+                "-nostdlib",
+                "-static",
+                "-no-pie",
+                "-Wl,--build-id=none",
+                "-o",
+            ])
+            .arg(&path)
+            .arg(source.join("boot.S"))
+            .arg(source.join("queues.c"))
+            .output()
+            .unwrap();
+        assert!(
+            cc.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let bytes = std::fs::read(path).unwrap();
+        {
+            use goblin::elf::program_header::PT_LOAD;
+            let elf = goblin::elf::Elf::parse(&bytes).unwrap();
+            let rw = elf
+                .program_headers
+                .iter()
+                .find(|p| p.p_type == PT_LOAD && p.is_write())
+                .unwrap();
+            let stack = (rw.p_vaddr + rw.p_memsz) & !15;
+            let valid = [elf.entry, elf.entry, stack, rw.p_vaddr, 0, 0, 0, 0];
+            let mut cfg = crate::sandbox::SandboxConfiguration::default();
+            cfg.set_num_vcpus(2).unwrap();
+            cfg.set_scratch_size(4 << 20);
+            let image = image::Image::load(bytes.clone(), cfg).unwrap();
+            assert!(image.ap_registers(1, valid).is_ok());
+            for index in 0..4 {
+                let mut block = valid;
+                block[index] = 1 << 48;
+                assert!(image.ap_registers(1, block).is_err());
+            }
+        }
+        for count in 2..=8 {
+            use std::sync::{Arc, OnceLock};
+            let handle_cell =
+                Arc::new(OnceLock::<Arc<dyn crate::hypervisor::InterruptHandle>>::new());
+            let callback_handle = handle_cell.clone();
+            let arrived = Arc::new((
+                std::sync::Mutex::new((0u32, false)),
+                std::sync::Condvar::new(),
+            ));
+            let callbacks = arrived.clone();
+            let mut funcs = crate::HostFunctions::empty();
+            funcs
+                .register_concurrent_host_function("echo", move |value: u32| {
+                    let mut n = callbacks.0.lock().unwrap();
+                    n.0 += 1;
+                    if n.1 && n.0 == count {
+                        let killer = callback_handle.get().unwrap();
+                        assert!(killer.kill());
+                        assert!(!killer.dropped());
+                    }
+                    callbacks.1.notify_all();
+                    let (n, _) = callbacks
+                        .1
+                        .wait_timeout_while(n, Duration::from_secs(2), |n| n.0 < count)
+                        .unwrap();
+                    assert_eq!(n.0, count);
+                    Ok(value + 10)
+                })
+                .unwrap();
+            let mut sandbox = crate::SandboxBuilder::from_bytes(bytes.clone())
+                .num_vcpus(count)
+                .unwrap()
+                .scratch_size(4 << 20)
+                .host_functions(funcs)
+                .build_smp_reference()
+                .unwrap();
+            let handle = sandbox.interrupt_handle();
+            handle_cell.set(handle.clone()).unwrap();
+            for attempt in 0..if count == 2 { 3 } else { 2 } {
+                let cancel = count == 2 && attempt == 1;
+                *arrived.0.lock().unwrap() = (0, cancel);
+                assert!(!handle.kill());
+                let result = sandbox.boot(Instant::now() + Duration::from_secs(5));
+                assert!(!handle.dropped());
+                if cancel {
+                    assert!(matches!(
+                        result,
+                        Err(crate::HyperlightError::ExecutionCanceledByHost())
+                    ));
+                    continue;
+                }
+                let regs = result.unwrap();
+                assert_eq!(regs.rbx, u64::from(40 + count));
+                assert_eq!(regs.rcx, u64::from(count - 1));
+            }
+            drop(sandbox);
+            assert!(handle.dropped());
+            assert!(!handle.kill());
+        }
+    }
 
     #[test]
     #[ignore = "requires Linux x86-64 KVM with split irqchip"]
@@ -483,7 +789,7 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::yield_now();
             }
-            partition.cancel(deadline).unwrap();
+            boot::with_interrupt(&partition, |handle| assert!(handle.kill()));
             assert!(host.acquire_scratch_lease().is_err());
             release.send(()).unwrap();
         });

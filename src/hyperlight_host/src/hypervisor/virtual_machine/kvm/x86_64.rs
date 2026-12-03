@@ -4,7 +4,6 @@
 use std::sync::{Arc, LazyLock};
 
 mod smp;
-
 use hyperlight_common::outb::VmAction;
 #[cfg(gdb)]
 use kvm_bindings::kvm_guest_debug;
@@ -16,6 +15,7 @@ use kvm_ioctls::Cap::UserMemory;
 use kvm_ioctls::{
     Cap, Kvm, MsrFilterDefaultAction, MsrFilterRange, MsrFilterRangeFlags, VcpuExit, VcpuFd, VmFd,
 };
+pub(crate) use smp::SmpSandbox;
 use tracing::{Span, instrument};
 #[cfg(feature = "trace_guest")]
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -241,7 +241,24 @@ impl KvmVm {
             .create_vcpu(0)
             .map_err(|e| CreateVmError::CreateVcpuFd(e.into()))?;
 
-        // Configure the guest CPUID for Hyperlight's supported CPU model.
+        let kvm_cpuid = Self::guest_cpuid(hv)?;
+        vcpu_fd
+            .set_cpuid2(&kvm_cpuid)
+            .map_err(|e| CreateVmError::InitializeVm(e.into()))?;
+
+        Ok(Self {
+            partition: Arc::new(KvmPartition { vm_fd }),
+            vcpu_fd,
+            #[cfg(feature = "hw-interrupts")]
+            timer_irq_eventfd,
+            #[cfg(feature = "hw-interrupts")]
+            timer: None,
+            #[cfg(gdb)]
+            debug_regs: kvm_guest_debug::default(),
+        })
+    }
+
+    fn guest_cpuid(hv: &Kvm) -> std::result::Result<kvm_bindings::CpuId, CreateVmError> {
         let mut kvm_cpuid = hv
             .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
             .map_err(|e| CreateVmError::InitializeVm(e.into()))?;
@@ -276,20 +293,7 @@ impl KvmVm {
                 _ => {}
             }
         }
-        vcpu_fd
-            .set_cpuid2(&kvm_cpuid)
-            .map_err(|e| CreateVmError::InitializeVm(e.into()))?;
-
-        Ok(Self {
-            partition: Arc::new(KvmPartition { vm_fd }),
-            vcpu_fd,
-            #[cfg(feature = "hw-interrupts")]
-            timer_irq_eventfd,
-            #[cfg(feature = "hw-interrupts")]
-            timer: None,
-            #[cfg(gdb)]
-            debug_regs: kvm_guest_debug::default(),
-        })
+        Ok(kvm_cpuid)
     }
 
     /// Run the vCPU loop with hardware interrupt support.

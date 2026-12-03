@@ -154,6 +154,48 @@ impl framehop::ModuleSectionInfo<Vec<u8>> for &UnwindInfo {
 }
 
 impl ElfInfo {
+    /// Page ranges relative to the loaded image. SMP memslots cannot give
+    /// two segments different permissions on the same physical page.
+    #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+    pub(crate) fn smp_segments(
+        &self,
+    ) -> Result<
+        Vec<(
+            std::ops::Range<usize>,
+            hyperlight_common::vmem::BasicMapping,
+        )>,
+    > {
+        use goblin::elf64::program_header::{PF_R, PF_W};
+        use hyperlight_common::vmem::{BasicMapping, PAGE_SIZE};
+
+        if !self.base_va.is_multiple_of(PAGE_SIZE as u64) {
+            return Err(new_error!("SMP ELF base is not page aligned"));
+        }
+        let mut segments = Vec::new();
+        for ph in self
+            .phdrs
+            .iter()
+            .filter(|p| p.p_type == PT_LOAD && p.p_memsz != 0)
+        {
+            let start = usize::try_from(ph.p_vaddr - self.base_va)?;
+            let end = (start + usize::try_from(ph.p_memsz)?).next_multiple_of(PAGE_SIZE);
+            let flags = BasicMapping {
+                readable: ph.p_flags & PF_R != 0,
+                writable: ph.p_flags & PF_W != 0,
+                executable: ph.p_flags & PF_X != 0,
+            };
+            if !flags.readable || (flags.writable && flags.executable) {
+                return Err(new_error!("unsupported SMP ELF load permissions"));
+            }
+            segments.push((start - start % PAGE_SIZE..end, flags));
+        }
+        segments.sort_unstable_by_key(|(r, _)| r.start);
+        if segments.windows(2).any(|p| p[0].0.end > p[1].0.start) {
+            return Err(new_error!("SMP ELF load segments share a page"));
+        }
+        Ok(segments)
+    }
+
     pub(crate) fn new(bytes: impl Into<Vec<u8>>) -> Result<Self> {
         let bytes = bytes.into();
         let mut elf = Elf::parse(&bytes)?;
@@ -695,6 +737,39 @@ pub(crate) mod tests {
         assert_eq!(info.get_base_va(), 0x1000);
         // va_size = max(0x10000+0x1000, 0x1000+0x1000) - 0x1000 = 0x11000 - 0x1000 = 0x10000
         assert_eq!(info.get_va_size(), 0x10000);
+    }
+
+    #[test]
+    fn smp_load_pages_preserve_gaps_and_permissions() {
+        let make = |addr, flags| {
+            let mut elf = build_test_elf(
+                &[
+                    TestPh {
+                        p_offset: 0,
+                        p_vaddr: 0x1000,
+                        p_filesz: 0x40,
+                        p_memsz: 0x100,
+                    },
+                    TestPh {
+                        p_offset: 0,
+                        p_vaddr: addr,
+                        p_filesz: 0,
+                        p_memsz: 1,
+                    },
+                ],
+                0x1000,
+            );
+            set_program_header_flags(&mut elf, 1, flags);
+            ElfInfo::new(elf).unwrap().smp_segments()
+        };
+        use goblin::elf64::program_header::PF_W;
+        let ranges = make(0x4000, PF_R | PF_W).unwrap();
+        assert_eq!(ranges[0].0, 0..0x1000);
+        assert!(ranges[0].1.executable && !ranges[0].1.writable);
+        assert_eq!(ranges[1].0, 0x3000..0x4000);
+        assert!(ranges[1].1.writable && !ranges[1].1.executable);
+        assert!(make(0x1fff, PF_R | PF_W).is_err());
+        assert!(make(0x4000, PF_R | PF_W | PF_X).is_err());
     }
 
     #[test]

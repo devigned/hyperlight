@@ -122,6 +122,37 @@ impl SandboxBuilder {
         Self::with_source(Source::Snapshot(snapshot))
     }
 
+    /// Gate 1 boots a fresh ELF image. Resumable `Sandbox` sessions use `build`.
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn build_smp_reference(
+        self,
+    ) -> Result<crate::hypervisor::virtual_machine::kvm::SmpSandbox> {
+        use crate::hypervisor::virtual_machine::kvm::SmpSandbox;
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+        if !matches!(get_available_hypervisor(), Some(HypervisorType::Kvm)) {
+            return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                requested: self.cfg.get_num_vcpus(),
+            });
+        }
+        if !self.mapped_memory_regions.is_empty()
+            || !self.mapped_file_cow.is_empty()
+            || self.guest_log_level.is_some()
+        {
+            return Err(crate::new_error!(
+                "SMP reference boot does not support external mappings or guest log overrides"
+            ));
+        }
+        let Source::GuestBinary(bin) = self.source else {
+            return Err(crate::new_error!("SMP reference boot requires an ELF"));
+        };
+        let bytes = match bin {
+            GuestBinary::Buffer(bytes) => bytes,
+            GuestBinary::FilePath(path) => std::fs::read(path)?,
+        };
+        SmpSandbox::new(bytes, self.cfg, self.host_funcs.into_inner())
+    }
+
     /// Create the sandbox.
     pub fn build(self) -> Result<Sandbox> {
         let Self {

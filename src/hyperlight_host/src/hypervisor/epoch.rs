@@ -27,6 +27,8 @@ pub(crate) enum ParkExit {
 
 struct State {
     closed: bool,
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    killed: bool,
     wakes: u8,
     copies: usize,
     workers: Box<[Phase]>,
@@ -62,6 +64,8 @@ impl Epoch {
             scratch: scratch.scratch_reservation(),
             state: Mutex::new(State {
                 closed: false,
+                #[cfg(all(kvm, target_arch = "x86_64"))]
+                killed: false,
                 wakes: 0,
                 copies: 0,
                 workers: vec![Phase::Idle; count].into_boxed_slice(),
@@ -89,6 +93,23 @@ impl Epoch {
         state.closed = true;
         self.changed.notify_all();
         state.running()
+    }
+
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    pub(crate) fn kill_active(&self) -> bool {
+        let mut state = self.state.lock();
+        if state.closed {
+            return false;
+        }
+        state.closed = true;
+        state.killed = true;
+        self.changed.notify_all();
+        true
+    }
+
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    pub(crate) fn killed(&self) -> bool {
+        self.state.lock().killed
     }
 
     /// Remember a wake that races an AP's park.

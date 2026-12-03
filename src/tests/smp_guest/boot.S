@@ -1,0 +1,182 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 The Hyperlight Authors. */
+
+.section .note.hyperlight-features,"a",@note
+.balign 4
+.long 11, 16, 2
+.asciz "Hyperlight"
+.balign 4
+.quad 1
+.long 8, 0
+
+.text
+.global _start
+_start:
+    lea bsp_stack_top(%rip), %rsp
+    lea bsp_tables(%rip), %rdi
+    call setup_tables
+    cmp $4096, %esi
+    jne bad_boot
+    mov $1, %r12d
+start_next:
+    mov %r12d, %edi
+    call start_block
+    mov %rax, %rsi
+    lea ap_entry(%rip), %rax
+    mov %rax, 0(%rsi)
+    lea _hyperlight_ap_resume(%rip), %rax
+    mov %rax, 8(%rsi)
+    mov %r12, %rax
+    shl $12, %rax
+    lea stacks(%rip), %rdx
+    add %rdx, %rax
+    mov %rax, 16(%rsi)
+    lea counter(%rip), %rax
+    mov %rax, 24(%rsi)
+    mov %rax, 32(%rsi)
+    mov %r12d, %eax
+    outl %eax, $110
+    inc %r12d
+    cmp -0x1070, %r12
+    jb start_next
+    xor %edi, %edi
+    call echo
+    lea -1(%r12), %eax
+1:  pause
+    cmp %eax, deadlines(%rip)
+    jne 1b
+    mov $1, %r12d
+send_next:
+    mov %r12d, %eax
+    or $0xf10000, %eax
+    outl %eax, $111
+    inc %r12d
+    cmp -0x1070, %r12
+    jb send_next
+    dec %r12d
+1:  pause
+    mov irq_count(%rip), %ecx
+    cmp %r12d, %ecx
+    jne 1b
+    lock incl counter(%rip)
+    mov counter(%rip), %ebx
+    xor %eax, %eax
+    outl %eax, $108
+
+ap_entry:
+    mov %rdi, %r12
+    rdtscp
+    cmp %r12d, %ecx
+    jne bad_boot
+    mov $1, %eax
+    cpuid
+    shr $24, %ebx
+    cmp %r12d, %ebx
+    jne bad_boot
+    lea ap_tables(%rip), %rdi
+    imul $4352, %r12, %rax
+    add %rax, %rdi
+    call setup_tables
+    lock incl (%rsi)
+    mov %gs:0, %ebx
+    mov %r12d, %edi
+    call echo
+    mov %r12d, %edi
+    call start_block
+    mov -0x1070, %rdx
+    shl $6, %rdx
+    movq $1000000, 16(%rax,%rdx)
+    xor %eax, %eax
+    outl %eax, $112
+
+.global _hyperlight_ap_resume
+_hyperlight_ap_resume:
+    call start_block
+    mov -0x1070, %rdx
+    shl $6, %rdx
+    cmpq $0, 16(%rax,%rdx)
+    je 1f
+    movq $0, 16(%rax,%rdx)
+    lock incl deadlines(%rip)
+1:
+    sti
+    nop
+    mov irq_count(%rip), %ecx
+    xor %eax, %eax
+    outl %eax, $112
+    jmp _hyperlight_ap_resume
+
+bad_boot:
+    ud2
+
+/* RDI points to a per-CPU GDT, TSS and IDT. RSI holds the boot argument. */
+setup_tables:
+    movabs $0x00af9b000000ffff, %rax
+    mov %rax, 8(%rdi)
+    lea 64(%rdi), %rax
+    movw $103, 16(%rdi)
+    mov %ax, 18(%rdi)
+    shr $16, %rax
+    mov %al, 20(%rdi)
+    movb $0x89, 21(%rdi)
+    mov %ah, 23(%rdi)
+    shr $16, %rax
+    mov %eax, 24(%rdi)
+    movw $104, 166(%rdi)
+    sub $16, %rsp
+    movw $31, (%rsp)
+    mov %rdi, 2(%rsp)
+    lgdt (%rsp)
+    mov $16, %eax
+    ltr %ax
+    lea 256(%rdi), %rdi
+    lea on_ipi(%rip), %rax
+    mov %ax, 0xf10(%rdi)
+    movw $8, 0xf12(%rdi)
+    movb $0x8e, 0xf15(%rdi)
+    shr $16, %rax
+    mov %ax, 0xf16(%rdi)
+    shr $16, %rax
+    mov %eax, 0xf18(%rdi)
+    movw $4095, (%rsp)
+    mov %rdi, 2(%rsp)
+    lidt (%rsp)
+    add $16, %rsp
+    pushq $8
+    lea 1f(%rip), %rax
+    push %rax
+    lretq
+1:  ret
+
+on_ipi:
+    lock incl irq_count(%rip)
+    push %rax
+    mov $0xfee000b0, %eax
+    movl $0, (%rax)
+    pop %rax
+    iretq
+
+.data
+.balign 4
+counter: .long 40
+irq_count: .long 0
+deadlines: .long 0
+.bss
+.balign 16
+stacks: .skip 7 * 4096
+.skip 4096
+bsp_stack_top:
+.balign 64
+bsp_tables: .skip 4352
+ap_tables: .skip 8 * 4352
+.section .rodata
+.global request, request_len, reply, reply_len
+request: .incbin "request.bin"
+request_end:
+.balign 4
+request_len: .long request_end - request
+reply: .incbin "reply.bin"
+reply_end:
+.balign 4
+reply_len: .long reply_end - reply
+.section .note.GNU-stack,"",@progbits
