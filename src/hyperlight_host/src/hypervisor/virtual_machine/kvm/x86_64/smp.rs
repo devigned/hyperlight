@@ -863,6 +863,38 @@ mod tests {
 
     #[test]
     #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn eager_snapshot_retains_state_and_fresh_boot() {
+        use std::time::{Duration, Instant};
+
+        use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+
+        let (bytes, step) = smp_fixture(
+            &[],
+            &["-DPRE_AP_BOUNDARY".into(), "-DSNAPSHOT_QUEUE_ABI".into()],
+        );
+        let mut sandbox = bulk_sandbox(&bytes, image::Privatization::Eager);
+        let registry = echo_registry();
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let call = |sandbox: &mut SmpSandbox| {
+            sandbox
+                .call(&step, &registry, deadline())
+                .unwrap()
+                .into_inner()
+                .unwrap()
+        };
+        sandbox.boot(&registry, deadline()).unwrap();
+        assert_eq!(call(&mut sandbox), ReturnValue::UInt(17));
+        let saved = sandbox.capture_reference(2 << 20).unwrap();
+        for generation in 1..=2 {
+            sandbox.restore_reference(&saved, generation).unwrap();
+            assert_eq!(call(&mut sandbox), ReturnValue::UInt(18));
+        }
+        sandbox.boot(&registry, deadline()).unwrap();
+        assert_eq!(call(&mut sandbox), ReturnValue::UInt(17));
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
     fn resume_capable_guest_rebinds_queues_across_generations() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
