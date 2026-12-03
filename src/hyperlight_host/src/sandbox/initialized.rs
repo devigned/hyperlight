@@ -117,6 +117,18 @@ enum Backend {
 }
 
 impl Backend {
+    fn check_snapshot_support(&self) -> Result<()> {
+        match self {
+            Self::Single(_) => Ok(()),
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Smp(cpu, _) if !cpu.supports_guest_resume() => {
+                Err(HyperlightError::GuestNotSmpResumeCapable)
+            }
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Smp(..) => Err(HyperlightError::UnsupportedSmpOperation),
+        }
+    }
+
     fn single(&self) -> Result<&SingleCpu> {
         match self {
             Self::Single(cpu) => Ok(cpu),
@@ -537,7 +549,7 @@ impl Sandbox {
     /// ```
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn snapshot_with_options(&mut self, options: &SnapshotOptions) -> Result<Arc<Snapshot>> {
-        self.backend.single()?;
+        self.backend.check_snapshot_support()?;
         self.check_ready()?;
         // Unpacked in full so that a new option has to decide whether the
         // cached plain snapshot still answers it.
@@ -771,7 +783,7 @@ impl Sandbox {
     /// ```
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn restore(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
-        self.backend.single()?;
+        self.backend.check_snapshot_support()?;
         if self.status.is_unrecoverable() {
             return Err(HyperlightError::UnrecoverableSandbox);
         }
@@ -905,7 +917,7 @@ impl Sandbox {
     /// ```
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn recreate(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
-        self.backend.single()?;
+        self.backend.check_snapshot_support()?;
         let mut recreated =
             Self::build_from_snapshot(snapshot, self.host_funcs.clone(), self.config)?;
         recreated.pt_root_finder = self.pt_root_finder.take();

@@ -16,7 +16,7 @@ A guest declares SMP support in an optional ELF section,
 `.note.hyperlight-features`. Owner `Hyperlight`, type 2, descriptor of
 16 little-endian bytes:
 
-    0..8    u64  features   bit 0 is FEATURE_SMP
+    0..8    u64  features
     8..12   u32  cpu_maxcount
     12..16  u32  reserved, zero
 
@@ -25,6 +25,18 @@ bytes, a malformed note stream, a missing FEATURE_SMP bit, or a
 `cpu_maxcount` of zero all mean "no SMP". Longer descriptors and unknown
 feature bits are ignored. The effective limit is
 `min(cpu_maxcount, 64)`. A guest without the note supports one vCPU.
+
+Bit 0 (`FEATURE_SMP`) permits fresh SMP boot and retained calls.
+Bit 1 (`FEATURE_SMP_SNAPSHOT_RESUME`) also requires bit 0. It declares
+that BSP dispatch and each AP's fixed resume trampoline check the
+host-published snapshot generation before accessing a queue. On a
+generation change each CPU discards its cached queue cursors and buffer
+ownership. G2H starts empty on every CPU. Only the BSP owns H2G, which
+starts prefilled. Application state survives this transport reset.
+
+SMP capture, restore and recreation reject a guest without bit 1 with
+`GuestNotSmpResumeCapable`. Declaring bit 1 does not enable restore on an
+unsupported host path.
 
 ### Configuration
 

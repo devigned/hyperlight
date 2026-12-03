@@ -234,7 +234,7 @@ impl VirtqSnapshot {
     }
 
     /// The empty G2H image contains no addresses and is identical for every CPU.
-    fn write_rings(
+    pub(crate) fn write_rings(
         &self,
         layout: &SandboxMemoryLayout,
         mut write: impl FnMut(&[u8], usize) -> Result<()>,

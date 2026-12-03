@@ -6,7 +6,11 @@
 .long 11, 16, 2
 .asciz "Hyperlight"
 .balign 4
+#ifdef SNAPSHOT_QUEUE_ABI
+.quad 3
+#else
 .quad 1
+#endif
 .long 8, 0
 
 .text
@@ -67,6 +71,10 @@ send_next:
     outl %eax, $108
 
 dispatch:
+#ifdef SNAPSHOT_QUEUE_ABI
+    xor %edi, %edi
+    call refresh_queues
+#endif
 #ifdef HOLD_TEST_ISR
     movl $1, hold_isr(%rip)
 #endif
@@ -77,6 +85,9 @@ dispatch:
 1:  pause
     cmp %r12d, irq_count(%rip)
     jne 1b
+#ifdef SNAPSHOT_QUEUE_ABI
+    call wait_ap_generation
+#endif
     call step_call
     xor %eax, %eax
     outl %eax, $108
@@ -111,6 +122,13 @@ ap_entry:
 _hyperlight_ap_resume:
     mov %cr3, %rax
     mov %rax, %cr3
+#ifdef SNAPSHOT_QUEUE_ABI
+    push %rdi
+    sub $8, %rsp
+    call refresh_queues
+    add $8, %rsp
+    pop %rdi
+#endif
     call start_block
     mov -0x1070, %rdx
     shl $6, %rdx

@@ -737,6 +737,63 @@ impl SmpSandbox {
     pub(crate) fn ready(&self) -> bool {
         self.machine.is_some()
     }
+
+    pub(crate) fn supports_guest_resume(&self) -> bool {
+        self.image.snapshot_resume
+    }
+
+    /// Exercise guest queue re-entry without changing the VM, memory or CPU state.
+    #[cfg(test)]
+    pub(super) fn publish_test_generation(&mut self, generation: u64) -> Result<()> {
+        use hyperlight_common::layout::SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET;
+
+        use crate::mem::virtq::VirtqSnapshot;
+
+        if !self.supports_guest_resume() {
+            return Err(crate::HyperlightError::GuestNotSmpResumeCapable);
+        }
+        let Machine {
+            mut partition,
+            host,
+            cpus,
+            h2g,
+            mailbox,
+            wakes,
+            next_cid,
+            dispatch,
+        } = self
+            .machine
+            .take()
+            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        let cpus: Vec<_> = cpus.into_iter().map(|(fd, _, ap)| (fd, ap)).collect();
+        drop((h2g, mailbox));
+        partition.scratch = host.clone();
+        let token = partition.epoch.drain()?;
+        let layout = &self.image.layout;
+        VirtqSnapshot::bootstrap(layout)?
+            .write_rings(layout, |src, offset| Ok(host.copy_from_slice(src, offset)?))?;
+        host.write(
+            layout.get_scratch_size() - SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET as usize,
+            generation,
+        )?;
+        let (queues, h2g, control, mailbox) = bind_smp_queues(layout, &host, token)?;
+        partition.scratch = control;
+        self.machine = Some(Machine {
+            cpus: cpus
+                .into_iter()
+                .zip(queues)
+                .map(|((fd, ap), q)| (fd, q, ap))
+                .collect(),
+            partition,
+            host,
+            h2g,
+            mailbox,
+            wakes,
+            next_cid,
+            dispatch,
+        });
+        Ok(())
+    }
 }
 
 impl Drop for SmpSandbox {

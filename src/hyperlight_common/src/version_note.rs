@@ -37,6 +37,9 @@ pub const HYPERLIGHT_FEATURES_NOTE_TYPE: u32 = 2;
 /// The guest can run on more than one vCPU.
 pub const FEATURE_SMP: u64 = 1 << 0;
 
+/// SMP re-entry discards cached queue state when the snapshot generation changes.
+pub const FEATURE_SMP_SNAPSHOT_RESUME: u64 = 1 << 1;
+
 /// Size of the capability note descriptor in bytes.
 pub const FEATURES_DESC_SIZE: usize = 16;
 
@@ -77,6 +80,12 @@ impl GuestFeatures {
             return None;
         }
         Some(self.cpu_maxcount.min(crate::layout::MAX_VCPUS as u32))
+    }
+
+    /// Both SMP capability bits and a usable CPU count are required for resume.
+    pub fn smp_snapshot_resume(&self) -> bool {
+        self.smp_max_vcpus().is_some_and(|count| count >= 2)
+            && self.features & FEATURE_SMP_SNAPSHOT_RESUME != 0
     }
 }
 
@@ -226,5 +235,22 @@ mod tests {
         assert_eq!(mk(FEATURE_SMP, 1).smp_max_vcpus(), Some(1));
         assert_eq!(mk(FEATURE_SMP, u32::MAX).smp_max_vcpus(), Some(64));
         assert_eq!(mk(!FEATURE_SMP, 8).smp_max_vcpus(), None);
+    }
+
+    #[test]
+    fn snapshot_resume_needs_both_bits_and_multiple_cpus() {
+        let both = FEATURE_SMP | FEATURE_SMP_SNAPSHOT_RESUME;
+        for (features, cpu_maxcount, expected) in [
+            (FEATURE_SMP, 2, false),
+            (FEATURE_SMP_SNAPSHOT_RESUME, 2, false),
+            (both, 1, false),
+            (both, 2, true),
+        ] {
+            let note = GuestFeatures {
+                features,
+                cpu_maxcount,
+            };
+            assert_eq!(note.smp_snapshot_resume(), expected);
+        }
     }
 }

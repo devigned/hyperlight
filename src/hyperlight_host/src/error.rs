@@ -132,6 +132,10 @@ pub enum HyperlightError {
     #[error("Operation not supported on an SMP sandbox")]
     UnsupportedSmpOperation,
 
+    /// The SMP guest does not implement generation-aware snapshot re-entry.
+    #[error("Guest does not declare FEATURE_SMP_SNAPSHOT_RESUME")]
+    GuestNotSmpResumeCapable,
+
     /// A Host function was called by the guest but it was not registered.
     #[error("HostFunction {0} was not found")]
     HostFunctionNotFound(String),
@@ -373,6 +377,7 @@ impl HyperlightError {
             | HyperlightError::InvalidVcpuCount { .. }
             | HyperlightError::MultiVcpuUnsupported { .. }
             | HyperlightError::UnsupportedSmpOperation
+            | HyperlightError::GuestNotSmpResumeCapable
             | HyperlightError::GuestError(_, _)
             | HyperlightError::GuestExecutionHungOnHostFunctionCall()
             | HyperlightError::GuestFunctionCallAlreadyInProgress()

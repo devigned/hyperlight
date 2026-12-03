@@ -37,6 +37,33 @@ uintptr_t start_block(unsigned id) {
 }
 
 static unsigned calls;
+static unsigned h2g_slot;
+static unsigned g2h_slot[8];
+#ifdef SNAPSHOT_QUEUE_ABI
+static uint64_t generation[8];
+static uint64_t ap_ack;
+void echo(unsigned id);
+
+void refresh_queues(unsigned id) {
+    uint64_t current = meta(0x20);
+    if (generation[id] != current) {
+        generation[id] = current;
+        g2h_slot[id] = 0;
+        if (!id)
+            h2g_slot = 0;
+        else {
+            echo(id);
+            if (id == 1)
+                __atomic_store_n(&ap_ack, current, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+void wait_ap_generation(void) {
+    while (__atomic_load_n(&ap_ack, __ATOMIC_ACQUIRE) != meta(0x20))
+        __asm__ volatile ("pause");
+}
+#endif
 extern const unsigned char step_request[], spin_request[], reply2[];
 extern const uint32_t step_len;
 void echo_at(unsigned id, unsigned slot);
@@ -57,13 +84,19 @@ void init_calls(void) {
 
 void step_call(void) {
     const unsigned i = calls++;
+    const unsigned slot = h2g_slot++;
     volatile struct desc *h2g = (volatile struct desc *)(arena() + ring_stride(0x40));
-    if (i >= 2 || !(__atomic_load_n(&h2g[i].flags, __ATOMIC_ACQUIRE) & 0x8000) ||
-        h2g[i].len != step_len)
+    if (i >= 2 || !(__atomic_load_n(&h2g[slot].flags, __ATOMIC_ACQUIRE) & 0x8000) ||
+        h2g[slot].len != step_len)
         __builtin_trap();
     uint64_t pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096);
+    unsigned buffer = slot;
+#ifdef SNAPSHOT_QUEUE_ABI
+    if (generation[0])
+        buffer = meta(0x60) * 4096 / meta(0x68) - 1 - slot;
+#endif
     const volatile unsigned char *in = (const volatile unsigned char *)
-        (pool + meta(0x48) * 4096 + i * meta(0x68));
+        (pool + meta(0x48) * 4096 + buffer * meta(0x68));
     const uint32_t cid = *(const volatile uint32_t *)(in + 4);
     if (cid != i + 1)
         __builtin_trap();
@@ -76,18 +109,20 @@ void step_call(void) {
     }
     if (!step && !spin)
         __builtin_trap();
-    echo_at(0, 2 + 3*i);
+    echo_at(0, g2h_slot[0]);
+    g2h_slot[0] += 2;
     if (spin)
         for (;;)
             __asm__ volatile ("pause");
-    volatile struct desc *q = (volatile struct desc *)arena() + 4 + 3*i;
+    unsigned result_slot = g2h_slot[0]++;
+    volatile struct desc *q = (volatile struct desc *)arena() + result_slot;
     volatile unsigned char *out = (volatile unsigned char *)pool;
     for (unsigned j = 0; j < reply_len; ++j)
         out[j] = (i ? reply2 : reply)[j];
     *(volatile uint32_t *)(out + 4) = cid;
     q->addr = pool;
     q->len = reply_len;
-    q->id = 4 + 3*i;
+    q->id = result_slot;
     __atomic_store_n(&q->flags, 0x80, __ATOMIC_RELEASE);
 }
 
@@ -119,5 +154,6 @@ void echo_at(unsigned id, unsigned slot) {
 }
 
 void echo(unsigned id) {
-    echo_at(id, 0);
+    echo_at(id, g2h_slot[id]);
+    g2h_slot[id] += 2;
 }

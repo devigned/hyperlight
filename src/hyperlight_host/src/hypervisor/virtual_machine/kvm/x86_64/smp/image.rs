@@ -35,6 +35,7 @@ pub(super) struct Image {
     segments: Vec<(Range<usize>, BasicMapping)>,
     base: u64,
     pub(super) entry: u64,
+    pub(super) snapshot_resume: bool,
     pub(super) layout: SandboxMemoryLayout,
     tables: Box<[u8]>,
 }
@@ -112,6 +113,7 @@ impl Image {
             })
             .ok_or_else(|| new_error!("SMP ELF entry is outside executable pages"))?;
         let entry = base + entry_offset as u64;
+        let snapshot_resume = elf.guest_features().is_some_and(|f| f.smp_snapshot_resume());
         let mut staged = ExclusiveSharedMemory::new(len)?;
         elf.load_at(base, staged.as_mut_slice())?;
         let sealed = match mode {
@@ -160,6 +162,7 @@ impl Image {
             segments,
             base,
             entry,
+            snapshot_resume,
             layout,
             tables,
         })

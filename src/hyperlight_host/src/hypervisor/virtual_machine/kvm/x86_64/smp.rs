@@ -645,7 +645,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             sandbox.snapshot(),
-            Err(crate::HyperlightError::UnsupportedSmpOperation)
+            Err(crate::HyperlightError::GuestNotSmpResumeCapable)
         ));
         assert!(sandbox.call::<u32>("step", "x".repeat(32 << 10)).is_err());
         assert!(sandbox.status().is_ready());
@@ -722,7 +722,7 @@ mod tests {
             assert!(sandbox.status().is_unrecoverable());
             assert!(matches!(
                 sandbox.snapshot(),
-                Err(crate::HyperlightError::UnsupportedSmpOperation)
+                Err(crate::HyperlightError::GuestNotSmpResumeCapable)
             ));
             assert!(matches!(
                 sandbox.call::<u32>("step", 7u32),
@@ -776,6 +776,44 @@ mod tests {
     }
 
     const BULK_PAGES: usize = 7680;
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn resume_capable_guest_rebinds_queues_across_generations() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+
+        let (bytes, step) = smp_fixture(&[], &["-DSNAPSHOT_QUEUE_ABI".into()]);
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let seen = callbacks.clone();
+        let (mut sandbox, registry) = crate::SandboxBuilder::from_bytes(bytes)
+            .num_vcpus(2)
+            .unwrap()
+            .scratch_size(4 << 20)
+            .concurrent_host_function("echo", move |n: u32| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                Ok(n + 10)
+            })
+            .prepare_smp_reference()
+            .unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        sandbox.boot(&registry, deadline()).unwrap();
+        for generation in 1..=2 {
+            sandbox.publish_test_generation(generation).unwrap();
+            let result = sandbox.call(&step, &registry, deadline()).unwrap();
+            assert_eq!(
+                result.into_inner().unwrap(),
+                ReturnValue::UInt(16 + generation as u32)
+            );
+            assert_eq!(
+                callbacks.load(Ordering::Relaxed),
+                2 + generation as usize * 2
+            );
+        }
+    }
     const BULK_TAG: u64 = 0x5a5a_0000_0000_0000;
 
     /// 30 MiB of page-tagged `.data`, and a hook that checks the first
