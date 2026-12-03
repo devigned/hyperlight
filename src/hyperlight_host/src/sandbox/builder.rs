@@ -535,6 +535,35 @@ mod tests {
     }
 
     #[test]
+    fn multi_vcpu_request_is_rejected_for_legacy_guest_and_snapshot() {
+        use crate::HyperlightError;
+
+        let path = simple_guest_as_string().unwrap();
+        let err = SandboxBuilder::from_file(&path)
+            .num_vcpus(2)
+            .unwrap()
+            .build()
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            HyperlightError::GuestNotSmpCapable { requested: 2 }
+        ));
+
+        let mut sandbox = SandboxBuilder::from_file(path).build().unwrap();
+        let snapshot = sandbox.snapshot().unwrap();
+        let mut cfg = crate::sandbox::SandboxConfiguration::default();
+        cfg.set_num_vcpus(2).unwrap();
+        let err = crate::Sandbox::from_snapshot(snapshot, Default::default(), Some(cfg))
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            HyperlightError::MultiVcpuUnsupported { requested: 2 }
+        ));
+    }
+
+    #[test]
     fn build_from_snapshot_accepts_guest_log_level() {
         let path = simple_guest_as_string().unwrap();
         let mut sandbox = SandboxBuilder::from_file(path).build().unwrap();
