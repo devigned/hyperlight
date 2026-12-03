@@ -2,6 +2,8 @@
 // Copyright 2025 The Hyperlight Authors.
 
 mod compact;
+#[cfg(all(test, kvm, target_arch = "x86_64"))]
+pub(crate) mod smp;
 mod file;
 mod file_tests;
 pub(crate) mod memory;

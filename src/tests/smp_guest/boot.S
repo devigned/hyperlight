@@ -21,6 +21,11 @@ _start:
     call setup_tables
     cmp $4096, %esi
     jne bad_boot
+#ifdef PRE_AP_BOUNDARY
+    call init_calls
+    lea dispatch(%rip), %rax
+    outl %eax, $108
+#endif
     mov $1, %r12d
 start_next:
     mov %r12d, %edi

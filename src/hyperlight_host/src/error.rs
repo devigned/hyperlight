@@ -136,6 +136,13 @@ pub enum HyperlightError {
     #[error("Guest does not declare FEATURE_SMP_SNAPSHOT_RESUME")]
     GuestNotSmpResumeCapable,
 
+    /// The SMP partition cannot be represented at a fixed resume boundary.
+    #[error("Invalid SMP snapshot: {reason}")]
+    InvalidSmpSnapshot {
+        /// The invariant that prevents capture or restore.
+        reason: &'static str,
+    },
+
     /// A Host function was called by the guest but it was not registered.
     #[error("HostFunction {0} was not found")]
     HostFunctionNotFound(String),
@@ -378,6 +385,7 @@ impl HyperlightError {
             | HyperlightError::MultiVcpuUnsupported { .. }
             | HyperlightError::UnsupportedSmpOperation
             | HyperlightError::GuestNotSmpResumeCapable
+            | HyperlightError::InvalidSmpSnapshot { .. }
             | HyperlightError::GuestError(_, _)
             | HyperlightError::GuestExecutionHungOnHostFunctionCall()
             | HyperlightError::GuestFunctionCallAlreadyInProgress()

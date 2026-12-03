@@ -775,6 +775,54 @@ mod tests {
         assert!(!handle.kill());
     }
 
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn pre_ap_cpu_metadata_roundtrip() {
+        use std::time::{Duration, Instant};
+
+        use crate::sandbox::snapshot::smp::{PartitionConfig, VcpuConfig};
+        let (bytes, _) = smp_fixture(
+            &[],
+            &["-DPRE_AP_BOUNDARY".into(), "-DSNAPSHOT_QUEUE_ABI".into()],
+        );
+        let elf = goblin::elf::Elf::parse(&bytes).unwrap();
+        let symbol = |name| {
+            elf.syms
+                .iter()
+                .find(|s| elf.strtab.get_at(s.st_name) == Some(name))
+                .unwrap()
+                .st_value
+        };
+        let bsp = (symbol("dispatch"), symbol("bsp_stack_top"), 0);
+        let (mut sandbox, registry) = crate::SandboxBuilder::from_bytes(bytes)
+            .num_vcpus(2)
+            .unwrap()
+            .scratch_size(4 << 20)
+            .prepare_smp_reference()
+            .unwrap();
+        sandbox
+            .boot(&registry, Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let cpu = sandbox.captured_cpus().unwrap();
+        assert!(matches!(cpu.vcpus[1], VcpuConfig::Offline { id: 1 }));
+        let boundary = |id| (id == 0).then_some(bsp);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cpus.json");
+        std::fs::write(&path, serde_json::to_vec(&cpu).unwrap()).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let mut loaded = PartitionConfig::from_json(&bytes).unwrap();
+        loaded.validate(2, boundary).unwrap();
+        assert_eq!(loaded.tsc, cpu.tsc);
+        assert!(loaded.validate(3, boundary).is_err());
+        loaded.guest_features = 1;
+        assert!(loaded.validate(2, boundary).is_err());
+        loaded.guest_features = cpu.guest_features;
+        assert!(loaded.validate(2, |_| None).is_err());
+        loaded.vcpus.swap(0, 1);
+        assert!(loaded.validate(2, boundary).is_err());
+        assert!(PartitionConfig::from_json(&vec![b' '; 65537]).is_err());
+    }
+
     const BULK_PAGES: usize = 7680;
 
     #[test]

@@ -742,6 +742,99 @@ impl SmpSandbox {
         self.image.snapshot_resume
     }
 
+    #[cfg(test)]
+    pub(super) fn captured_cpus(&self) -> Result<crate::sandbox::snapshot::smp::PartitionConfig> {
+        use kvm_bindings::{Msrs, kvm_msr_entry};
+
+        use crate::hypervisor::regs::MSR_TSC;
+        use crate::sandbox::snapshot::smp::{PartitionConfig, RESUME_FEATURES, VcpuConfig};
+
+        if !self.supports_guest_resume() {
+            return Err(crate::HyperlightError::GuestNotSmpResumeCapable);
+        }
+        let invalid = |reason| crate::HyperlightError::InvalidSmpSnapshot { reason };
+        let machine = self
+            .machine
+            .as_ref()
+            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        let (rip, rsp) = machine
+            .dispatch
+            .ok_or_else(|| invalid("BSP has not initialized"))?;
+        if machine.wakes != 0 {
+            return Err(invalid("AP has a pending wake"));
+        }
+        let boundary = |id: usize| {
+            if id == 0 {
+                Some((rip, rsp, 0))
+            } else {
+                machine.cpus[id]
+                    .2
+                    .as_ref()
+                    .map(|ap| (ap.resume, ap.stack, ap.argument))
+            }
+        };
+        let mut clock = Msrs::from_entries(&[kvm_msr_entry {
+            index: MSR_TSC,
+            ..Default::default()
+        }])
+        .map_err(|e| new_error!("build partition clock request: {e}"))?;
+        if machine.cpus[0]
+            .0
+            .get_msrs(&mut clock)
+            .map_err(|e| new_error!("read partition clock: {e}"))?
+            != 1
+        {
+            return Err(invalid("KVM returned no partition clock"));
+        }
+        let mut vcpus = Vec::with_capacity(machine.cpus.len());
+        for (index, (fd, _, ap)) in machine.cpus.iter().enumerate() {
+            let id = u32::try_from(index)?;
+            let Some((entry, stack, argument)) = boundary(index) else {
+                vcpus.push(VcpuConfig::Offline { id });
+                continue;
+            };
+            if ap.as_ref().is_some_and(|ap| ap.park != Some((None, true))) {
+                return Err(invalid("AP has not retired an indefinite park"));
+            }
+            let lapic = fd
+                .get_lapic()
+                .map_err(|e| new_error!("read vCPU {id} LAPIC: {e}"))?;
+            // xAPIC ISR and IRR each occupy eight 32-bit words at 16-byte strides.
+            if [0x100, 0x200].into_iter().any(|base| {
+                (0..8).any(|word| {
+                    let offset = base + 16 * word;
+                    lapic.regs[offset..offset + 4] != [0; 4]
+                })
+            }) || lapic.regs[0x380..0x384] != [0; 4]
+            {
+                return Err(invalid("vCPU has an outstanding LAPIC interrupt or timer"));
+            }
+            let sregs = fd
+                .get_sregs()
+                .map_err(|e| new_error!("read vCPU {id} special registers: {e}"))?;
+            if sregs.cr3 != self.image.layout.get_pt_base_gpa() {
+                return Err(invalid("vCPU uses a different page-table root"));
+            }
+            vcpus.push(VcpuConfig::OnlineParked {
+                id,
+                resume_entry_gva: entry,
+                resume_sp_gva: stack,
+                argument,
+                root_pt_index: 0,
+                sregs: Box::new((&sregs).into()),
+            });
+        }
+        let config = PartitionConfig {
+            guest_features: RESUME_FEATURES,
+            num_vcpus: machine.cpus.len() as u32,
+            tsc: clock.as_slice()[0].data,
+            next_cid: machine.next_cid,
+            vcpus,
+        };
+        config.validate(machine.cpus.len(), boundary)?;
+        Ok(config)
+    }
+
     /// Exercise guest queue re-entry without changing the VM, memory or CPU state.
     #[cfg(test)]
     pub(super) fn publish_test_generation(&mut self, generation: u64) -> Result<()> {
