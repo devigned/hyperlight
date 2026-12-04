@@ -59,9 +59,9 @@ use crate::{Result, new_error};
 pub(crate) const KVM_SMP_INITRD_GPA: u64 = 0xfef0_0000;
 #[cfg(any(all(kvm, target_arch = "x86_64"), test))]
 pub(crate) const KVM_SMP_HIGH_INITRD_GPA: u64 = 1 << 32;
-/// Page-rounded extent of the 42,508,800-byte reference archive.
+/// Page-rounded extent of the 71,412,736-byte conformance archive.
 #[cfg(any(all(kvm, target_arch = "x86_64"), test))]
-const KVM_SMP_HIGH_INITRD_LIMIT: u64 = 0x0288_b000;
+const KVM_SMP_HIGH_INITRD_LIMIT: u64 = 0x0441_b000;
 #[cfg(any(all(kvm, target_arch = "x86_64"), test))]
 pub(crate) const KVM_IDENTITY_MAP_GPA: u64 = 0xfffb_c000;
 
@@ -475,7 +475,12 @@ mod tests {
         assert!(layout.smp_initrd_slot_size(base, 4097).is_err());
         let high = KVM_SMP_HIGH_INITRD_GPA;
         let cap = KVM_SMP_HIGH_INITRD_LIMIT as usize;
-        assert_eq!(layout.smp_initrd_slot_size(high, 42_508_800).unwrap(), cap);
+        assert_eq!(
+            layout.smp_initrd_slot_size(high, 42_508_800).unwrap(),
+            42_512_384
+        );
+        let padded = layout.smp_initrd_slot_size(high, 71_412_736).unwrap();
+        assert_eq!(high + padded as u64, 0x1_0441_b000);
         assert_eq!(layout.smp_initrd_slot_size(high, cap).unwrap(), cap);
         for (addr, len) in [
             (high, cap + 1),
@@ -485,7 +490,9 @@ mod tests {
         ] {
             assert!(layout.smp_initrd_slot_size(addr, len).is_err());
         }
-        layout.set_code_gva(high + cap as u64 - 4096).unwrap();
+        layout.set_code_gva(high + padded as u64).unwrap();
+        assert!(layout.smp_initrd_slot_size(high, cap).is_ok());
+        layout.set_code_gva(high + padded as u64 - 4096).unwrap();
         assert!(layout.smp_initrd_slot_size(high, cap).is_err());
     }
 

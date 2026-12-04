@@ -1124,7 +1124,7 @@ mod tests {
     #[test]
     #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
     fn high_initrd_boot_rejects_checkpoints_and_retains_calls() {
-        check_initrd_boot(crate::mem::layout::KVM_SMP_HIGH_INITRD_GPA, 42_508_800);
+        check_initrd_boot(crate::mem::layout::KVM_SMP_HIGH_INITRD_GPA, 71_412_736);
     }
 
     fn check_initrd_boot(gpa: u64, len: usize) {
