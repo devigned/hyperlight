@@ -144,8 +144,29 @@ the fixture's ordinary data lives in the runtime slot. No checkpoint file
 contains it. A fresh boot receives new zeroed runtime RAM.
 
 A paired allocator would need a host-supplied range for its metadata
-and dependent frames throughout the logical instance's lifetime. Two
-pages are a test capacity, not a Unikraft sizing estimate. Dynamic tables
+and dependent frames throughout the logical instance's lifetime. The
+second private fixture selects `[0x200000000, 0x20C000000)` as both GPA
+and GVA: 49,152 pages of 4 KiB (192 MiB). The host supplies the base
+and byte length as fixture constants, not guest pointers or a public
+boot descriptor. Guest page tables map the whole slot RW/NX. The host
+owns its backing and lifetime under the same drain and rebuild rules.
+The low archive and its permissions are unchanged.
+
+The host rejects an overlapping ELF GPA or GVA and requires room in
+scratch for the complete fixed table template. The aperture is above the
+high archive limit and 32-bit MMIO, below the lowest supported scratch
+GPA and within the host's 36-bit physical address model. Before attaching
+RAM, the host checks its template for a free VA range and reads back the
+complete identity mapping and permissions. With 256 MiB of
+scratch, the two-vCPU fixture uses 234 table pages, including 96 leaf
+tables and one directory for the aperture. These are transient host-built
+tables, not allocator frames. Other sandbox configurations use this
+address for external mappings. The SMP fixture admits none, before or
+after boot. A paired guest must also reserve the identity VA against
+later guest mappings.
+The fixture checks the first, middle and last pages across rebuilds.
+Neither capacity establishes a production working-set size or Unikraft
+allocator correctness. Dynamic tables
 and dormant roots need separate accounting. Re-entry also needs valid
 thread stacks, TLS and allocator references on every CPU. This fixture
 does not establish those properties or enable restore for Unikraft.

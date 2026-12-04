@@ -265,13 +265,16 @@ impl Image {
     ) -> Result<Machine> {
         #[cfg(test)]
         if self.runtime_slot.is_some() != runtime.is_some()
-            || runtime.as_ref().is_some_and(|ram| {
-                ram.mem_size() != super::image::RUNTIME_BYTES
-                    || !ram
-                        .base_addr()
-                        .is_multiple_of(hyperlight_common::vmem::PAGE_SIZE)
-                    || initrd.is_none()
-            })
+            || self
+                .runtime_slot
+                .zip(runtime.as_ref())
+                .is_some_and(|(slot, ram)| {
+                    ram.mem_size() != slot.bytes
+                        || !ram
+                            .base_addr()
+                            .is_multiple_of(hyperlight_common::vmem::PAGE_SIZE)
+                        || initrd.is_none()
+                })
         {
             return Err(new_error!("missing or incompatible fixed runtime backing"));
         }
@@ -306,9 +309,9 @@ impl Image {
             let mut partition = partition;
             let ram = partition.runtime.insert(ram);
             let region = kvm_bindings::kvm_userspace_memory_region {
-                slot,
+                slot: slot.id,
                 flags: kvm_bindings::KVM_MEM_LOG_DIRTY_PAGES,
-                guest_phys_addr: super::image::RUNTIME_GPA,
+                guest_phys_addr: slot.gpa,
                 memory_size: ram.mem_size() as u64,
                 userspace_addr: ram.base_addr() as u64,
             };
@@ -1229,7 +1232,7 @@ impl SmpSandbox {
         let snapshot = self.take_checkpoint(size, None, |mut partition| {
             dirty = partition
                 .vm
-                .get_dirty_log(slot, super::image::RUNTIME_BYTES)
+                .get_dirty_log(slot.id, slot.bytes)
                 .map_err(|e| new_error!("read runtime dirty log: {e}"))?;
             runtime = Some(
                 partition
@@ -1333,10 +1336,7 @@ impl SmpSandbox {
                 #[cfg(test)]
                 self.image
                     .runtime_slot
-                    .map(|_| {
-                        ExclusiveSharedMemory::new(super::image::RUNTIME_BYTES)
-                            .map(|ram| ram.build().1)
-                    })
+                    .map(|slot| ExclusiveSharedMemory::new(slot.bytes).map(|ram| ram.build().1))
                     .transpose()?,
                 |_| Ok(()),
             )?;

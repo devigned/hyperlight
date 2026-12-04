@@ -1167,10 +1167,54 @@ mod tests {
     #[test]
     #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
     fn private_fixed_runtime_ram() {
+        check_runtime_slot(image::RUNTIME_GPA, image::RUNTIME_BYTES, 4 << 20);
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn private_allocator_aperture() {
+        check_runtime_slot(image::ALLOCATOR_GPA, image::ALLOCATOR_BYTES, 256 << 20);
+    }
+
+    #[test]
+    fn allocator_aperture_admission() {
+        use hyperlight_common::vmem::PAGE_SIZE;
+        use image::{ALLOCATOR_BYTES, ALLOCATOR_GPA, RuntimeSlot};
+
+        use crate::mem::layout::SandboxMemoryLayout;
+        let geometry = (ALLOCATOR_GPA, ALLOCATOR_BYTES);
+        let mut layout = SandboxMemoryLayout::new(Default::default(), PAGE_SIZE).unwrap();
+        let admit = |layout: &SandboxMemoryLayout| RuntimeSlot::checked(layout, geometry, 2, 5);
+        let largest = layout
+            .with_scratch_size(SandboxMemoryLayout::MAX_MEMORY_SIZE)
+            .unwrap();
+        assert!(admit(&largest).is_ok());
+        for (segments, slots) in [
+            (2, 4),
+            (usize::MAX, usize::MAX),
+            (u16::MAX as usize, usize::MAX),
+        ] {
+            assert!(RuntimeSlot::checked(&layout, geometry, segments, slots).is_err());
+        }
+        let end = ALLOCATOR_GPA + ALLOCATOR_BYTES as u64;
+        for (base, allowed) in [
+            (ALLOCATOR_GPA - PAGE_SIZE as u64, true),
+            (ALLOCATOR_GPA, false),
+            (end - PAGE_SIZE as u64, false),
+            (end, true),
+        ] {
+            layout.set_code_gva(base).unwrap();
+            assert_eq!(admit(&layout).is_ok(), allowed);
+        }
+        let overlaps_gpa =
+            SandboxMemoryLayout::new(Default::default(), ALLOCATOR_GPA as usize).unwrap();
+        assert!(admit(&overlaps_gpa).is_err());
+    }
+
+    fn check_runtime_slot(gpa: u64, bytes: usize, size: usize) {
         use std::time::{Duration, Instant};
 
         use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
-        use image::{RUNTIME_BYTES, RUNTIME_GPA};
 
         use crate::mem::layout::KVM_SMP_INITRD_GPA;
 
@@ -1182,36 +1226,54 @@ mod tests {
                 "-DFIXED_ARCHIVE_REPLAY".into(),
                 "-DTEST_INITRD_GPA=0xfef00000ULL".into(),
                 "-DTEST_INITRD_LEN=4097".into(),
-                format!("-DTEST_RUNTIME_GPA={RUNTIME_GPA:#x}ULL"),
+                format!("-DTEST_RUNTIME_GPA={gpa:#x}ULL"),
+                format!("-DTEST_RUNTIME_BYTES={bytes}"),
             ],
         );
         let mut cfg = crate::sandbox::SandboxConfiguration::default();
         cfg.set_num_vcpus(2).unwrap();
-        let size = 4 << 20;
         cfg.set_scratch_size(size);
         let mut archive = vec![3; 4097];
         archive[4096] = 7;
-        let mut vm = SmpSandbox::with_privatization(
-            elf,
-            cfg,
-            image::Privatization::HostCow,
-            echo_registry(),
-            Some((KVM_SMP_INITRD_GPA, archive)),
-            true,
-        )
-        .unwrap();
+        let fresh = |cfg| {
+            SmpSandbox::with_privatization(
+                elf.clone(),
+                cfg,
+                image::Privatization::HostCow,
+                echo_registry(),
+                Some((KVM_SMP_INITRD_GPA, archive.clone())),
+                true,
+            )
+            .unwrap()
+        };
+        let mut vm = fresh(cfg);
+        if gpa == image::ALLOCATOR_GPA {
+            cfg.set_scratch_size(
+                vm.image().layout.min_scratch() + 64 * hyperlight_common::vmem::PAGE_SIZE,
+            );
+            let mut small = fresh(cfg);
+            assert!(matches!(
+                small.bind_fixed_fixture(Some((gpa, bytes))),
+                Err(crate::HyperlightError::MemoryRequestTooSmall(..))
+            ));
+            small.bind_fixed_reference().unwrap();
+        }
         for geometry in [
-            (RUNTIME_GPA + 1, RUNTIME_BYTES),
-            (KVM_SMP_INITRD_GPA, RUNTIME_BYTES),
-            (RUNTIME_GPA, 0),
-            (RUNTIME_GPA, RUNTIME_BYTES + 1),
+            (gpa + 1, bytes),
+            (KVM_SMP_INITRD_GPA, bytes),
+            (gpa, 0),
+            (gpa, bytes + 1),
             (u64::MAX, usize::MAX),
         ] {
             assert!(vm.bind_fixed_fixture(Some(geometry)).is_err());
             assert!(vm.image().runtime_slot.is_none());
         }
-        vm.bind_fixed_fixture(Some((RUNTIME_GPA, RUNTIME_BYTES)))
-            .unwrap();
+        vm.bind_fixed_fixture(Some((gpa, bytes))).unwrap();
+        let tables = &vm.image().fixed_windows().unwrap()[0];
+        eprintln!(
+            "runtime GPA={gpa:#x} bytes={bytes} fixed table bytes={}",
+            tables.end - tables.start
+        );
         vm.wait_for_park = true;
         let deadline = || Instant::now() + Duration::from_secs(5);
         vm.boot(deadline()).unwrap();
@@ -1234,9 +1296,15 @@ mod tests {
                 assert!(vm.capture_reference(size).is_err());
                 let start = Instant::now();
                 let dirty = vm.rebuild_runtime_fixture(size).unwrap();
-                assert_eq!(dirty, [3]);
+                let pages = bytes / hyperlight_common::vmem::PAGE_SIZE;
+                let mut expected = vec![0; pages.div_ceil(64)];
+                for page in [0, pages / 2, pages - 1] {
+                    expected[page / 64] |= 1 << (page % 64);
+                }
+                assert_eq!(dirty, expected);
                 eprintln!(
-                    "runtime handoff {generation}: {RUNTIME_BYTES} bytes, dirty={dirty:?}, {:?}",
+                    "runtime handoff {generation}: {bytes} bytes, {} dirty pages, {:?}",
+                    dirty.iter().map(|w| w.count_ones()).sum::<u32>(),
                     start.elapsed()
                 );
             }

@@ -30,7 +30,7 @@ pub(super) enum Privatization {
 
 pub(super) struct Image {
     #[cfg(test)]
-    pub(super) runtime_slot: Option<u32>,
+    pub(super) runtime_slot: Option<RuntimeSlot>,
     #[cfg(test)]
     fixed: Option<crate::sandbox::snapshot::smp_file::FixedBinding>,
     pub(super) elf_sha256: [u8; 32],
@@ -60,6 +60,73 @@ pub(super) struct Initrd {
 pub(super) const RUNTIME_BYTES: usize = 2 * PAGE_SIZE;
 #[cfg(test)]
 pub(super) const RUNTIME_GPA: u64 = crate::mem::layout::KVM_SMP_INITRD_GPA + 2 * PAGE_SIZE as u64;
+#[cfg(test)]
+pub(super) const ALLOCATOR_GPA: u64 = 8 << 30;
+#[cfg(test)]
+pub(super) const ALLOCATOR_BYTES: usize = 192 << 20;
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct RuntimeSlot {
+    pub(super) id: u32,
+    pub(super) gpa: u64,
+    pub(super) bytes: usize,
+}
+
+#[cfg(test)]
+impl RuntimeSlot {
+    pub(super) fn checked(
+        layout: &SandboxMemoryLayout,
+        (gpa, bytes): (u64, usize),
+        segments: usize,
+        slots: usize,
+    ) -> Result<Self> {
+        use hyperlight_common::layout::{SCRATCH_TOP_GPA, scratch_base_gpa};
+
+        use crate::mem::layout::{
+            KVM_SMP_HIGH_INITRD_GPA, KVM_SMP_HIGH_INITRD_LIMIT, KVM_SMP_INITRD_GPA,
+        };
+
+        match (gpa, bytes) {
+            (RUNTIME_GPA, RUNTIME_BYTES) => {
+                layout.smp_initrd_slot_size(KVM_SMP_INITRD_GPA, 2 * PAGE_SIZE + bytes)?;
+            }
+            (ALLOCATOR_GPA, ALLOCATOR_BYTES) => {
+                const END: u64 = ALLOCATOR_GPA + ALLOCATOR_BYTES as u64;
+                const {
+                    assert!(ALLOCATOR_GPA.is_multiple_of(PAGE_SIZE as u64));
+                    assert!(ALLOCATOR_BYTES.is_multiple_of(PAGE_SIZE));
+                    // Above both archive windows and all 32-bit MMIO and KVM private pages.
+                    assert!(ALLOCATOR_GPA >= KVM_SMP_HIGH_INITRD_GPA + KVM_SMP_HIGH_INITRD_LIMIT);
+                    assert!(END - 1 <= SCRATCH_TOP_GPA as u64 && END <= 1 << 47);
+                }
+                let size = layout.get_scratch_size();
+                if END > scratch_base_gpa(size) || END > scratch_base_gva(size) {
+                    return Err(new_error!("allocator fixture overlaps scratch"));
+                }
+                let len = layout.get_memory_size()?;
+                for base in [layout.get_guest_code_gpa(), layout.get_guest_code_gva()] {
+                    let end = base
+                        .checked_add(len)
+                        .ok_or_else(|| new_error!("ELF extent wraps"))?;
+                    if (base as u64) < END && end as u64 > gpa {
+                        return Err(new_error!("allocator fixture overlaps ELF"));
+                    }
+                }
+            }
+            _ => return Err(new_error!("incompatible fixed runtime RAM geometry")),
+        }
+        let id = segments
+            .checked_add(2)
+            .filter(|&n| n < slots)
+            .ok_or_else(|| new_error!("no KVM slot for fixed runtime RAM"))?;
+        Ok(Self {
+            id: u16::try_from(id)?.into(),
+            gpa,
+            bytes,
+        })
+    }
+}
 
 impl Image {
     pub(super) fn seal_initrd(&self, gpa: u64, mut bytes: Vec<u8>, slots: usize) -> Result<Initrd> {
@@ -127,40 +194,11 @@ impl Image {
             .cpl0_syscall_entry
             .ok_or_else(|| new_error!("fixed reference requires CPL0 syscall ABI"))?;
         let pt = Self::canonical_buffer(&self.layout, &self.segments, self.base);
-        let runtime_slot = if let Some((gpa, bytes)) = runtime {
-            if gpa != RUNTIME_GPA || bytes != RUNTIME_BYTES {
-                return Err(new_error!("incompatible fixed runtime RAM geometry"));
-            }
-            // Validate the entire low window against both ELF extents, scratch and KVM.
-            self.layout
-                .smp_initrd_slot_size(archive.gpa, len + RUNTIME_BYTES)?;
-            let slot = self
-                .segments
-                .len()
-                .checked_add(2)
-                .filter(|&n| n < slots)
-                .ok_or_else(|| new_error!("no KVM slot for fixed runtime RAM"))?;
-            // SAFETY: These two aligned pages immediately follow the checked archive.
-            // The new buffer is private and no other mapping covers the low window.
-            unsafe {
-                vmem::map(
-                    &pt,
-                    Mapping {
-                        phys_base: gpa,
-                        virt_base: gpa,
-                        len: bytes as u64,
-                        kind: MappingKind::Basic(BasicMapping {
-                            readable: true,
-                            writable: true,
-                            executable: false,
-                        }),
-                    },
-                );
-            }
-            Some(u32::from(u16::try_from(slot)?))
-        } else {
-            None
-        };
+        let runtime_slot = runtime
+            .map(|geometry| {
+                RuntimeSlot::checked(&self.layout, geometry, self.segments.len(), slots)
+            })
+            .transpose()?;
         // SAFETY: The buffer is private. The validated low range is aligned and disjoint.
         unsafe {
             vmem::map(
@@ -177,10 +215,38 @@ impl Image {
                 },
             );
         }
-        let tables = pt.into_bytes();
-        if tables.len() != self.tables.len() {
+        if pt.size() != self.tables.len() {
             return Err(new_error!("fixed archive requires another lower table"));
         }
+        if let Some(slot) = runtime_slot {
+            let mapping = Mapping {
+                phys_base: slot.gpa,
+                virt_base: slot.gpa,
+                len: slot.bytes as u64,
+                kind: MappingKind::Basic(BasicMapping {
+                    readable: true,
+                    writable: true,
+                    executable: false,
+                }),
+            };
+            // SAFETY: Only host-built tables in this private buffer are reachable.
+            let walk = || unsafe {
+                vmem::walk_va_spaces(&pt, &[pt.initial_root()], mapping.virt_base, mapping.len)
+            };
+            if !matches!(walk().as_slice(), [(_, ranges)] if ranges.is_empty()) {
+                return Err(new_error!("fixed runtime VA is already mapped"));
+            }
+            // SAFETY: The checked physical slot is disjoint and the entire VA range is free.
+            unsafe { vmem::map(&pt, mapping) };
+            if !matches!(walk().as_slice(), [(_, ranges)] if matches!(ranges.as_slice(),
+                [vmem::SpaceAwareMapping::ThisSpace(m)] if m.virt_base == slot.gpa
+                    && m.phys_base == slot.gpa && m.len == mapping.len && m.kind == mapping.kind))
+            {
+                return Err(new_error!("incomplete fixed runtime identity mapping"));
+            }
+        }
+        let tables = pt.into_bytes();
+        self.layout.ensure_page_tables_fit(tables.len())?;
         self.runtime_slot = runtime_slot;
         self.fixed = Some(FixedBinding {
             archive_gpa: archive.gpa,

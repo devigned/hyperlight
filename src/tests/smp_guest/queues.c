@@ -154,11 +154,17 @@ void step_call(void) {
     volatile uint64_t *state = (volatile uint64_t *)TEST_RUNTIME_GPA;
     volatile unsigned char *scratch_marker =
         (volatile unsigned char *)(pool + meta(0x48) * 4096 - 1);
-    if (*scratch_marker || state[0] != i || state[1023] != i * UINT64_C(0x102030405))
+    const unsigned last = TEST_RUNTIME_BYTES / sizeof(*state) - 1;
+    if (*scratch_marker || state[0] != i || state[last] != i * UINT64_C(0x102030405))
         __builtin_trap();
+#if TEST_RUNTIME_BYTES > 8192
+    if (state[last / 2 + 1] != i * UINT64_C(0x100000001))
+        __builtin_trap();
+    state[last / 2 + 1] = (i + 1) * UINT64_C(0x100000001);
+#endif
     *scratch_marker = 0xa5;
     state[0] = i + 1;
-    state[1023] = (i + 1) * UINT64_C(0x102030405);
+    state[last] = (i + 1) * UINT64_C(0x102030405);
 #endif
     unsigned buffer = slot;
 #ifdef SNAPSHOT_QUEUE_ABI

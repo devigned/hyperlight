@@ -61,7 +61,7 @@ pub(crate) const KVM_SMP_INITRD_GPA: u64 = 0xfef0_0000;
 pub(crate) const KVM_SMP_HIGH_INITRD_GPA: u64 = 1 << 32;
 /// Page-rounded extent of the 71,412,736-byte conformance archive.
 #[cfg(any(all(kvm, target_arch = "x86_64"), test))]
-const KVM_SMP_HIGH_INITRD_LIMIT: u64 = 0x0441_b000;
+pub(crate) const KVM_SMP_HIGH_INITRD_LIMIT: u64 = 0x0441_b000;
 #[cfg(any(all(kvm, target_arch = "x86_64"), test))]
 pub(crate) const KVM_IDENTITY_MAP_GPA: u64 = 0xfffb_c000;
 
