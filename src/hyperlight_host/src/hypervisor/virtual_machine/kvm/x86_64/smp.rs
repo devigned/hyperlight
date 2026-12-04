@@ -828,6 +828,14 @@ mod tests {
             .boot(&registry, Instant::now() + Duration::from_secs(5))
             .unwrap();
         let cpu = sandbox.captured_cpus().unwrap();
+        assert!(matches!(
+            sandbox.capture_reference(usize::MAX),
+            Err(crate::HyperlightError::MemoryRequestTooBig(..))
+        ));
+        assert!(matches!(
+            sandbox.capture_reference(0),
+            Err(crate::HyperlightError::MemoryRequestTooSmall(..))
+        ));
         assert!(matches!(cpu.vcpus[1], VcpuConfig::Offline { id: 1 }));
         let boundary = |id| (id == 0).then_some(bsp);
         let dir = tempfile::tempdir().unwrap();

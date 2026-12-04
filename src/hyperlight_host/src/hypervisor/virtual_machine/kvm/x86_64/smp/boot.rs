@@ -712,6 +712,7 @@ impl SmpSandbox {
     ) -> Result<ReferenceSnapshot> {
         use crate::sandbox::snapshot::smp::VcpuConfig;
         let mut state = self.captured_cpus()?;
+        let (layout, tables) = self.image.checkpoint_tables(size)?;
         let Machine {
             mut partition,
             host,
@@ -735,7 +736,7 @@ impl SmpSandbox {
         // SAFETY: run joins its scoped workers and callbacks before returning.
         // The exclusive sandbox borrow prevents entry until the copy completes.
         let image = std::sync::Arc::new(unsafe {
-            partition.capture_image(&self.image, size, state.root_count)?
+            partition.capture_image(&self.image, layout, tables, state.root_count)?
         });
         let mut claimed = 1u32;
         for cpu in &state.vcpus {

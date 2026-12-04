@@ -154,13 +154,22 @@ impl Image {
 
     #[cfg(test)]
     fn table_len(&self, roots: u32) -> Result<usize> {
+        Self::checked_table_len(&self.layout, self.tables.len(), roots)
+    }
+
+    #[cfg(test)]
+    fn checked_table_len(
+        layout: &SandboxMemoryLayout,
+        canonical: usize,
+        roots: u32,
+    ) -> Result<usize> {
         if !(1..=8).contains(&roots) {
             return Err(crate::HyperlightError::InvalidSmpSnapshot {
                 reason: "invalid root count",
             });
         }
-        let len = self.tables.len() + (roots as usize - 1) * PAGE_SIZE;
-        self.layout.ensure_page_tables_fit(len)?;
+        let len = canonical + (roots as usize - 1) * PAGE_SIZE;
+        layout.ensure_page_tables_fit(len)?;
         Ok(len)
     }
 
@@ -593,13 +602,33 @@ impl Image {
     }
 
     #[cfg(test)]
+    pub(super) fn checkpoint_tables(
+        &self,
+        size: usize,
+    ) -> Result<(SandboxMemoryLayout, Box<[u8]>)> {
+        let layout = self.layout.with_scratch_size(size)?;
+        if self
+            .base
+            .checked_add(self.template.mem_size() as u64)
+            .is_none_or(|end| end > scratch_base_gva(size))
+        {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "scratch overlaps the image",
+            });
+        }
+        let tables = Self::build_tables(&layout, &self.segments, self.base)?;
+        Ok((layout, tables))
+    }
+
+    #[cfg(test)]
     pub(super) fn with_checkpoint_bytes(
         &self,
         bytes: &[u8],
         size: usize,
         roots: u32,
     ) -> Result<Self> {
-        let layout = self.layout.with_scratch_size(size)?;
+        let (layout, tables) = self.checkpoint_tables(size)?;
+        Self::checked_table_len(&layout, tables.len(), roots)?;
         let source = self.template.as_slice();
         let invalid = || crate::HyperlightError::InvalidSmpSnapshot {
             reason: "image bytes differ outside writable segments",
@@ -636,7 +665,7 @@ impl Image {
             entry: self.entry,
             snapshot_resume: self.snapshot_resume,
             resume_symbols: self.resume_symbols.clone(),
-            tables: Self::build_tables(&layout, &self.segments, self.base)?,
+            tables,
             layout,
         })
     }
@@ -702,20 +731,11 @@ impl Partition {
     pub(super) unsafe fn capture_image(
         &mut self,
         image: &Image,
-        size: usize,
+        layout: SandboxMemoryLayout,
+        tables: Box<[u8]>,
         roots: u32,
     ) -> Result<Image> {
-        let layout = image.layout.with_scratch_size(size)?;
-        if image
-            .base
-            .checked_add(image.template.mem_size() as u64)
-            .is_none_or(|end| end > scratch_base_gva(size))
-        {
-            return Err(crate::HyperlightError::InvalidSmpSnapshot {
-                reason: "scratch overlaps the image",
-            });
-        }
-        let tables = Image::build_tables(&layout, &image.segments, image.base)?;
+        Image::checked_table_len(&layout, tables.len(), roots)?;
         let mut bytes = ExclusiveSharedMemory::new(image.template.mem_size())?;
         bytes.copy_from_slice(image.template.as_slice(), 0)?;
         let pages = if image.baseline.is_some() {
