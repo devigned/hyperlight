@@ -218,6 +218,49 @@ impl Image {
         if pt.size() != self.tables.len() {
             return Err(new_error!("fixed archive requires another lower table"));
         }
+        self.install_runtime_tables(pt, runtime_slot)?;
+        self.fixed = Some(FixedBinding {
+            archive_gpa: archive.gpa,
+            archive_bytes: archive.raw_len,
+            archive_sha256: Sha256::digest(&archive.memory.as_slice()[..archive.raw_len]).into(),
+            lstar,
+        });
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn bind_native_allocator(&mut self, slots: usize) -> Result<()> {
+        if self.fixed.is_some()
+            || self.runtime_slot.is_some()
+            || self.cpl0_syscall_entry.is_some()
+            || self.snapshot_resume
+            || self.layout.get_transport_arena().num_vcpus() != 2
+        {
+            return Err(new_error!(
+                "allocator witness requires a fresh native bit-0-only SMP image"
+            ));
+        }
+        let slot = RuntimeSlot::checked(
+            &self.layout,
+            (ALLOCATOR_GPA, ALLOCATOR_BYTES),
+            self.segments.len(),
+            slots,
+        )?;
+        let pt = Self::canonical_buffer(&self.layout, &self.segments, self.base);
+        self.install_runtime_tables(pt, Some(slot))
+    }
+
+    #[cfg(test)]
+    pub(super) fn native_allocator_slot(&self) -> Option<RuntimeSlot> {
+        self.runtime_slot.filter(|_| self.fixed.is_none())
+    }
+
+    #[cfg(test)]
+    fn install_runtime_tables(
+        &mut self,
+        pt: GuestPageTableBuffer,
+        runtime_slot: Option<RuntimeSlot>,
+    ) -> Result<()> {
         if let Some(slot) = runtime_slot {
             let mapping = Mapping {
                 phys_base: slot.gpa,
@@ -248,12 +291,6 @@ impl Image {
         let tables = pt.into_bytes();
         self.layout.ensure_page_tables_fit(tables.len())?;
         self.runtime_slot = runtime_slot;
-        self.fixed = Some(FixedBinding {
-            archive_gpa: archive.gpa,
-            archive_bytes: archive.raw_len,
-            archive_sha256: Sha256::digest(&archive.memory.as_slice()[..archive.raw_len]).into(),
-            lstar,
-        });
         self.tables = tables;
         Ok(())
     }

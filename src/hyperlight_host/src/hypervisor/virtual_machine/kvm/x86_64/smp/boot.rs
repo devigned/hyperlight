@@ -273,7 +273,7 @@ impl Image {
                         || !ram
                             .base_addr()
                             .is_multiple_of(hyperlight_common::vmem::PAGE_SIZE)
-                        || initrd.is_none()
+                        || initrd.is_none() != self.native_allocator_slot().is_some()
                 })
         {
             return Err(new_error!("missing or incompatible fixed runtime backing"));
@@ -1207,6 +1207,42 @@ impl SmpSandbox {
     }
 
     #[cfg(test)]
+    pub(super) fn bind_native_allocator(&mut self) -> Result<()> {
+        if self.initrd.is_some() || self.machine.is_some() || self.fresh.is_some() {
+            return Err(new_error!(
+                "bind native allocator before boot, without an archive"
+            ));
+        }
+        std::sync::Arc::get_mut(&mut self.image)
+            .ok_or_else(|| new_error!("native allocator requires a private image"))?
+            .bind_native_allocator(self.kvm.get_nr_memslots())
+    }
+
+    #[cfg(test)]
+    pub(super) fn drain_native_allocator(mut self) -> Result<(usize, u32)> {
+        let slot = self
+            .image
+            .native_allocator_slot()
+            .ok_or_else(|| new_error!("missing native allocator slot"))?;
+        let machine = self
+            .machine
+            .take()
+            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        let online = 1 + machine
+            .cpus
+            .iter()
+            .skip(1)
+            .filter(|(_, _, ap)| ap.is_some())
+            .count();
+        let (partition, _host, _lease) = machine.drain_for_checkpoint()?;
+        let dirty = partition
+            .vm
+            .get_dirty_log(slot.id, slot.bytes)
+            .map_err(|e| new_error!("read native allocator dirty log: {e}"))?;
+        Ok((online, dirty.iter().map(|word| word.count_ones()).sum()))
+    }
+
+    #[cfg(test)]
     pub(super) fn bind_fixed_fixture(&mut self, runtime: Option<(u64, usize)>) -> Result<()> {
         self.check_resume_symbols()?;
         if self.machine.is_some() || self.fresh.is_some() {
@@ -1340,15 +1376,51 @@ impl SmpSandbox {
                     .transpose()?,
                 |_| Ok(()),
             )?;
+            let registry = self.registry.as_ref();
+            #[cfg(test)]
+            let negotiation = self
+                .image
+                .native_allocator_slot()
+                .map(|slot| -> Result<_> {
+                    if machine.partition.runtime.is_none() {
+                        return Err(new_error!("allocator queries require an attached slot"));
+                    }
+                    let queried = std::sync::Arc::new(AtomicU8::new(0));
+                    let mut funcs = crate::HostFunctions::empty();
+                    for (name, value, bit) in [
+                        ("GetRuntimeRamBase", slot.gpa, 1),
+                        ("GetRuntimeRamSize", slot.bytes as u64, 2),
+                    ] {
+                        let queried = queried.clone();
+                        funcs.register_concurrent_host_function(name, move || {
+                            queried.fetch_or(bit, Ordering::Relaxed);
+                            Ok(value)
+                        })?;
+                    }
+                    let mut boot = registry.clone();
+                    for (name, entry) in funcs.into_iter() {
+                        boot.register_host_function(name, entry);
+                    }
+                    Ok((boot, queried))
+                })
+                .transpose()?;
+            #[cfg(test)]
+            let registry = negotiation.as_ref().map_or(registry, |(boot, _)| boot);
             let regs = machine.run(
                 &self.image,
                 &self.kvm,
-                &self.registry,
+                registry,
                 &self.interrupt,
                 deadline,
                 #[cfg(test)]
                 self.wait_for_park,
             )?;
+            #[cfg(test)]
+            if negotiation.is_some_and(|(_, seen)| seen.load(Ordering::Relaxed) != 3) {
+                return Err(new_error!(
+                    "native guest did not query both runtime RAM values at boot"
+                ));
+            }
             if machine
                 .mailbox
                 .read::<u64>(self.image.layout.mbx_scratch_offset())?

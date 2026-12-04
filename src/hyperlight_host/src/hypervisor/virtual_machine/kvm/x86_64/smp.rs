@@ -1177,6 +1177,94 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires KVM and the pinned paired native allocator guest"]
+    fn private_native_allocator_boot() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use hyperlight_common::flatbuffer_wrappers::function_call::{
+            FunctionCall, FunctionCallType,
+        };
+        use hyperlight_common::flatbuffer_wrappers::function_types::{ReturnType, ReturnValue};
+        use sha2::{Digest, Sha256};
+
+        let elf = std::fs::read(std::env::var("HL_NATIVE_ALLOCATOR_ELF").unwrap()).unwrap();
+        let pin = std::env::var("HL_NATIVE_ALLOCATOR_SHA256").unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&elf)), pin);
+
+        enum Event {
+            Yield(u64),
+            Exited(i32),
+        }
+        let event = Arc::new(Mutex::new(None));
+        let record = |event: Arc<Mutex<Option<Result<Event>>>>| {
+            move |next: Result<Event>| {
+                let mut observed = event.lock();
+                *observed = Some(if observed.is_some() {
+                    Err(new_error!("multiple native events at one halt"))
+                } else {
+                    next
+                });
+                Ok(0i32)
+            }
+        };
+        let on_yield = record(event.clone());
+        let on_exit = record(event.clone());
+        let mut vm = crate::SandboxBuilder::from_bytes(elf)
+            .num_vcpus(2)
+            .unwrap()
+            .scratch_size(256 << 20)
+            .concurrent_host_function(
+                "Yield",
+                move |ns: u64, flags: i32, status: i32, data: Vec<u8>| {
+                    on_yield(if flags == 0 && status == 0 && data.is_empty() {
+                        Ok(Event::Yield(ns))
+                    } else {
+                        Err(new_error!("unexpected native Yield"))
+                    })
+                },
+            )
+            .concurrent_host_function("Exited", move |code: i32| on_exit(Ok(Event::Exited(code))))
+            .prepare_smp_reference(None, false)
+            .unwrap();
+        vm.bind_native_allocator().unwrap();
+        assert!(vm.check_guest_resume().is_err());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        vm.boot(deadline).unwrap();
+        let step = FunctionCall::new(
+            "step".into(),
+            None,
+            FunctionCallType::Guest,
+            ReturnType::VecBytes,
+        );
+        let mut calls = 0;
+        loop {
+            let delay = match event.lock().take().expect("missing native event").unwrap() {
+                Event::Exited(code) => {
+                    assert_eq!(code, 0);
+                    break;
+                }
+                Event::Yield(ns) => Duration::from_nanos(ns),
+            };
+            assert!(calls < 32, "native guest exceeded Step limit");
+            assert!(delay < deadline.saturating_duration_since(Instant::now()));
+            std::thread::sleep(delay);
+            assert_eq!(
+                vm.call(&step, deadline).unwrap().into_inner().unwrap(),
+                ReturnValue::VecBytes(vec![])
+            );
+            calls += 1;
+        }
+        assert!(calls > 0);
+        let (online, dirty) = vm.drain_native_allocator().unwrap();
+        assert_eq!(online, 2);
+        assert!((1..=49_152).contains(&dirty));
+        eprintln!(
+            "native allocator: sha256={pin} calls={calls} online={online} dirty_pages={dirty}"
+        );
+    }
+
+    #[test]
     fn allocator_aperture_admission() {
         use hyperlight_common::vmem::PAGE_SIZE;
         use image::{ALLOCATOR_BYTES, ALLOCATOR_GPA, RuntimeSlot};

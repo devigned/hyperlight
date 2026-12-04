@@ -171,6 +171,15 @@ and dormant roots need separate accounting. Re-entry also needs valid
 thread stacks, TLS and allocator references on every CPU. This fixture
 does not establish those properties or enable restore for Unikraft.
 
+The private native allocator boot harness requires a separately pinned
+two-vCPU test ELF. It uses no archive or CPL0 syscall override. After
+attaching the validated 192 MiB slot, the boot registry answers
+`GetRuntimeRamBase()` and `GetRuntimeRamSize()` with unsigned 64-bit
+values. Both queries must complete before the first halt. Ordinary
+retained calls do not expose them. The harness observes native Step
+results and counts dirty slot pages only after draining the partition.
+It never rebuilds the native guest's scratch or captures its page tables.
+
 ### Image memory
 
 The guest maps every ELF segment as ordinary memory. The guest page
