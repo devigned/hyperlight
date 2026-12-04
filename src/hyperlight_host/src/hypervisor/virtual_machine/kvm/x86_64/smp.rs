@@ -1179,6 +1179,7 @@ mod tests {
     #[test]
     #[ignore = "requires KVM and the pinned paired native allocator guest"]
     fn private_native_allocator_boot() {
+        use std::io::Write;
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
@@ -1210,10 +1211,15 @@ mod tests {
         };
         let on_yield = record(event.clone());
         let on_exit = record(event.clone());
+        let console =
+            |bytes: Vec<u8>| -> Result<i32> { Ok(std::io::sink().write(&bytes)?.try_into()?) };
         let mut vm = crate::SandboxBuilder::from_bytes(elf)
             .num_vcpus(2)
             .unwrap()
             .scratch_size(256 << 20)
+            .concurrent_host_function("GetEnvVars", || Ok(String::new()))
+            .concurrent_host_function("HostWrite", console)
+            .concurrent_host_function("HostWriteErr", console)
             .concurrent_host_function(
                 "Yield",
                 move |ns: u64, flags: i32, status: i32, data: Vec<u8>| {

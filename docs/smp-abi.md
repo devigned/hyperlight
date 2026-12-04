@@ -176,7 +176,11 @@ two-vCPU test ELF. It uses no archive or CPL0 syscall override. After
 attaching the validated 192 MiB slot, the boot registry answers
 `GetRuntimeRamBase()` and `GetRuntimeRamSize()` with unsigned 64-bit
 values. Both queries must complete before the first halt. Ordinary
-retained calls do not expose them. The harness observes native Step
+retained calls do not expose them. Native boot receives the common scratch
+exception stack top, an empty command line, zero initrd base and size,
+Unix wall time in nanoseconds and the BSP's KVM TSC frequency in Hz.
+The host environment is empty. Console writes go to a sink.
+The harness observes native Step
 results and counts dirty slot pages only after draining the partition.
 It never rebuilds the native guest's scratch or captures its page tables.
 

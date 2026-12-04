@@ -1382,11 +1382,43 @@ impl SmpSandbox {
                 .image
                 .native_allocator_slot()
                 .map(|slot| -> Result<_> {
+                    use std::time::SystemTime;
+
+                    use hyperlight_common::layout::{
+                        SCRATCH_TOP_EXN_STACK_OFFSET, SCRATCH_TOP_GVA,
+                    };
+
                     if machine.partition.runtime.is_none() {
                         return Err(new_error!("allocator queries require an attached slot"));
                     }
                     let queried = std::sync::Arc::new(AtomicU8::new(0));
                     let mut funcs = crate::HostFunctions::empty();
+                    funcs.register_concurrent_host_function("GetExnStackTop", || {
+                        Ok(SCRATCH_TOP_GVA as u64 - SCRATCH_TOP_EXN_STACK_OFFSET + 1)
+                    })?;
+                    funcs.register_concurrent_host_function("GetCmdLine", || Ok(String::new()))?;
+                    for name in ["GetInitrdBase", "GetInitrdSize"] {
+                        funcs.register_concurrent_host_function(name, || Ok(0u64))?;
+                    }
+                    funcs.register_concurrent_host_function(
+                        "GetWallClockNs",
+                        || -> Result<u64> {
+                            Ok(SystemTime::now()
+                                .duration_since(SystemTime::UNIX_EPOCH)?
+                                .as_nanos()
+                                .try_into()?)
+                        },
+                    )?;
+                    let khz = machine.cpus[0]
+                        .0
+                        .get_tsc_khz()
+                        .map_err(|e| new_error!("read BSP TSC frequency: {e}"))?;
+                    if khz == 0 {
+                        return Err(new_error!("BSP TSC frequency is zero"));
+                    }
+                    funcs.register_concurrent_host_function("GetTscHz", move || {
+                        Ok(u64::from(khz) * 1000)
+                    })?;
                     for (name, value, bit) in [
                         ("GetRuntimeRamBase", slot.gpa, 1),
                         ("GetRuntimeRamSize", slot.bytes as u64, 2),
