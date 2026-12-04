@@ -3,9 +3,9 @@
 
 mod compact;
 mod file;
-#[cfg(all(test, kvm, target_arch = "x86_64"))]
+#[cfg(all(kvm, target_arch = "x86_64"))]
 pub(crate) mod smp;
-#[cfg(all(test, kvm, target_arch = "x86_64"))]
+#[cfg(all(kvm, target_arch = "x86_64"))]
 pub(crate) use file::smp as smp_file;
 mod file_tests;
 pub(crate) mod memory;

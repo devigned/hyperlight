@@ -6,7 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 * `FEATURE_SMP_SNAPSHOT_RESUME` declares generation-aware queue re-entry. SMP guests without it cannot capture or restore snapshots.
-* `SandboxBuilder::build_kvm_smp` runs an SMP ELF with 2 to 8 vCPUs on Linux x86-64 KVM. Calls retain guest state. SMP does not support snapshots or restore.
+* `SandboxBuilder::build_kvm_smp` runs an SMP ELF with 2 to 8 vCPUs on Linux x86-64 KVM. Calls retain guest state.
+* `Sandbox::capture_smp_checkpoint` writes a v7 checkpoint and continues execution. Checked restore requires the original ELF and an independently trusted capture digest. See [SMP ABI](docs/smp-abi.md).
 * Add `register_concurrent_host_function` and `SandboxBuilder::concurrent_host_function`. They register `Fn + Send + Sync` host functions that may run in several calls at once. `FnMut` functions stay serialized per function.
 
 ### Changed

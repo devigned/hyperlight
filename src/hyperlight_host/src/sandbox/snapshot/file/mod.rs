@@ -8,9 +8,9 @@ mod config;
 mod digest;
 mod fsutil;
 mod media_types;
-#[cfg(all(test, kvm, target_arch = "x86_64"))]
-pub(crate) mod smp;
 pub(crate) mod reference;
+#[cfg(all(kvm, target_arch = "x86_64"))]
+pub(crate) mod smp;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

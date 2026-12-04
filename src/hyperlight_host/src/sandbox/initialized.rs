@@ -80,7 +80,8 @@ impl SandboxStatus {
 /// memory mappings can leave the sandbox
 /// [`Unrecoverable`](SandboxStatus::Unrecoverable). Further restore attempts and
 /// guest operations are rejected. Use [`recreate()`](Self::recreate) for a
-/// single-vCPU sandbox. Discard an unrecoverable SMP sandbox.
+/// single-vCPU sandbox. For SMP use [`restore_smp_checkpoint()`](Self::restore_smp_checkpoint)
+/// with a trusted checkpoint or discard the sandbox.
 pub struct Sandbox {
     status: SandboxStatus,
     pub(crate) host_funcs: Arc<FunctionRegistry>,
@@ -155,12 +156,12 @@ pub struct SnapshotMemoryReader<'a> {
 
 enum SnapshotReadSource<'a> {
     Single(&'a crate::sandbox::snapshot::SnapshotMemoryBacking<HostSharedMemory>),
-    #[cfg(all(test, kvm, target_arch = "x86_64"))]
+    #[cfg(all(kvm, target_arch = "x86_64"))]
     Smp(&'a (dyn Fn(u64, &mut [u8]) -> Result<()> + Sync)),
 }
 
 impl<'a> SnapshotMemoryReader<'a> {
-    #[cfg(all(test, kvm, target_arch = "x86_64"))]
+    #[cfg(all(kvm, target_arch = "x86_64"))]
     pub(crate) fn smp(read: &'a (impl Fn(u64, &mut [u8]) -> Result<()> + Sync)) -> Self {
         Self {
             source: SnapshotReadSource::Smp(read),
@@ -170,7 +171,7 @@ impl<'a> SnapshotMemoryReader<'a> {
     pub fn read_exact(&self, gpa: u64, destination: &mut [u8]) -> Result<()> {
         match self.source {
             SnapshotReadSource::Single(memory) => memory.read_snapshot_gpa(gpa, destination),
-            #[cfg(all(test, kvm, target_arch = "x86_64"))]
+            #[cfg(all(kvm, target_arch = "x86_64"))]
             SnapshotReadSource::Smp(read) => read(gpa, destination),
         }
     }
@@ -197,6 +198,57 @@ fn normalize_page_table_roots(roots: Vec<u64>, active_root: u64) -> Vec<u64> {
 }
 
 impl Sandbox {
+    /// Capture a Linux x86-64 KVM SMP checkpoint in a new OCI directory.
+    /// The sandbox continues from the rebuilt state. Retain the returned
+    /// manifest digest separately from the directory, in trusted storage.
+    /// A late capture failure can leave the sandbox unrecoverable.
+    pub fn capture_smp_checkpoint(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+        options: &SnapshotOptions,
+    ) -> Result<super::snapshot::OciDigest> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        if let Backend::Smp(cpu, _) = &mut self.backend {
+            if !self.status.is_ready() {
+                return Err(HyperlightError::UnrecoverableSandbox);
+            }
+            self.status = SandboxStatus::Unrecoverable;
+            let result = cpu.capture_to_disk(
+                path.as_ref(),
+                options.scratch_size,
+                self.pt_root_finder.as_ref(),
+            );
+            if cpu.ready() {
+                self.status = SandboxStatus::Ready;
+            }
+            return result;
+        }
+        let _ = (path, options);
+        Err(HyperlightError::UnsupportedSmpOperation)
+    }
+
+    /// Replace the partition with a checkpoint of the same original ELF.
+    /// `trusted_digest` must come from a trusted capture, not the input
+    /// directory. A matching hash proves integrity, not provenance.
+    /// A valid checkpoint can recover a sandbox after terminal cancellation.
+    pub fn restore_smp_checkpoint(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+        trusted_digest: super::snapshot::OciDigest,
+    ) -> Result<()> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        if let Backend::Smp(cpu, _) = &mut self.backend {
+            self.status = SandboxStatus::Unrecoverable;
+            let result = cpu.restore_from_disk(path.as_ref(), trusted_digest);
+            if cpu.ready() {
+                self.status = SandboxStatus::Ready;
+            }
+            return result;
+        }
+        let _ = (path, trusted_digest);
+        Err(HyperlightError::UnsupportedSmpOperation)
+    }
+
     #[cfg(all(kvm, target_arch = "x86_64"))]
     pub(crate) fn from_smp(
         cpu: crate::hypervisor::virtual_machine::kvm::SmpSandbox,

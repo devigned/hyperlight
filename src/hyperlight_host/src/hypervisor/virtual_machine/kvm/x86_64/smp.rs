@@ -227,18 +227,8 @@ struct Cpu<'a> {
 }
 
 impl Cpu<'_> {
-    fn boot_long_mode(
-        &mut self,
-        kvm: &Kvm,
-        root: u64,
-        regs: kvm_bindings::kvm_regs,
-        gs_base: u64,
-    ) -> Result<()> {
-        use kvm_bindings::{
-            CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, Msrs, kvm_cpuid_entry2, kvm_msr_entry,
-        };
-        let id = u32::from(self.id);
-        let count = self.kicks.targets.len() as u32;
+    fn topology(kvm: &Kvm, id: u32, count: u32) -> Result<kvm_bindings::CpuId> {
+        use kvm_bindings::{CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, kvm_cpuid_entry2};
         let base =
             super::KvmVm::guest_cpuid(kvm).map_err(|e| new_error!("get guest CPUID: {e}"))?;
         let max_leaf = base
@@ -285,10 +275,20 @@ impl Cpu<'_> {
                 });
             }
         }
+        CpuId::from_entries(&entries).map_err(|e| new_error!("build SMP CPUID: {e}"))
+    }
+
+    fn boot_long_mode(
+        &mut self,
+        kvm: &Kvm,
+        root: u64,
+        regs: kvm_bindings::kvm_regs,
+        gs_base: u64,
+    ) -> Result<()> {
+        use kvm_bindings::{Msrs, kvm_msr_entry};
+        let id = u32::from(self.id);
         self.fd
-            .set_cpuid2(
-                &CpuId::from_entries(&entries).map_err(|e| new_error!("build SMP CPUID: {e}"))?,
-            )
+            .set_cpuid2(&Self::topology(kvm, id, self.kicks.targets.len() as u32)?)
             .map_err(|e| new_error!("set SMP CPUID: {e}"))?;
         let mut sregs =
             crate::hypervisor::regs::CommonSpecialRegisters::standard_64bit_defaults(root);
@@ -697,6 +697,13 @@ mod tests {
             let running = cpu.cpu_in_run(0);
             cpu.boot(Instant::now() + timeout).unwrap();
             let mut sandbox = crate::Sandbox::from_smp(cpu, cfg, timeout);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("unsupported");
+            assert!(matches!(
+                sandbox.capture_smp_checkpoint(&path, &Default::default()),
+                Err(crate::HyperlightError::GuestNotSmpResumeCapable)
+            ));
+            assert!(!path.exists());
             let handle = sandbox.interrupt_handle();
             assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
             std::thread::scope(|scope| {
@@ -738,7 +745,7 @@ mod tests {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
-        let (bytes, step) = smp_fixture(
+        let (bytes, _) = smp_fixture(
             &[],
             &["-DHOLD_TEST_ISR".into(), "-DSNAPSHOT_QUEUE_ABI".into()],
         );
@@ -759,12 +766,17 @@ mod tests {
         let timeout = Duration::from_secs(5);
         sandbox.wait_for_park = true;
         sandbox.boot(Instant::now() + timeout).unwrap();
-        let saved = persisted_checkpoint(&mut sandbox, 4 << 20);
-        let handle = sandbox.interrupt_handle();
         let running = sandbox.cpu_in_run(1);
+        let mut sandbox = sandbox.into_sandbox(timeout);
+        let handle = sandbox.interrupt_handle();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        let pin = sandbox
+            .capture_smp_checkpoint(&path, &Default::default())
+            .unwrap();
         let deadline = Instant::now() + timeout;
         std::thread::scope(|scope| {
-            let thread = scope.spawn(|| sandbox.call(&step, deadline));
+            let thread = scope.spawn(|| sandbox.call::<u32>("step", 7u32));
             handler.recv_timeout(timeout).unwrap();
             while !running() {
                 assert!(Instant::now() < deadline);
@@ -776,17 +788,10 @@ mod tests {
                 Err(crate::HyperlightError::ExecutionCanceledByHost())
             ));
         });
-        assert!(!sandbox.ready());
+        assert!(sandbox.status().is_unrecoverable());
         assert!(!handle.kill());
-        sandbox.restore_reference(&saved).unwrap();
-        assert_eq!(
-            sandbox
-                .call(&step, Instant::now() + timeout)
-                .unwrap()
-                .into_inner()
-                .unwrap(),
-            hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue::UInt(17)
-        );
+        sandbox.restore_smp_checkpoint(&path, pin).unwrap();
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
     }
 
     #[test]
@@ -795,12 +800,13 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use crate::sandbox::snapshot::smp::{PartitionConfig, VcpuConfig};
-        let (bytes, step) = smp_fixture(
+        let (bytes, _) = smp_fixture(
             &[],
             &[
                 "-DPRE_AP_BOUNDARY".into(),
                 "-DSNAPSHOT_QUEUE_ABI".into(),
                 "-DSTART_AP_ON_RESUME".into(),
+                "-DCHECK_FPU_RESET".into(),
             ],
         );
         let elf = goblin::elf::Elf::parse(&bytes).unwrap();
@@ -853,27 +859,14 @@ mod tests {
         loaded.vcpus.swap(0, 1);
         assert!(loaded.validate(2, boundary).is_err());
         assert!(PartitionConfig::from_json(&vec![b' '; 65537]).is_err());
-        let deadline = || Instant::now() + Duration::from_secs(5);
-        use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
-        assert_eq!(
-            sandbox
-                .call(&step, deadline())
-                .unwrap()
-                .into_inner()
-                .unwrap(),
-            ReturnValue::UInt(17)
-        );
-        let saved = persisted_checkpoint(&mut sandbox, 2 << 20);
+        let mut sandbox = sandbox.into_sandbox(Duration::from_secs(5));
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
+        let path = dir.path().join("checkpoint");
+        let options = crate::sandbox::snapshot::SnapshotOptions::default().scratch_size(2 << 20);
+        let pin = sandbox.capture_smp_checkpoint(&path, &options).unwrap();
         assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 1);
-        sandbox.restore_reference(&saved).unwrap();
-        assert_eq!(
-            sandbox
-                .call(&step, deadline())
-                .unwrap()
-                .into_inner()
-                .unwrap(),
-            ReturnValue::UInt(18)
-        );
+        sandbox.restore_smp_checkpoint(&path, pin).unwrap();
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 18);
         assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 3);
     }
 
@@ -953,57 +946,47 @@ mod tests {
         let deadline = || Instant::now() + Duration::from_secs(5);
         sandbox.wait_for_park = true;
         sandbox.boot(deadline()).unwrap();
-        for generation in 1..=2 {
-            if generation == 1 {
-                sandbox.publish_test_generation(generation).unwrap();
-            } else {
-                let counter = sandbox.image().layout.get_guest_code_gpa() as u64 + counter_offset;
-                let finder: crate::sandbox::PtRootFinder = Box::new(move |image, scratch, bsp| {
-                    use hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET;
-                    let mut value = [0; 4];
-                    image.read_exact(counter, &mut value)?;
-                    assert_eq!(u32::from_le_bytes(value), 42);
-                    assert!(image.read_exact(u64::MAX, &mut value).is_err());
-                    let offset = scratch.len() - SCRATCH_TOP_ALLOCATOR_OFFSET as usize;
-                    let end = u64::from_le_bytes(scratch[offset..offset + 8].try_into().unwrap());
-                    Ok(vec![bsp, end - 8192])
-                });
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("checkpoint");
-                let saved = sandbox
-                    .capture_reference_with_roots(8 << 20, Some(&finder))
-                    .unwrap();
-                assert_eq!(
-                    sandbox
-                        .call(&step, deadline())
-                        .unwrap()
-                        .into_inner()
-                        .unwrap(),
-                    ReturnValue::UInt(18)
-                );
-                assert_eq!(callbacks.load(Ordering::Relaxed), 6);
-                let pin = saved.save(&path).unwrap();
-                let saved = sandbox.load_reference(&path, pin).unwrap();
-                sandbox.restore_reference(&saved).unwrap();
-            }
-            let result = sandbox.call(&step, deadline()).unwrap();
-            assert_eq!(
-                result.into_inner().unwrap(),
-                ReturnValue::UInt(16 + generation as u32)
-            );
-            assert_eq!(
-                callbacks.load(Ordering::Relaxed),
-                if generation == 1 { 4 } else { 8 }
-            );
-        }
+        sandbox.publish_test_generation(1).unwrap();
+        assert_eq!(
+            sandbox
+                .call(&step, deadline())
+                .unwrap()
+                .into_inner()
+                .unwrap(),
+            ReturnValue::UInt(17)
+        );
+        assert_eq!(callbacks.load(Ordering::Relaxed), 4);
+        let counter = sandbox.image().layout.get_guest_code_gpa() as u64 + counter_offset;
+        let mut sandbox = sandbox.into_sandbox(Duration::from_secs(5));
+        let finder: crate::sandbox::PtRootFinder = Box::new(move |image, scratch, bsp| {
+            use hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET;
+            let mut value = [0; 4];
+            image.read_exact(counter, &mut value)?;
+            assert_eq!(u32::from_le_bytes(value), 42);
+            assert!(image.read_exact(u64::MAX, &mut value).is_err());
+            let offset = scratch.len() - SCRATCH_TOP_ALLOCATOR_OFFSET as usize;
+            let end = u64::from_le_bytes(scratch[offset..offset + 8].try_into().unwrap());
+            Ok(vec![bsp, end - 8192])
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        sandbox.set_pt_root_finder(finder);
+        let size = crate::sandbox::snapshot::SnapshotOptions::default().scratch_size(8 << 20);
+        let pin = sandbox.capture_smp_checkpoint(&path, &size).unwrap();
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 18);
+        assert_eq!(callbacks.load(Ordering::Relaxed), 6);
+        sandbox.restore_smp_checkpoint(&path, pin).unwrap();
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 18);
+        assert_eq!(callbacks.load(Ordering::Relaxed), 8);
+        sandbox.set_pt_root_finder(Box::new(|_, _, _| Ok(vec![])));
         assert!(matches!(
-            sandbox.capture_reference(8 << 20),
+            sandbox.capture_smp_checkpoint(dir.path().join("omitted"), &size),
             Err(crate::HyperlightError::InvalidSmpSnapshot {
                 reason: "unaccounted scratch root"
             })
         ));
         assert!(matches!(
-            sandbox.call(&step, deadline()),
+            sandbox.call::<u32>("step", 7u32),
             Err(crate::HyperlightError::UnrecoverableSandbox)
         ));
     }
@@ -1106,13 +1089,40 @@ mod tests {
 
     #[test]
     #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
-    fn persisted_host_functions_match_the_dispatch_registry() {
-        use std::time::{Duration, Instant};
+    fn checkpoint_rejects_noncanonical_lapic() {
+        let flags = [
+            "-DPRE_AP_BOUNDARY".into(),
+            "-DSNAPSHOT_QUEUE_ABI".into(),
+            "-DNONCANONICAL_LAPIC".into(),
+        ];
+        let (bytes, _) = smp_fixture(&[], &flags);
+        let mut sandbox = crate::SandboxBuilder::from_bytes(bytes)
+            .num_vcpus(2)
+            .unwrap()
+            .scratch_size(4 << 20)
+            .concurrent_host_function("echo", |n: u32| Ok(n + 10))
+            .build_kvm_smp(std::time::Duration::from_secs(5))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        assert!(matches!(
+            sandbox.capture_smp_checkpoint(&path, &Default::default()),
+            Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "noncanonical vCPU reset controls"
+            })
+        ));
+        assert!(!path.exists());
+        assert!(sandbox.status().is_ready());
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
+    }
 
-        use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn persisted_host_functions_match_the_dispatch_registry() {
+        use std::time::Duration;
         let flags = ["-DPRE_AP_BOUNDARY".into(), "-DSNAPSHOT_QUEUE_ABI".into()];
-        let (bytes, step) = smp_fixture(&[], &flags);
-        let deadline = || Instant::now() + Duration::from_secs(5);
+        let (bytes, _) = smp_fixture(&[], &flags);
+        let timeout = Duration::from_secs(5);
         let builder = || {
             crate::SandboxBuilder::from_bytes(bytes.clone())
                 .num_vcpus(2)
@@ -1121,34 +1131,45 @@ mod tests {
                 .concurrent_host_function("echo", |n: u32| Ok(n + 10))
         };
         let source = || builder().concurrent_host_function("sentinel", |n: u32| Ok(n));
-        let mut original = source().prepare_smp_reference().unwrap();
-        let call = |sandbox: &mut SmpSandbox| {
-            sandbox
-                .call(&step, deadline())
+        let mut original = source().build_kvm_smp(timeout).unwrap();
+        let call = |sandbox: &mut crate::Sandbox| sandbox.call::<u32>("step", 7u32).unwrap();
+        assert_eq!(call(&mut original), 17);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        let pin = original
+            .capture_smp_checkpoint(
+                &path,
+                &crate::sandbox::snapshot::SnapshotOptions::default().scratch_size(2 << 20),
+            )
+            .unwrap();
+        assert!(crate::sandbox::snapshot::Snapshot::load(&path, pin.clone()).is_err());
+        let other_digest = format!("sha256:{}", "a".repeat(64)).parse().unwrap();
+        assert!(
+            original
+                .restore_smp_checkpoint(&path, other_digest)
+                .is_err()
+        );
+        assert_eq!(call(&mut original), 18);
+        let mut rebuilt = source()
+            .restore_kvm_smp(&path, pin.clone(), timeout)
+            .unwrap();
+        assert_eq!(call(&mut rebuilt), 18);
+        assert!(
+            source()
+                .num_vcpus(3)
                 .unwrap()
-                .into_inner()
-                .unwrap()
-        };
-        original.boot(deadline()).unwrap();
-        assert_eq!(call(&mut original), ReturnValue::UInt(17));
+                .restore_kvm_smp(&path, pin.clone(), timeout)
+                .is_err()
+        );
         for case in 0..3 {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("checkpoint");
-            let pin = original
-                .capture_reference(4 << 20)
-                .unwrap()
-                .save(&path)
-                .unwrap();
             let mut dest = match case {
                 0 => builder(),
                 1 => builder().concurrent_host_function("sentinel", |n: u64| Ok(n)),
                 _ => source().concurrent_host_function("extra", |n: u32| Ok(n)),
             }
-            .prepare_smp_reference()
+            .build_kvm_smp(timeout)
             .unwrap();
-            dest.boot(deadline()).unwrap();
-            let saved = dest.load_reference(&path, pin).unwrap();
-            let result = dest.restore_reference(&saved);
+            let result = dest.restore_smp_checkpoint(&path, pin.clone());
             match case {
                 0 => assert!(
                     matches!(result, Err(crate::HyperlightError::SnapshotHostFunctionMismatch { missing, .. }) if missing == ["sentinel"])
@@ -1158,10 +1179,7 @@ mod tests {
                 ),
                 _ => result.unwrap(),
             }
-            assert_eq!(
-                call(&mut dest),
-                ReturnValue::UInt(if case == 2 { 18 } else { 17 })
-            );
+            assert_eq!(call(&mut dest), if case == 2 { 18 } else { 17 });
         }
     }
 

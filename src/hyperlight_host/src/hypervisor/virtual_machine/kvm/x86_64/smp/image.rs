@@ -29,9 +29,7 @@ pub(super) enum Privatization {
 }
 
 pub(super) struct Image {
-    #[cfg(test)]
     pub(super) elf_sha256: [u8; 32],
-    #[cfg(test)]
     roots: u32,
     template: ReadonlySharedMemory,
     /// Sealed baseline behind `template` under [`Privatization::HostCow`].
@@ -46,7 +44,6 @@ pub(super) struct Image {
 }
 
 impl Image {
-    #[cfg(test)]
     pub(super) fn check_kernel_gs_base(&self, base: u64) -> Result<()> {
         if base != 0 && !self.contains(base, true, false) {
             return Err(crate::HyperlightError::InvalidSmpSnapshot {
@@ -56,7 +53,6 @@ impl Image {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn check_resume_registers(
         &self,
         s: &crate::hypervisor::regs::CommonSpecialRegisters,
@@ -88,7 +84,6 @@ impl Image {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn check_table_range(&self, base: u64, limit: u64) -> Result<()> {
         let end = base
             .checked_add(limit)
@@ -107,7 +102,6 @@ impl Image {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn check_fixed_tables(
         &self,
         host: &crate::mem::shared_mem::HostSharedMemory,
@@ -152,12 +146,10 @@ impl Image {
         Ok(roots)
     }
 
-    #[cfg(test)]
     fn table_len(&self, roots: u32) -> Result<usize> {
         Self::checked_table_len(&self.layout, self.tables.len(), roots)
     }
 
-    #[cfg(test)]
     fn checked_table_len(
         layout: &SandboxMemoryLayout,
         canonical: usize,
@@ -173,7 +165,6 @@ impl Image {
         Ok(len)
     }
 
-    #[cfg(test)]
     pub(super) fn root_index(&self, gpa: u64) -> Result<u32> {
         let base = self.layout.get_pt_base_gpa();
         if gpa == base {
@@ -189,7 +180,6 @@ impl Image {
             })
     }
 
-    #[cfg(test)]
     pub(super) fn root_gpa(&self, index: u32) -> Result<u64> {
         if index >= self.roots {
             return Err(crate::HyperlightError::InvalidSmpSnapshot {
@@ -221,7 +211,6 @@ impl Image {
                 "SMP boot requires a little-endian x86-64 ELF executable"
             ));
         }
-        #[cfg(test)]
         let elf_sha256 = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
         let mut elf = ElfInfo::new(bytes)?;
         let count = config.get_num_vcpus();
@@ -308,9 +297,7 @@ impl Image {
         };
         let tables = Self::build_tables(&layout, &segments, base)?;
         Ok(Self {
-            #[cfg(test)]
             elf_sha256,
-            #[cfg(test)]
             roots: 1,
             template,
             baseline,
@@ -367,7 +354,6 @@ impl Image {
         let size = scratch.mem_size();
         let arena = self.layout.get_transport_arena();
         let table_len = self.tables.len();
-        #[cfg(test)]
         let table_len = {
             for index in 1..self.roots {
                 scratch.copy_from_slice(
@@ -571,12 +557,10 @@ impl Image {
         self.baseline.as_ref()
     }
 
-    #[cfg(test)]
     pub(super) fn checkpoint_bytes(&self) -> &[u8] {
         self.template.as_slice()
     }
 
-    #[cfg(test)]
     pub(super) fn read_checkpoint_gpa(&self, gpa: u64, dst: &mut [u8]) -> Result<()> {
         let invalid = || crate::HyperlightError::InvalidSmpSnapshot {
             reason: "root finder read outside an image segment",
@@ -601,7 +585,6 @@ impl Image {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn checkpoint_tables(
         &self,
         size: usize,
@@ -620,7 +603,6 @@ impl Image {
         Ok((layout, tables))
     }
 
-    #[cfg(test)]
     pub(super) fn with_checkpoint_bytes(
         &self,
         bytes: &[u8],
@@ -727,7 +709,6 @@ impl Partition {
     /// # Safety
     ///
     /// All vCPU workers and host callbacks must have joined.
-    #[cfg(test)]
     pub(super) unsafe fn capture_image(
         &mut self,
         image: &Image,

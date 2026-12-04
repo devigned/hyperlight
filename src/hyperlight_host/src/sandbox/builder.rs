@@ -171,8 +171,9 @@ impl SandboxBuilder {
     /// The VM persists across [`Sandbox::call`] operations. `timeout` limits
     /// guest execution at boot and on each call. Every admitted host callback
     /// must return before the operation finishes, including after cancellation.
-    /// Discard the sandbox after a terminal error. SMP does not support
-    /// snapshots, restore, dynamic mappings, debugging or crash dumps.
+    /// Recover from a terminal error with a trusted SMP checkpoint or
+    /// discard the sandbox. Dynamic mappings, debugging and crash dumps
+    /// are unsupported.
     #[cfg(all(kvm, target_arch = "x86_64"))]
     pub fn build_kvm_smp(self, timeout: std::time::Duration) -> Result<Sandbox> {
         if timeout.is_zero() {
@@ -193,6 +194,34 @@ impl SandboxBuilder {
         Err(crate::HyperlightError::MultiVcpuUnsupported {
             requested: self.cfg.get_num_vcpus(),
         })
+    }
+
+    /// Resume a checked SMP checkpoint without entering the ELF boot function.
+    /// Supply the original ELF to this builder and retain the capture digest
+    /// outside the OCI directory. Tags are not accepted.
+    pub fn restore_kvm_smp(
+        self,
+        path: impl AsRef<std::path::Path>,
+        trusted_digest: super::snapshot::OciDigest,
+        timeout: std::time::Duration,
+    ) -> Result<Sandbox> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        {
+            if timeout.is_zero() {
+                return Err(crate::new_error!("SMP operation timeout must be positive"));
+            }
+            let config = self.cfg;
+            let mut cpu = self.prepare_smp_reference()?;
+            cpu.restore_from_disk(path.as_ref(), trusted_digest)?;
+            Ok(Sandbox::from_smp(cpu, config, timeout))
+        }
+        #[cfg(not(all(kvm, target_arch = "x86_64")))]
+        {
+            let _ = (path, trusted_digest, timeout);
+            Err(crate::HyperlightError::MultiVcpuUnsupported {
+                requested: self.cfg.get_num_vcpus(),
+            })
+        }
     }
 
     /// Create the sandbox.

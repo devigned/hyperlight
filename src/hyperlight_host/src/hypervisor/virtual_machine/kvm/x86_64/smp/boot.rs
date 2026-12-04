@@ -296,11 +296,13 @@ impl Image {
             wakes: 0,
             next_cid: 1,
             dispatch: None,
+            bsp_controls: None,
         })
     }
 }
 
 struct Ap {
+    reset_controls: Option<[u8; 32]>,
     resume: u64,
     stack: u64,
     argument: u64,
@@ -317,9 +319,44 @@ struct Machine {
     wakes: u8,
     next_cid: u32,
     dispatch: Option<(u64, u64)>,
+    bsp_controls: Option<[u8; 32]>,
 }
 
 impl Machine {
+    /// Return the stopped VM with sole access to scratch. KVM dirty logs
+    /// remain available until the caller drops the partition.
+    fn drain_for_checkpoint(
+        self,
+    ) -> Result<(
+        Partition,
+        HostSharedMemory,
+        crate::mem::shared_mem::ScratchLeaseToken,
+    )> {
+        let Self {
+            mut partition,
+            host,
+            cpus,
+            h2g,
+            mailbox,
+            ..
+        } = self;
+        drop((cpus, h2g, mailbox));
+        partition.scratch = host.clone();
+        let token = partition.epoch.drain()?;
+        if !token.guards(&host)
+            || partition
+                .kicks
+                .targets
+                .iter()
+                .any(|slot| slot.lock().is_some())
+        {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "partition retains a worker or mismatched scratch lease",
+            });
+        }
+        Ok((partition, host, token))
+    }
+
     /// Close every vCPU and the VM, keeping the image memory.
     fn into_backing(self) -> Option<super::image::Backing> {
         let Self {
@@ -498,6 +535,9 @@ impl Machine {
                 },
                 0,
             )?;
+            if image.snapshot_resume {
+                self.bsp_controls = Some(SmpSandbox::fresh_controls(&bsp.fd)?);
+            }
         }
         let mut worker = epoch.admit(0, queue)?;
         let (out, done) = mpsc::channel();
@@ -515,6 +555,10 @@ impl Machine {
                             let (regs, gs, resume) = image.ap_registers(id as u8, block)?;
                             cpu.boot_long_mode(kvm, root, regs, gs)?;
                             *ap = Some(Ap {
+                                reset_controls: image
+                                    .snapshot_resume
+                                    .then(|| SmpSandbox::fresh_controls(&cpu.fd))
+                                    .transpose()?,
                                 resume,
                                 stack: regs.rsp,
                                 argument: regs.rsi,
@@ -600,9 +644,7 @@ pub(crate) struct SmpSandbox {
     registry: std::sync::Arc<FunctionRegistry>,
     #[cfg(test)]
     pub(super) wait_for_park: bool,
-    #[cfg(test)]
     generation: u64,
-    #[cfg(test)]
     fresh: Option<(std::sync::Arc<Image>, SandboxConfiguration)>,
     machine: Option<Machine>,
     kvm: Kvm,
@@ -611,7 +653,6 @@ pub(crate) struct SmpSandbox {
     interrupt: std::sync::Arc<Interrupt>,
 }
 
-#[cfg(test)]
 pub(super) struct ReferenceSnapshot {
     host_functions:
         hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunctionDetails,
@@ -620,12 +661,11 @@ pub(super) struct ReferenceSnapshot {
     state: crate::sandbox::snapshot::smp::PartitionConfig,
 }
 
-#[cfg(test)]
-pub(super) struct SavedReference(crate::sandbox::snapshot::OciDigest);
-
-#[cfg(test)]
 impl ReferenceSnapshot {
-    pub(super) fn save(self, path: &std::path::Path) -> Result<SavedReference> {
+    pub(super) fn save(
+        self,
+        path: &std::path::Path,
+    ) -> Result<crate::sandbox::snapshot::OciDigest> {
         use crate::sandbox::snapshot::smp_file::{Config, write};
         let config = Config::new(
             self.state,
@@ -633,21 +673,94 @@ impl ReferenceSnapshot {
             self.image.elf_sha256,
             &self.host_functions,
         );
-        Ok(SavedReference(write(
-            path,
-            &config,
-            self.image.checkpoint_bytes(),
-        )?))
+        write(path, &config, self.image.checkpoint_bytes())
     }
 }
 
 impl SmpSandbox {
-    /// Only a digest returned by this host's capture writer admits a checkpoint.
-    #[cfg(test)]
+    fn fresh_controls(fd: &VcpuFd) -> Result<[u8; 32]> {
+        let lapic = fd
+            .get_lapic()
+            .map_err(|e| new_error!("read fresh LAPIC: {e}"))?;
+        Self::reset_controls(fd, &lapic)
+    }
+
+    /// State that must match the fresh destination. Guest FPU/XSAVE and GP
+    /// registers are transient at fixed re-entry and are never read here.
+    fn reset_controls(fd: &VcpuFd, lapic: &kvm_bindings::kvm_lapic_state) -> Result<[u8; 32]> {
+        use kvm_bindings::{Msrs, kvm_msr_entry};
+        use sha2::{Digest, Sha256};
+
+        use crate::hypervisor::regs::{MSR_CSTAR, MSR_LSTAR, MSR_PAT, MSR_SFMASK, MSR_STAR};
+        let mut hash = Sha256::new();
+        // Each xAPIC register occupies the low word of a 16-byte slot.
+        for word in lapic.regs.as_chunks::<16>().0 {
+            hash.update([word[0] as u8, word[1] as u8, word[2] as u8, word[3] as u8]);
+        }
+        let debug = fd
+            .get_debug_regs()
+            .map_err(|e| new_error!("read debug reset controls: {e}"))?;
+        for value in debug.db.into_iter().chain([debug.dr6, debug.dr7]) {
+            hash.update(value.to_le_bytes());
+        }
+        let entries =
+            [MSR_PAT, MSR_STAR, MSR_LSTAR, MSR_CSTAR, MSR_SFMASK].map(|index| kvm_msr_entry {
+                index,
+                ..Default::default()
+            });
+        let mut msrs = Msrs::from_entries(&entries)
+            .map_err(|e| new_error!("build reset control request: {e}"))?;
+        if fd
+            .get_msrs(&mut msrs)
+            .map_err(|e| new_error!("read reset control MSRs: {e}"))?
+            != entries.len()
+        {
+            return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                reason: "incomplete reset control MSRs",
+            });
+        }
+        for entry in msrs.as_slice() {
+            hash.update(entry.data.to_le_bytes());
+        }
+        Ok(hash.finalize().into())
+    }
+
+    fn cpuid_digest(&self) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for e in Cpu::topology(&self.kvm, 0, self.cfg.get_num_vcpus())?.as_slice() {
+            for field in [e.function, e.index, e.flags, e.eax, e.ebx, e.ecx, e.edx] {
+                hash.update(field.to_le_bytes());
+            }
+        }
+        Ok(hash.finalize().into())
+    }
+    pub(crate) fn capture_to_disk(
+        &mut self,
+        path: &std::path::Path,
+        size: Option<usize>,
+        finder: Option<&crate::sandbox::PtRootFinder>,
+    ) -> Result<crate::sandbox::snapshot::OciDigest> {
+        self.capture_reference_with_roots(
+            size.unwrap_or(self.image.layout.get_scratch_size()),
+            finder,
+        )?
+        .save(path)
+    }
+
+    pub(crate) fn restore_from_disk(
+        &mut self,
+        path: &std::path::Path,
+        trusted_digest: crate::sandbox::snapshot::OciDigest,
+    ) -> Result<()> {
+        let snapshot = self.load_reference(path, trusted_digest)?;
+        self.restore_reference(&snapshot)
+    }
+
     pub(super) fn load_reference(
         &self,
         path: &std::path::Path,
-        pin: SavedReference,
+        pin: crate::sandbox::snapshot::OciDigest,
     ) -> Result<ReferenceSnapshot> {
         use crate::sandbox::snapshot::smp::VcpuConfig;
         use crate::sandbox::snapshot::smp_file;
@@ -656,7 +769,7 @@ impl SmpSandbox {
         let original = self.fresh.as_ref().map_or(&self.image, |(image, _)| image);
         let (mut cfg, bytes) = smp_file::read(
             path,
-            pin.0,
+            pin,
             original.elf_sha256,
             &original.layout,
             original.checkpoint_bytes().len(),
@@ -664,6 +777,9 @@ impl SmpSandbox {
         let invalid = |reason| crate::HyperlightError::InvalidSmpSnapshot { reason };
         let host_functions = cfg.take_host_functions();
         let state = cfg.cpus;
+        if state.cpuid_sha256 != self.cpuid_digest()? {
+            return Err(invalid("incompatible destination CPUID"));
+        }
         let mut boundaries = Vec::with_capacity(state.vcpus.len());
         for (index, cpu) in state.vcpus.iter().enumerate() {
             let VcpuConfig::OnlineParked {
@@ -703,7 +819,6 @@ impl SmpSandbox {
         self.capture_reference_with_roots(size, None)
     }
 
-    #[cfg(test)]
     pub(super) fn capture_reference_with_roots(
         &mut self,
         size: usize,
@@ -714,7 +829,6 @@ impl SmpSandbox {
         Ok(snapshot)
     }
 
-    #[cfg(test)]
     fn take_checkpoint(
         &mut self,
         size: usize,
@@ -723,25 +837,11 @@ impl SmpSandbox {
         use crate::sandbox::snapshot::smp::VcpuConfig;
         let mut state = self.captured_cpus()?;
         let (layout, tables) = self.image.checkpoint_tables(size)?;
-        let Machine {
-            mut partition,
-            host,
-            cpus,
-            h2g,
-            mailbox,
-            ..
-        } = self
+        let (mut partition, host, _reservation) = self
             .machine
             .take()
-            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
-        drop((cpus, h2g, mailbox));
-        partition.scratch = host.clone();
-        let token = partition.epoch.drain()?;
-        if !token.guards(&host) {
-            return Err(crate::HyperlightError::InvalidSmpSnapshot {
-                reason: "scratch reservation does not match",
-            });
-        }
+            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?
+            .drain_for_checkpoint()?;
         state.root_count = self.image.check_fixed_tables(&host)?;
         // SAFETY: run joins its scoped workers and callbacks before returning.
         // The exclusive sandbox borrow prevents entry until the copy completes.
@@ -780,7 +880,6 @@ impl SmpSandbox {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn restore_reference(&mut self, snapshot: &ReferenceSnapshot) -> Result<()> {
         use hyperlight_common::layout::SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET;
         use kvm_bindings::{Msrs, kvm_msr_entry};
@@ -843,6 +942,7 @@ impl SmpSandbox {
                 root_pt_index,
                 sregs,
                 kernel_gs_base,
+                reset_controls_sha256,
                 ..
             } = cpu
             else {
@@ -865,6 +965,11 @@ impl SmpSandbox {
             // Configure topology and reset LAPIC on a fresh vCPU, before any entry.
             let mut cpu = machine.partition.bind(id as u8, fd);
             cpu.boot_long_mode(&self.kvm, root, regs, sregs.gs.base)?;
+            if Self::fresh_controls(&cpu.fd)? != *reset_controls_sha256 {
+                return Err(crate::HyperlightError::InvalidSmpSnapshot {
+                    reason: "noncanonical vCPU reset controls",
+                });
+            }
             cpu.fd
                 .set_sregs(&(&sregs).into())
                 .map_err(|e| new_error!("install resume registers: {e}"))?;
@@ -884,9 +989,11 @@ impl SmpSandbox {
             }
             let ap = if id == 0 {
                 machine.dispatch = Some((resume_entry_gva, resume_sp_gva));
+                machine.bsp_controls = Some(*reset_controls_sha256);
                 None
             } else {
                 Some(Ap {
+                    reset_controls: Some(*reset_controls_sha256),
                     resume: resume_entry_gva,
                     stack: resume_sp_gva,
                     argument,
@@ -896,6 +1003,9 @@ impl SmpSandbox {
             machine.cpus.push((cpu.fd, queue, ap));
         }
         machine.next_cid = state.next_cid;
+        if let Some(old) = self.machine.take() {
+            drop(old.drain_for_checkpoint()?);
+        }
         self.machine = Some(machine);
         self.fresh
             .get_or_insert_with(|| (self.image.clone(), self.cfg));
@@ -926,9 +1036,7 @@ impl SmpSandbox {
             registry: std::sync::Arc::new(registry),
             #[cfg(test)]
             wait_for_park: false,
-            #[cfg(test)]
             generation: 0,
-            #[cfg(test)]
             fresh: None,
             machine: None,
             image: std::sync::Arc::new(Image::load(bytes, cfg, mode)?),
@@ -960,6 +1068,12 @@ impl SmpSandbox {
     #[cfg(test)]
     pub(super) fn image(&self) -> &Image {
         &self.image
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_sandbox(self, timeout: Duration) -> crate::Sandbox {
+        let config = self.cfg;
+        crate::Sandbox::from_smp(self, config, timeout)
     }
 
     #[cfg(test)]
@@ -1003,7 +1117,6 @@ impl SmpSandbox {
 
     /// Begin a fresh instance. Calls never enter this path.
     pub(crate) fn boot(&mut self, deadline: Instant) -> Result<kvm_regs> {
-        #[cfg(test)]
         if let Some((image, cfg)) = self.fresh.take() {
             (self.image, self.cfg) = (image, cfg);
         }
@@ -1042,7 +1155,6 @@ impl SmpSandbox {
             Ok((machine, regs))
         })?;
         self.machine = Some(machine);
-        #[cfg(test)]
         {
             self.generation = 0;
         }
@@ -1108,7 +1220,6 @@ impl SmpSandbox {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn captured_cpus(&self) -> Result<crate::sandbox::snapshot::smp::PartitionConfig> {
         use kvm_bindings::{Msrs, kvm_msr_entry};
 
@@ -1220,18 +1331,28 @@ impl SmpSandbox {
             }
             let kernel_gs_base = msrs.as_slice()[0].data;
             self.image.check_kernel_gs_base(kernel_gs_base)?;
+            let reset_controls_sha256 = Self::reset_controls(fd, &lapic)?;
+            let expected = match ap {
+                Some(ap) => ap.reset_controls,
+                None => machine.bsp_controls,
+            };
+            if Some(reset_controls_sha256) != expected {
+                return Err(invalid("noncanonical vCPU reset controls"));
+            }
             vcpus.push(VcpuConfig::OnlineParked {
                 id,
                 resume_entry_gva: entry,
                 resume_sp_gva: stack,
                 argument,
                 kernel_gs_base,
+                reset_controls_sha256,
                 root_pt_index,
                 sregs: Box::new(sregs),
             });
         }
         let root_count = u32::BITS - roots.leading_zeros();
         let config = PartitionConfig {
+            cpuid_sha256: self.cpuid_digest()?,
             root_count,
             guest_features: RESUME_FEATURES,
             num_vcpus: machine.cpus.len() as u32,
@@ -1261,6 +1382,7 @@ impl SmpSandbox {
             wakes,
             next_cid,
             dispatch,
+            bsp_controls,
         } = self
             .machine
             .take()
@@ -1291,6 +1413,7 @@ impl SmpSandbox {
             wakes,
             next_cid,
             dispatch,
+            bsp_controls,
         });
         self.generation = generation;
         Ok(())

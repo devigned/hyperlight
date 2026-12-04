@@ -1921,7 +1921,7 @@ unsafe impl Send for ReadonlySharedMemory {}
 unsafe impl Sync for ReadonlySharedMemory {}
 
 impl ReadonlySharedMemory {
-    #[cfg(any(test, hvf))]
+    #[cfg(any(test, hvf, all(kvm, target_arch = "x86_64")))]
     pub(crate) fn from_bytes(contents: &[u8], guest_mapped_size: usize) -> Result<Self> {
         if guest_mapped_size > contents.len() || !guest_mapped_size.is_multiple_of(page_size::get())
         {
@@ -2259,7 +2259,6 @@ impl PrivateFileView {
     /// # Safety
     ///
     /// No vCPU may write the view while the slice lives.
-    #[cfg(test)]
     pub(crate) unsafe fn as_slice(&self) -> &[u8] {
         // SAFETY: The caller excludes concurrent writers. The range is mapped.
         unsafe { std::slice::from_raw_parts(self.base_addr() as *const u8, self.mem_size()) }

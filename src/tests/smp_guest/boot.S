@@ -22,6 +22,18 @@ _start:
     cmp $4096, %esi
     jne bad_boot
 #ifdef PRE_AP_BOUNDARY
+#ifdef CHECK_FPU_RESET
+    sub $8, %rsp
+    movl $0x077f, (%rsp)
+    fldcw (%rsp)
+    movl $0x3f80, (%rsp)
+    ldmxcsr (%rsp)
+    add $8, %rsp
+#endif
+#ifdef NONCANONICAL_LAPIC
+    mov $0xfee00320, %eax
+    movl $0x100f1, (%rax)
+#endif
     call init_calls
     lea dispatch(%rip), %rax
     outl %eax, $108
@@ -87,6 +99,19 @@ dispatch:
 #ifdef SNAPSHOT_QUEUE_ABI
 .global _hyperlight_bsp_dispatch
 _hyperlight_bsp_dispatch:
+#ifdef CHECK_FPU_RESET
+    cmpq $0, -0x1020
+    je 4f
+    sub $8, %rsp
+    fnstcw (%rsp)
+    cmpw $0x037f, (%rsp)
+    jne bad_boot
+    stmxcsr (%rsp)
+    cmpl $0x1f80, (%rsp)
+    jne bad_boot
+    add $8, %rsp
+4:
+#endif
     xor %edi, %edi
     call refresh_queues
 #endif

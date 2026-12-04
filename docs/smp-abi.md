@@ -44,10 +44,15 @@ name executable entry addresses. `_hyperlight_bsp_stack_top` and
 `_hyperlight_apN_stack_top` (N starts at 1) name aligned tops of writable
 stacks. Missing symbols do not prevent fresh boot or retained calls.
 
-The KVM reference tests write a v7 OCI checkpoint to a new directory.
-The host retains the manifest digest returned by capture. Reload requires
-that digest, the original ELF, the same CPU count and matching transport
-geometry. One layer holds the image bytes. The host checks immutable
+`Sandbox::capture_smp_checkpoint(path, options)` writes a v7 OCI
+checkpoint to a new directory and continues on rebuilt roots. Keep
+the returned manifest digest in trusted storage separate from the
+directory. Retain the original ELF and sandbox configuration.
+`Sandbox::restore_smp_checkpoint(path, trusted_digest)` replaces the
+partition. `SandboxBuilder::restore_kvm_smp` creates a destination from
+the original ELF without running its boot entry. Restore requires the
+same CPU count, guest CPUID and transport geometry. One layer holds the
+image bytes. The host checks immutable
 ranges against the ELF and rebuilds the page tables and queues. Up to
 eight roots can share the original lower-level mappings. Capture checks
 the BSP root, each online AP root and roots supplied by the root finder.
@@ -55,9 +60,24 @@ Unaccounted scratch pages and changed mappings are rejected. Each online
 CPU receives its own recorded root index when scratch is rebuilt.
 Each online CPU retains its kernel GS base across restore. The base must
 be zero or point into writable image memory. All CPUs use one saved TSC.
+Fixed re-entry discards GP and floating-point state, including x87 and
+MXCSR control words. Each CPU starts with the fresh KVM floating-point
+environment. Guest code must initialize any nondefault environment on
+re-entry. Capture rejects noncanonical LAPIC, debug, PAT and syscall
+control state. Custom guest MSRs are unsupported.
 Restore requires a matching signature for every host function recorded
 at capture. The destination may register additional functions.
-This format is experimental. The public snapshot writer still emits v6.
+The digest checks file integrity. It proves provenance only if the
+caller obtained it from a trusted capture. Do not read the expected
+digest from the input directory, its index or a tag. `Snapshot::load`
+and `Sandbox::from_snapshot` remain single-vCPU interfaces.
+
+Capture requires every online AP to have retired an indefinite park,
+with no pending wake, interrupt or timer. Failure before partition
+teardown leaves the live VM intact. A failure during teardown or
+reconstruction can leave it `Unrecoverable`. Restore a prior trusted
+checkpoint or discard it. If writing the directory fails after a
+successful capture, the live VM continues on the rebuilt state.
 
 ### Configuration
 
@@ -73,7 +93,7 @@ Use `SandboxBuilder::build_kvm_smp(timeout)` for 2 to 8 vCPUs on Linux
 x86-64 KVM. Other backends return `MultiVcpuUnsupported`. `build()` is
 the single-vCPU path. SMP requires a fresh ELF, no external mappings,
 and the default reset and retry policies. Debuggers, custom MSRs, log
-level overrides, core dumps, snapshots and restore are unsupported.
+level overrides and core dumps are unsupported.
 The configured kick signal must be unblocked on worker threads.
 
 ### Image memory
@@ -150,8 +170,8 @@ At BSP halt the host stops entry and lets admitted exits finish their
 queue transactions. It joins every worker before reading the correlated
 reply. An AP error during drain invalidates the call. A host kill closes
 entry and queue access. The caller waits for any active callback to
-return. A cancelled call leaves the instance `Unrecoverable`. Discard
-it and build another. An H2G request rejected for lack of capacity
+return. A cancelled call leaves the instance `Unrecoverable`. Restore a
+prior trusted checkpoint or discard it. An H2G request rejected for lack of capacity
 leaves the instance ready for a smaller request.
 
 An AP stopped between calls retains its registers, pending I/O, LAPIC

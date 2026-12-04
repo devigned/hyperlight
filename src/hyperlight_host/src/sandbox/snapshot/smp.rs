@@ -17,6 +17,7 @@ pub(crate) const RESUME_FEATURES: u64 = FEATURE_SMP | FEATURE_SMP_SNAPSHOT_RESUM
 pub(crate) struct PartitionConfig {
     pub guest_features: u64,
     pub num_vcpus: u32,
+    pub cpuid_sha256: [u8; 32],
     pub tsc: u64,
     pub next_cid: u32,
     pub generation: u64,
@@ -36,12 +37,14 @@ pub(crate) enum VcpuConfig {
         resume_sp_gva: u64,
         argument: u64,
         kernel_gs_base: u64,
+        reset_controls_sha256: [u8; 32],
         root_pt_index: u32,
         sregs: Box<CommonSpecialRegisters>,
     },
 }
 
 impl PartitionConfig {
+    #[cfg(test)]
     pub(crate) fn from_json(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > 64 * 1024 {
             return Err(HyperlightError::InvalidSmpSnapshot {
