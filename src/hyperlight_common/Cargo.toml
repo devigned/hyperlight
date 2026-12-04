@@ -36,6 +36,7 @@ tracing = ["dep:tracing"]
 fuzzing = ["dep:arbitrary"]
 trace_guest = []
 mem_profile = []
+test-queue-observation = []
 std = ["thiserror/std", "log/std", "tracing?/std"]
 
 [dev-dependencies]

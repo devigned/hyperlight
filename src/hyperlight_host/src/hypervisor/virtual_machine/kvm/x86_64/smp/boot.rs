@@ -31,6 +31,35 @@ enum Action {
     Park(Option<Instant>),
 }
 
+fn pending_events(events: &kvm_bindings::kvm_vcpu_events) -> bool {
+    [
+        events.exception.injected,
+        events.exception.pending,
+        events.interrupt.injected,
+        events.interrupt.shadow,
+        events.nmi.injected,
+        events.nmi.pending,
+        events.nmi.masked,
+        events.smi.smm,
+        events.smi.pending,
+        events.smi.smm_inside_nmi,
+        events.smi.latched_init,
+        events.triple_fault.pending,
+    ]
+    .into_iter()
+    .any(|flag| flag != 0)
+}
+
+fn pending_lapic(lapic: &kvm_bindings::kvm_lapic_state) -> bool {
+    // xAPIC ISR and IRR each occupy eight 32-bit words at 16-byte strides.
+    [0x100, 0x200].into_iter().any(|base| {
+        (0..8).any(|word| {
+            let offset = base + 16 * word;
+            lapic.regs[offset..offset + 4] != [0; 4]
+        })
+    }) || lapic.regs[0x380..0x384] != [0; 4]
+}
+
 struct WorkerCompletion<'a>(&'a mpsc::Sender<Result<kvm_regs>>);
 
 impl Drop for WorkerCompletion<'_> {
@@ -1243,6 +1272,124 @@ impl SmpSandbox {
     }
 
     #[cfg(test)]
+    pub(super) fn observe_native_park(&self) -> Result<()> {
+        use kvm_bindings::{
+            KVM_MAX_CPUID_ENTRIES, KVM_VCPUEVENT_VALID_NMI_PENDING, KVM_VCPUEVENT_VALID_PAYLOAD,
+            KVM_VCPUEVENT_VALID_SHADOW, KVM_VCPUEVENT_VALID_SMM, KVM_VCPUEVENT_VALID_TRIPLE_FAULT,
+            Msrs, kvm_msr_entry,
+        };
+
+        use crate::hypervisor::regs::MSR_TSC_DEADLINE;
+
+        let m = self
+            .machine
+            .as_ref()
+            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        let [(_, _, None), (_, _, Some(ap))] = &m.cpus[..] else {
+            return Err(new_error!("native park requires both CPUs online"));
+        };
+        // A successful first call retires BSP Halt, joins all exit handlers,
+        // waits for idle workers and copies, and consumes the matching H2G result.
+        if self.image.native_allocator_slot().is_none()
+            || m.next_cid != 2
+            || m.wakes != 0
+            || ap.park != Some((None, true))
+            || m.partition
+                .kicks
+                .targets
+                .iter()
+                .any(|target| target.lock().is_some())
+            || m.h2g.avail_cursor() != m.h2g.used_cursor()
+        {
+            return Err(new_error!(
+                "native first Step did not reach an idle boundary"
+            ));
+        }
+        let root = self.image.layout.get_pt_base_gpa();
+        let msrs = self
+            .kvm
+            .get_msr_index_list()
+            .map_err(|e| new_error!("list KVM MSRs: {e}"))?;
+        for (id, (fd, lane, _)) in m.cpus.iter().enumerate() {
+            if !lane
+                .test_request_lane_idle()
+                .map_err(|e| new_error!("observe G2H lane {id}: {e}"))?
+            {
+                return Err(new_error!("G2H lane {id} has outstanding work"));
+            }
+            let cr3 = fd
+                .get_sregs()
+                .map_err(|e| new_error!("read vCPU {id} CR3: {e}"))?
+                .cr3;
+            if cr3 != root {
+                return Err(new_error!("vCPU {id} CR3 differs from the adopted root"));
+            }
+            let events = fd
+                .get_vcpu_events()
+                .map_err(|e| new_error!("read vCPU {id} events: {e}"))?;
+            let required = KVM_VCPUEVENT_VALID_NMI_PENDING
+                | KVM_VCPUEVENT_VALID_SHADOW
+                | KVM_VCPUEVENT_VALID_SMM;
+            if events.flags & required != required {
+                return Err(new_error!(
+                    "vCPU {id} lacks required event readback: {:#x}",
+                    events.flags
+                ));
+            }
+            if pending_events(&events) {
+                return Err(new_error!(
+                    "vCPU {id} has an outstanding architectural event"
+                ));
+            }
+            let lapic = fd
+                .get_lapic()
+                .map_err(|e| new_error!("read vCPU {id} LAPIC: {e}"))?;
+            if pending_lapic(&lapic) || lapic.regs[0x390..0x394] != [0; 4] {
+                return Err(new_error!("vCPU {id} LAPIC interrupt or timer pending"));
+            }
+            let cpuid = fd
+                .get_cpuid2(KVM_MAX_CPUID_ENTRIES)
+                .map_err(|e| new_error!("read vCPU {id} CPUID: {e}"))?;
+            let deadline_exposed = cpuid
+                .as_slice()
+                .iter()
+                .find(|e| e.function == 1)
+                .ok_or_else(|| new_error!("vCPU {id} has no CPUID feature leaf"))?
+                .ecx
+                & (1 << 24)
+                != 0;
+            let timer_mode = (lapic.regs[0x322] as u8 >> 1) & 3;
+            let deadline = if msrs.as_slice().contains(&MSR_TSC_DEADLINE) {
+                let mut value = Msrs::from_entries(&[kvm_msr_entry {
+                    index: MSR_TSC_DEADLINE,
+                    ..Default::default()
+                }])
+                .map_err(|e| new_error!("build TSC-deadline query: {e}"))?;
+                let count = fd
+                    .get_msrs(&mut value)
+                    .map_err(|e| new_error!("read vCPU {id} TSC deadline: {e}"))?;
+                (count == 1).then(|| value.as_slice()[0].data)
+            } else {
+                None
+            };
+            if timer_mode == 3
+                || deadline.is_some_and(|tsc| tsc != 0)
+                || (deadline.is_none() && (deadline_exposed || timer_mode == 2))
+            {
+                return Err(new_error!(
+                    "vCPU {id} TSC deadline nonzero or unavailable in deadline-capable state: {deadline:?}"
+                ));
+            }
+            eprintln!(
+                "native park: cpu={id} cr3={cr3:#x} exception_pending_separate={} triple_fault_readable={} tsc_deadline={deadline:?} deadline_exposed={deadline_exposed}",
+                events.flags & KVM_VCPUEVENT_VALID_PAYLOAD != 0,
+                events.flags & KVM_VCPUEVENT_VALID_TRIPLE_FAULT != 0
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn bind_fixed_fixture(&mut self, runtime: Option<(u64, usize)>) -> Result<()> {
         self.check_resume_symbols()?;
         if self.machine.is_some() || self.fresh.is_some() {
@@ -1620,36 +1767,13 @@ impl SmpSandbox {
             let events = fd
                 .get_vcpu_events()
                 .map_err(|e| new_error!("read vCPU {id} events: {e}"))?;
-            if [
-                events.exception.injected,
-                events.exception.pending,
-                events.interrupt.injected,
-                events.interrupt.shadow,
-                events.nmi.injected,
-                events.nmi.pending,
-                events.nmi.masked,
-                events.smi.smm,
-                events.smi.pending,
-                events.smi.smm_inside_nmi,
-                events.smi.latched_init,
-                events.triple_fault.pending,
-            ]
-            .into_iter()
-            .any(|flag| flag != 0)
-            {
+            if pending_events(&events) {
                 return Err(invalid("vCPU has an outstanding architectural event"));
             }
             let lapic = fd
                 .get_lapic()
                 .map_err(|e| new_error!("read vCPU {id} LAPIC: {e}"))?;
-            // xAPIC ISR and IRR each occupy eight 32-bit words at 16-byte strides.
-            if [0x100, 0x200].into_iter().any(|base| {
-                (0..8).any(|word| {
-                    let offset = base + 16 * word;
-                    lapic.regs[offset..offset + 4] != [0; 4]
-                })
-            }) || lapic.regs[0x380..0x384] != [0; 4]
-            {
+            if pending_lapic(&lapic) {
                 return Err(invalid("vCPU has an outstanding LAPIC interrupt or timer"));
             }
             let sregs = fd

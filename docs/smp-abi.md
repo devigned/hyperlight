@@ -184,6 +184,14 @@ The harness observes native Step
 results and counts dirty slot pages only after draining the partition.
 It never rebuilds the native guest's scratch or captures its page tables.
 
+The separate `rampark` test takes `HL_NATIVE_RAMPARK_ELF` and its independent
+`HL_NATIVE_RAMPARK_SHA256`. Boot and the first `step` each yield without a
+deadline. After the first call joins, the host checks both CR3s against the
+layout root, the retired indefinite AP park, the request lanes and KVM's
+reported interrupt and timer state. It reports optional readback limits.
+The second `step` runs on the same VM and must exit with status zero.
+This boundary does not authorize capture or scratch replacement.
+
 ### Image memory
 
 The guest maps every ELF segment as ordinary memory. The guest page

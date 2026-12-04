@@ -1179,6 +1179,21 @@ mod tests {
     #[test]
     #[ignore = "requires KVM and the pinned paired native allocator guest"]
     fn private_native_allocator_boot() {
+        native_allocator(AllocatorGuest::Ramstep);
+    }
+
+    #[test]
+    #[ignore = "requires KVM and the pinned paired native park guest"]
+    fn private_native_allocator_park() {
+        native_allocator(AllocatorGuest::Rampark);
+    }
+
+    enum AllocatorGuest {
+        Ramstep,
+        Rampark,
+    }
+
+    fn native_allocator(guest: AllocatorGuest) {
         use std::io::Write;
         use std::sync::Arc;
         use std::time::{Duration, Instant};
@@ -1189,8 +1204,12 @@ mod tests {
         use hyperlight_common::flatbuffer_wrappers::function_types::{ReturnType, ReturnValue};
         use sha2::{Digest, Sha256};
 
-        let elf = std::fs::read(std::env::var("HL_NATIVE_ALLOCATOR_ELF").unwrap()).unwrap();
-        let pin = std::env::var("HL_NATIVE_ALLOCATOR_SHA256").unwrap();
+        let prefix = match guest {
+            AllocatorGuest::Ramstep => "HL_NATIVE_ALLOCATOR",
+            AllocatorGuest::Rampark => "HL_NATIVE_RAMPARK",
+        };
+        let elf = std::fs::read(std::env::var(format!("{prefix}_ELF")).unwrap()).unwrap();
+        let pin = std::env::var(format!("{prefix}_SHA256")).unwrap();
         assert_eq!(hex::encode(Sha256::digest(&elf)), pin);
 
         enum Event {
@@ -1243,23 +1262,50 @@ mod tests {
             FunctionCallType::Guest,
             ReturnType::VecBytes,
         );
-        let mut calls = 0;
-        loop {
-            let delay = match event.lock().take().expect("missing native event").unwrap() {
-                Event::Exited(code) => {
-                    assert_eq!(code, 0);
-                    break;
-                }
-                Event::Yield(ns) => Duration::from_nanos(ns),
-            };
-            assert!(calls < 32, "native guest exceeded Step limit");
-            assert!(delay < deadline.saturating_duration_since(Instant::now()));
-            std::thread::sleep(delay);
+        let observed = || event.lock().take().expect("missing native event").unwrap();
+        let call = |vm: &mut SmpSandbox| {
             assert_eq!(
                 vm.call(&step, deadline).unwrap().into_inner().unwrap(),
                 ReturnValue::VecBytes(vec![])
             );
-            calls += 1;
+        };
+        let mut calls = 0;
+        match guest {
+            AllocatorGuest::Ramstep => loop {
+                let delay = match observed() {
+                    Event::Exited(code) => {
+                        assert_eq!(code, 0);
+                        break;
+                    }
+                    Event::Yield(ns) => Duration::from_nanos(ns),
+                };
+                assert!(calls < 32, "native guest exceeded Step limit");
+                assert!(delay < deadline.saturating_duration_since(Instant::now()));
+                std::thread::sleep(delay);
+                call(&mut vm);
+                calls += 1;
+            },
+            AllocatorGuest::Rampark => {
+                assert!(
+                    matches!(observed(), Event::Yield(0)),
+                    "expected untimed boot Yield"
+                );
+                vm.wait_for_park = true;
+                call(&mut vm);
+                calls += 1;
+                assert!(
+                    matches!(observed(), Event::Yield(0)),
+                    "expected untimed first Step Yield"
+                );
+                vm.observe_native_park().unwrap();
+                vm.wait_for_park = false;
+                call(&mut vm);
+                calls += 1;
+                assert!(
+                    matches!(observed(), Event::Exited(0)),
+                    "expected final Exited(0)"
+                );
+            }
         }
         assert!(calls > 0);
         let (online, dirty) = vm.drain_native_allocator().unwrap();

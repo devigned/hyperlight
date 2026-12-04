@@ -676,6 +676,13 @@ impl<M: MemOps + Clone, N: Notifier> VirtqConsumer<M, N> {
         self.inner.used_cursor()
     }
 
+    /// Observe an idle request lane without consuming its next descriptor.
+    #[cfg(feature = "test-queue-observation")]
+    #[doc(hidden)]
+    pub fn test_request_lane_idle(&self) -> Result<bool, VirtqError> {
+        Ok(self.inner.num_inflight() == 0 && !self.inner.peek_available()?)
+    }
+
     /// Configure event suppression for available buffer notifications.
     ///
     /// This controls when the driver (producer) signals us about new buffers:
@@ -1108,6 +1115,21 @@ mod tests {
         }
 
         producer.drain(drop).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "test-queue-observation")]
+    fn observation_distinguishes_available_and_inflight_without_consuming() {
+        let ring = make_ring(16);
+        let (mut producer, mut consumer, _) = make_test_producer(&ring);
+        assert!(consumer.test_request_lane_idle().unwrap());
+        let chain = producer.chain().writable(16).build().unwrap();
+        producer.submit(chain).unwrap();
+        assert!(!consumer.test_request_lane_idle().unwrap());
+        let (recv, reply) = poll_data(&mut consumer);
+        assert!(!consumer.test_request_lane_idle().unwrap());
+        consumer.complete(recv, reply).unwrap();
+        assert!(consumer.test_request_lane_idle().unwrap());
     }
 
     #[test]
