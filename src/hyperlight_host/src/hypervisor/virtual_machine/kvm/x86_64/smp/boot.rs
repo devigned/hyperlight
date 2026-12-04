@@ -27,7 +27,7 @@ use crate::{Result, new_error};
 #[cfg(test)]
 mod rampark;
 #[cfg(test)]
-pub(super) use rampark::ELF_SHA256 as RAMPARK_SHA256;
+pub(super) use rampark::ParkFixture;
 
 enum Action {
     Continue,

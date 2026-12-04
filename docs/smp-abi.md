@@ -200,6 +200,14 @@ land in runtime RAM. The host reads no target data. Stack, TLS, auxiliary
 stack, idle SP and page table ownership remain unverified. After exit the
 test checks only the fixed completion count and result, `(1, 167)`.
 
+The bounded variant takes `HL_NATIVE_BOUNDED_RAMPARK_ELF` and
+`HL_NATIVE_BOUNDED_RAMPARK_SHA256`. Only its pinned ELF admits four
+additional AP1 translations: worker stack carry and TLS subtotal in
+`[0x1000000000, 0x1000200000)`, and auxiliary stack tail and idle saved
+SP in `[0x1000201000, 0x10003fc000)`. The host checks all seven typed
+spans before translating their starts. This does not establish individual
+VMA identity, full stack backing or page table ownership.
+
 ### Image memory
 
 The guest maps every ELF segment as ordinary memory. The guest page
