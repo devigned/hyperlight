@@ -526,6 +526,7 @@ impl Machine {
                     ..Default::default()
                 },
                 0,
+                image.cpl0_syscall_entry,
             )?;
             if image.snapshot_resume {
                 self.bsp_controls = Some(SmpSandbox::fresh_controls(&bsp.fd)?);
@@ -545,7 +546,7 @@ impl Machine {
                             .ok_or_else(|| new_error!("AP {id} already started"))?;
                         if let Some(block) = start {
                             let (regs, gs, resume) = image.ap_registers(id as u8, block)?;
-                            cpu.boot_long_mode(kvm, root, regs, gs)?;
+                            cpu.boot_long_mode(kvm, root, regs, gs, image.cpl0_syscall_entry)?;
                             *ap = Some(Ap {
                                 reset_controls: image
                                     .snapshot_resume
@@ -959,7 +960,7 @@ impl SmpSandbox {
             };
             // Configure topology and reset LAPIC on a fresh vCPU, before any entry.
             let mut cpu = machine.partition.bind(id as u8, fd);
-            cpu.boot_long_mode(&self.kvm, root, regs, sregs.gs.base)?;
+            cpu.boot_long_mode(&self.kvm, root, regs, sregs.gs.base, None)?;
             if Self::fresh_controls(&cpu.fd)? != *reset_controls_sha256 {
                 return Err(crate::HyperlightError::InvalidSmpSnapshot {
                     reason: "noncanonical vCPU reset controls",
@@ -1018,8 +1019,16 @@ impl SmpSandbox {
         cfg: SandboxConfiguration,
         registry: FunctionRegistry,
         initrd: Option<(u64, Vec<u8>)>,
+        cpl0_syscalls: bool,
     ) -> Result<Self> {
-        Self::with_privatization(bytes, cfg, Privatization::HostCow, registry, initrd)
+        Self::with_privatization(
+            bytes,
+            cfg,
+            Privatization::HostCow,
+            registry,
+            initrd,
+            cpl0_syscalls,
+        )
     }
 
     pub(super) fn with_privatization(
@@ -1028,8 +1037,9 @@ impl SmpSandbox {
         mode: Privatization,
         registry: FunctionRegistry,
         initrd: Option<(u64, Vec<u8>)>,
+        cpl0_syscalls: bool,
     ) -> Result<Self> {
-        let image = Image::load(bytes, cfg, mode)?;
+        let image = Image::load(bytes, cfg, mode, cpl0_syscalls)?;
         let kvm = Kvm::new().map_err(|e| new_error!("open KVM: {e}"))?;
         let initrd = initrd
             .map(|(gpa, bytes)| image.seal_initrd(gpa, bytes, kvm.get_nr_memslots()))
@@ -1221,6 +1231,11 @@ impl SmpSandbox {
     }
 
     pub(crate) fn check_guest_resume(&self) -> Result<()> {
+        if self.image.cpl0_syscall_entry.is_some() {
+            return Err(new_error!(
+                "SMP checkpoints do not support CPL0 syscall entry"
+            ));
+        }
         if self.initrd.is_some() {
             return Err(new_error!(
                 "SMP checkpoints do not support an external initrd"

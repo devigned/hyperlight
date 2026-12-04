@@ -109,6 +109,19 @@ protection. The x86 KVM slot does not enforce NX. Non-execution depends on
 the guest kernel's page tables. The archive cannot be replaced. Checkpoint
 capture and restore are unsupported because v7 binds only the original ELF.
 
+`build_kvm_smp_with_cpl0_syscalls(timeout, initrd)` selects a same-privilege
+x86-64 ABI for fresh boot. The original ELF must define one global, sized
+function `_hyperlight_cpl0_syscall_v1` in file-backed RX code. Before the
+first entry on each vCPU, the host sets LSTAR to its loaded address, both
+STAR selector fields to `0x08`, and SFMASK to TF | IF | DF | NT | AC.
+The guest MSR filter stays default-deny with only TSC_AUX readable.
+
+The guest runs applications at CPL0 and returns there. It supplies kernel
+CS `0x08` and SS `0x10`, initializes the GS base used by `swapgs` on each
+vCPU, and maintains thread TLS and an auxiliary stack across scheduling.
+The host neither initializes thread state nor verifies the handler's behavior.
+This configuration does not support checkpoints.
+
 ### Image memory
 
 The guest maps every ELF segment as ordinary memory. The guest page

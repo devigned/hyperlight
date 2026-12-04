@@ -5,6 +5,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Prerelease] - Unreleased
 
 ### Added
+* `SandboxBuilder::build_kvm_smp_with_cpl0_syscalls` sets a fixed syscall entry for compatible Linux x86-64 KVM SMP guests. See [SMP ABI](docs/smp-abi.md).
 * `SandboxBuilder::build_kvm_smp_with_initrd` boots a fresh SMP ELF with one read-only archive at a fixed GPA below or at 4 GiB. Checkpoints are unsupported for this configuration.
 * `FEATURE_SMP_SNAPSHOT_RESUME` declares generation-aware queue re-entry. SMP guests without it cannot capture or restore snapshots.
 * `SandboxBuilder::build_kvm_smp` runs an SMP ELF with 2 to 8 vCPUs on Linux x86-64 KVM. Calls retain guest state.

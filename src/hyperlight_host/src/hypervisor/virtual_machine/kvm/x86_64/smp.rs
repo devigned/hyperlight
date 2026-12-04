@@ -286,6 +286,7 @@ impl Cpu<'_> {
         root: u64,
         regs: kvm_bindings::kvm_regs,
         gs_base: u64,
+        cpl0_syscall_entry: Option<u64>,
     ) -> Result<()> {
         use kvm_bindings::{Msrs, kvm_msr_entry};
         let id = u32::from(self.id);
@@ -336,6 +337,31 @@ impl Cpu<'_> {
         self.fd
             .set_regs(&regs)
             .map_err(|e| new_error!("set SMP registers: {e}"))?;
+        if let Some(entry) = cpl0_syscall_entry {
+            use crate::hypervisor::regs::{MSR_LSTAR, MSR_SFMASK, MSR_STAR};
+            // Kernel CS 0x08, SS 0x10. The CPL0 ABI returns with a near jump.
+            let star = (8 << 48) | (8 << 32);
+            // Mask TF, IF, DF, NT and AC before touching the thread stack.
+            let mask = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 18);
+            let entries =
+                [(MSR_STAR, star), (MSR_LSTAR, entry), (MSR_SFMASK, mask)].map(|(index, data)| {
+                    kvm_msr_entry {
+                        index,
+                        data,
+                        ..Default::default()
+                    }
+                });
+            let msrs = Msrs::from_entries(&entries)
+                .map_err(|e| new_error!("build CPL0 syscall MSRs: {e}"))?;
+            if self
+                .fd
+                .set_msrs(&msrs)
+                .map_err(|e| new_error!("set CPL0 syscall MSRs: {e}"))?
+                != entries.len()
+            {
+                return Err(new_error!("incomplete CPL0 syscall MSRs for vCPU {id}"));
+            }
+        }
         self.runnable()
     }
 
@@ -561,7 +587,8 @@ mod tests {
             cfg.set_num_vcpus(2).unwrap();
             cfg.set_scratch_size(4 << 20);
             let image =
-                image::Image::load(bytes.clone(), cfg, image::Privatization::HostCow).unwrap();
+                image::Image::load(bytes.clone(), cfg, image::Privatization::HostCow, false)
+                    .unwrap();
             assert!(image.ap_registers(1, valid).is_ok());
             for index in 0..4 {
                 let mut block = valid;
@@ -606,7 +633,7 @@ mod tests {
                 .unwrap()
                 .scratch_size(4 << 20)
                 .host_functions(funcs)
-                .prepare_smp_reference(None)
+                .prepare_smp_reference(None, false)
                 .unwrap();
             let handle = sandbox.interrupt_handle();
             handle_cell.set(handle.clone()).unwrap();
@@ -695,7 +722,7 @@ mod tests {
             let mut cfg = crate::sandbox::SandboxConfiguration::default();
             cfg.set_num_vcpus(2).unwrap();
             cfg.set_scratch_size(4 << 20);
-            let mut cpu = builder.prepare_smp_reference(None).unwrap();
+            let mut cpu = builder.prepare_smp_reference(None, false).unwrap();
             let running = cpu.cpu_in_run(0);
             cpu.boot(Instant::now() + timeout).unwrap();
             let mut sandbox = crate::Sandbox::from_smp(cpu, cfg, timeout);
@@ -763,7 +790,7 @@ mod tests {
                 }
                 Ok(n + 10)
             })
-            .prepare_smp_reference(None)
+            .prepare_smp_reference(None, false)
             .unwrap();
         let timeout = Duration::from_secs(5);
         sandbox.wait_for_park = true;
@@ -830,7 +857,7 @@ mod tests {
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(n + 10)
             })
-            .prepare_smp_reference(None)
+            .prepare_smp_reference(None, false)
             .unwrap();
         sandbox
             .boot(Instant::now() + Duration::from_secs(5))
@@ -943,7 +970,7 @@ mod tests {
                 seen.fetch_add(1, Ordering::Relaxed);
                 Ok(n + 10)
             })
-            .prepare_smp_reference(None)
+            .prepare_smp_reference(None, false)
             .unwrap();
         let deadline = || Instant::now() + Duration::from_secs(5);
         sandbox.wait_for_park = true;
@@ -1042,7 +1069,50 @@ mod tests {
         let mut cfg = crate::sandbox::SandboxConfiguration::default();
         cfg.set_num_vcpus(2).unwrap();
         cfg.set_scratch_size(4 << 20);
-        SmpSandbox::with_privatization(bytes.to_vec(), cfg, mode, echo_registry(), None).unwrap()
+        SmpSandbox::with_privatization(bytes.to_vec(), cfg, mode, echo_registry(), None, false)
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn cpl0_syscall_on_bsp_and_ap() {
+        let timeout = std::time::Duration::from_secs(5);
+        let builder = |bytes| {
+            crate::SandboxBuilder::from_bytes(bytes)
+                .num_vcpus(2)
+                .unwrap()
+                .scratch_size(4 << 20)
+                .concurrent_host_function("echo", |n: u32| Ok(n + 10))
+        };
+        let (ordinary, _) = smp_fixture(&[], &[]);
+        assert!(
+            builder(ordinary)
+                .build_kvm_smp_with_cpl0_syscalls(timeout, None)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("invalid SMP CPL0 syscall entry")
+        );
+        let (elf, _) = smp_fixture(
+            &[],
+            &["-DTEST_CPL0_SYSCALL".into(), "-DSNAPSHOT_QUEUE_ABI".into()],
+        );
+        let mut sandbox = builder(elf)
+            .build_kvm_smp_with_cpl0_syscalls(timeout, None)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        let pin = format!("sha256:{}", "0".repeat(64)).parse().unwrap();
+        for error in [
+            sandbox
+                .capture_smp_checkpoint(&path, &Default::default())
+                .unwrap_err(),
+            sandbox.restore_smp_checkpoint(&path, pin).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("CPL0 syscall entry"), "{error}");
+        }
+        assert!(!path.exists());
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
     }
 
     #[test]

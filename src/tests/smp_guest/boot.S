@@ -247,21 +247,28 @@ touch_bulk:
 setup_tables:
     movabs $0x00af9b000000ffff, %rax
     mov %rax, 8(%rdi)
+#ifdef TEST_CPL0_SYSCALL
+    movabs $0x00cf93000000ffff, %rax
+    mov %rax, 16(%rdi)
+#define TSS_SLOT 24
+#else
+#define TSS_SLOT 16
+#endif
     lea 64(%rdi), %rax
-    movw $103, 16(%rdi)
-    mov %ax, 18(%rdi)
+    movw $103, TSS_SLOT(%rdi)
+    mov %ax, TSS_SLOT+2(%rdi)
     shr $16, %rax
-    mov %al, 20(%rdi)
-    movb $0x89, 21(%rdi)
-    mov %ah, 23(%rdi)
+    mov %al, TSS_SLOT+4(%rdi)
+    movb $0x89, TSS_SLOT+5(%rdi)
+    mov %ah, TSS_SLOT+7(%rdi)
     shr $16, %rax
-    mov %eax, 24(%rdi)
+    mov %eax, TSS_SLOT+8(%rdi)
     movw $104, 166(%rdi)
     sub $16, %rsp
-    movw $31, (%rsp)
+    movw $(TSS_SLOT+15), (%rsp)
     mov %rdi, 2(%rsp)
     lgdt (%rsp)
-    mov $16, %eax
+    mov $TSS_SLOT, %eax
     ltr %ax
     lea 256(%rdi), %rdi
     lea on_ipi(%rip), %rax
@@ -280,7 +287,58 @@ setup_tables:
     lea 1f(%rip), %rax
     push %rax
     lretq
-1:  ret
+1:
+#ifdef TEST_CPL0_SYSCALL
+    mov %cr4, %rax
+    bts $16, %rax
+    mov %rax, %cr4
+    rdtscp
+    mov %ecx, %edi
+    shl $8, %ecx
+    lea syscall_slots(%rip), %rax
+    add %rcx, %rax
+    lea 256(%rax), %rdx
+    mov %rdx, (%rax)
+    mov %edi, 8(%rax)
+    swapgs
+    wrgsbase %rax
+    swapgs
+    mov $37, %eax
+    std
+    syscall
+    lea 37(%rdi), %edx
+    cmp %edx, %eax
+    jne bad_boot
+#endif
+    ret
+
+#ifdef TEST_CPL0_SYSCALL
+.global _hyperlight_cpl0_syscall_v1
+.type _hyperlight_cpl0_syscall_v1,@function
+_hyperlight_cpl0_syscall_v1:
+    mov %rsp, %r10
+    swapgs
+    mov %gs:0, %rsp
+    pushfq
+    pop %rdx
+    test $0x400, %edx
+    jnz bad_boot
+    mov %cs, %dx
+    cmp $8, %dx
+    jne bad_boot
+    mov %ss, %dx
+    cmp $16, %dx
+    jne bad_boot
+    add %gs:8, %eax
+    swapgs
+    mov %r10, %rsp
+    jmp *%rcx
+.size _hyperlight_cpl0_syscall_v1, .-_hyperlight_cpl0_syscall_v1
+.pushsection .bss
+.balign 16
+syscall_slots: .skip 8 * 256
+.popsection
+#endif
 
 on_ipi:
 #ifdef HOLD_TEST_ISR

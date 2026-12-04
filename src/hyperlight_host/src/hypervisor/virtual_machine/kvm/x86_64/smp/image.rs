@@ -37,6 +37,7 @@ pub(super) struct Image {
     segments: Vec<(Range<usize>, BasicMapping)>,
     base: u64,
     pub(super) entry: u64,
+    pub(super) cpl0_syscall_entry: Option<u64>,
     pub(super) snapshot_resume: bool,
     resume_symbols: Option<crate::mem::elf::SmpResumeSymbols>,
     pub(super) layout: SandboxMemoryLayout,
@@ -217,6 +218,7 @@ impl Image {
         bytes: Vec<u8>,
         config: crate::sandbox::SandboxConfiguration,
         mode: Privatization,
+        cpl0_syscalls: bool,
     ) -> Result<Self> {
         use goblin::elf::header::{
             EI_CLASS, EI_DATA, ELFCLASS64, ELFDATA2LSB, EM_X86_64, ET_DYN, ET_EXEC,
@@ -286,6 +288,9 @@ impl Image {
             })
             .ok_or_else(|| new_error!("SMP ELF entry is outside executable pages"))?;
         let entry = base + entry_offset as u64;
+        let cpl0_syscall_entry = cpl0_syscalls
+            .then(|| elf.smp_cpl0_syscall_entry(base))
+            .transpose()?;
         let snapshot_resume = elf
             .guest_features()
             .is_some_and(|f| f.smp_snapshot_resume());
@@ -324,6 +329,7 @@ impl Image {
             segments,
             base,
             entry,
+            cpl0_syscall_entry,
             snapshot_resume,
             resume_symbols,
             layout,
@@ -679,6 +685,7 @@ impl Image {
             segments: self.segments.clone(),
             base: self.base,
             entry: self.entry,
+            cpl0_syscall_entry: self.cpl0_syscall_entry,
             snapshot_resume: self.snapshot_resume,
             resume_symbols: self.resume_symbols.clone(),
             tables,
@@ -795,6 +802,7 @@ impl Partition {
             segments: image.segments.clone(),
             base: image.base,
             entry: image.entry,
+            cpl0_syscall_entry: image.cpl0_syscall_entry,
             snapshot_resume: image.snapshot_resume,
             resume_symbols: image.resume_symbols.clone(),
             layout,

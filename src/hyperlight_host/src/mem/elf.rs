@@ -202,6 +202,56 @@ impl framehop::ModuleSectionInfo<Vec<u8>> for &UnwindInfo {
 }
 
 impl ElfInfo {
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    pub(crate) fn smp_cpl0_syscall_entry(&self, base: u64) -> Result<u64> {
+        use goblin::elf::section_header::{
+            SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHN_LORESERVE, SHT_PROGBITS,
+        };
+        use goblin::elf::sym::{STB_GLOBAL, STT_FUNC};
+        use goblin::elf64::program_header::{PF_R, PF_W};
+
+        let invalid = || new_error!("invalid SMP CPL0 syscall entry");
+        let elf = Elf::parse(&self.payload)?;
+        if elf.syms.len() > 65536 {
+            return Err(invalid());
+        }
+        let mut matches = elf
+            .syms
+            .iter()
+            .filter(|s| elf.strtab.get_at(s.st_name) == Some("_hyperlight_cpl0_syscall_v1"));
+        let s = matches.next().ok_or_else(invalid)?;
+        let sh = elf.section_headers.get(s.st_shndx).ok_or_else(invalid)?;
+        let start = s.st_value;
+        let end = start.checked_add(s.st_size).ok_or_else(invalid)?;
+        if matches.next().is_some()
+            || s.st_type() != STT_FUNC
+            || s.st_bind() != STB_GLOBAL
+            || s.st_size == 0
+            || s.st_shndx == 0
+            || s.st_shndx >= SHN_LORESERVE as usize
+            || sh.sh_type != SHT_PROGBITS
+            || sh.sh_flags & u64::from(SHF_ALLOC | SHF_EXECINSTR | SHF_WRITE)
+                != u64::from(SHF_ALLOC | SHF_EXECINSTR)
+            || start < sh.sh_addr
+            || end > sh.sh_addr.checked_add(sh.sh_size).ok_or_else(invalid)?
+            || !self.phdrs.iter().any(|p| {
+                p.p_type == PT_LOAD
+                    && p.p_flags & (PF_R | PF_W | PF_X) == PF_R | PF_X
+                    && start >= p.p_vaddr
+                    && p.p_vaddr.checked_add(p.p_filesz).is_some_and(|v| end <= v)
+                    && p.p_offset.checked_add(start - p.p_vaddr)
+                        == sh.sh_offset.checked_add(start - sh.sh_addr)
+            })
+        {
+            return Err(invalid());
+        }
+        start
+            .checked_sub(self.base_va)
+            .and_then(|off| base.checked_add(off))
+            .filter(|&va| va != 0 && va < 1 << 47)
+            .ok_or_else(invalid)
+    }
+
     /// Page ranges relative to the loaded image. SMP memslots cannot give
     /// two segments different permissions on the same physical page.
     #[cfg(any(test, all(kvm, target_arch = "x86_64")))]

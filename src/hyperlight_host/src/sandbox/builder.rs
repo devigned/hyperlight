@@ -127,6 +127,7 @@ impl SandboxBuilder {
     pub(crate) fn prepare_smp_reference(
         self,
         initrd: Option<(u64, Vec<u8>)>,
+        cpl0_syscalls: bool,
     ) -> Result<crate::hypervisor::virtual_machine::kvm::SmpSandbox> {
         use crate::hypervisor::virtual_machine::kvm::SmpSandbox;
         use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
@@ -164,7 +165,13 @@ impl SandboxBuilder {
             GuestBinary::Buffer(bytes) => bytes,
             GuestBinary::FilePath(path) => std::fs::read(path)?,
         };
-        SmpSandbox::new(bytes, self.cfg, self.host_funcs.into_inner(), initrd)
+        SmpSandbox::new(
+            bytes,
+            self.cfg,
+            self.host_funcs.into_inner(),
+            initrd,
+            cpl0_syscalls,
+        )
     }
 
     /// Boot an SMP ELF on Linux x86-64 KVM with 2 to 8 vCPUs.
@@ -176,7 +183,7 @@ impl SandboxBuilder {
     /// discard the sandbox. Dynamic mappings, debugging and crash dumps
     /// are unsupported.
     pub fn build_kvm_smp(self, timeout: std::time::Duration) -> Result<Sandbox> {
-        self.build_smp_boot(timeout, None)
+        self.build_smp_boot(timeout, None, false)
     }
 
     /// Boot with one immutable archive at GPA `0xFEF00000` or `0x100000000`. The caller
@@ -189,7 +196,20 @@ impl SandboxBuilder {
         gpa: u64,
         bytes: Vec<u8>,
     ) -> Result<Sandbox> {
-        self.build_smp_boot(timeout, Some((gpa, bytes)))
+        self.build_smp_boot(timeout, Some((gpa, bytes)), false)
+    }
+
+    /// Boot an SMP ELF with the x86-64 CPL0 syscall ABI. The original ELF must
+    /// export `_hyperlight_cpl0_syscall_v1` as a sized function in read-only
+    /// executable code. The guest owns GS, thread stacks and the CPL0 return.
+    /// The optional initrd follows [`Self::build_kvm_smp_with_initrd`].
+    /// Checkpoint capture and restore are unsupported.
+    pub fn build_kvm_smp_with_cpl0_syscalls(
+        self,
+        timeout: std::time::Duration,
+        initrd: Option<(u64, Vec<u8>)>,
+    ) -> Result<Sandbox> {
+        self.build_smp_boot(timeout, initrd, true)
     }
 
     #[cfg(all(kvm, target_arch = "x86_64"))]
@@ -197,12 +217,13 @@ impl SandboxBuilder {
         self,
         timeout: std::time::Duration,
         initrd: Option<(u64, Vec<u8>)>,
+        cpl0_syscalls: bool,
     ) -> Result<Sandbox> {
         if timeout.is_zero() {
             return Err(crate::new_error!("SMP operation timeout must be positive"));
         }
         let config = self.cfg;
-        let mut cpu = self.prepare_smp_reference(initrd)?;
+        let mut cpu = self.prepare_smp_reference(initrd, cpl0_syscalls)?;
         let deadline = std::time::Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| crate::new_error!("SMP boot deadline overflows"))?;
@@ -216,6 +237,7 @@ impl SandboxBuilder {
         self,
         _timeout: std::time::Duration,
         _initrd: Option<(u64, Vec<u8>)>,
+        _cpl0_syscalls: bool,
     ) -> Result<Sandbox> {
         Err(crate::HyperlightError::MultiVcpuUnsupported {
             requested: self.cfg.get_num_vcpus(),
@@ -237,7 +259,7 @@ impl SandboxBuilder {
                 return Err(crate::new_error!("SMP operation timeout must be positive"));
             }
             let config = self.cfg;
-            let mut cpu = self.prepare_smp_reference(None)?;
+            let mut cpu = self.prepare_smp_reference(None, false)?;
             cpu.restore_from_disk(path.as_ref(), trusted_digest)?;
             Ok(Sandbox::from_smp(cpu, config, timeout))
         }
