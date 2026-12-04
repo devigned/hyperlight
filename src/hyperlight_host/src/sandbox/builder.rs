@@ -126,10 +126,7 @@ impl SandboxBuilder {
     #[cfg(all(kvm, target_arch = "x86_64"))]
     pub(crate) fn prepare_smp_reference(
         self,
-    ) -> Result<(
-        crate::hypervisor::virtual_machine::kvm::SmpSandbox,
-        Arc<super::host_funcs::FunctionRegistry>,
-    )> {
+    ) -> Result<crate::hypervisor::virtual_machine::kvm::SmpSandbox> {
         use crate::hypervisor::virtual_machine::kvm::SmpSandbox;
         use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
         #[cfg(gdb)]
@@ -166,10 +163,7 @@ impl SandboxBuilder {
             GuestBinary::Buffer(bytes) => bytes,
             GuestBinary::FilePath(path) => std::fs::read(path)?,
         };
-        Ok((
-            SmpSandbox::new(bytes, self.cfg)?,
-            Arc::new(self.host_funcs.into_inner()),
-        ))
+        SmpSandbox::new(bytes, self.cfg, self.host_funcs.into_inner())
     }
 
     /// Boot an SMP ELF on Linux x86-64 KVM with 2 to 8 vCPUs.
@@ -185,12 +179,12 @@ impl SandboxBuilder {
             return Err(crate::new_error!("SMP operation timeout must be positive"));
         }
         let config = self.cfg;
-        let (mut cpu, funcs) = self.prepare_smp_reference()?;
+        let mut cpu = self.prepare_smp_reference()?;
         let deadline = std::time::Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| crate::new_error!("SMP boot deadline overflows"))?;
-        cpu.boot(&funcs, deadline)?;
-        Ok(Sandbox::from_smp(cpu, funcs, config, timeout))
+        cpu.boot(deadline)?;
+        Ok(Sandbox::from_smp(cpu, config, timeout))
     }
 
     /// SMP execution requires Linux x86-64 KVM. Other backends never fall back.

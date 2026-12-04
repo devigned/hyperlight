@@ -597,6 +597,7 @@ impl Machine {
 }
 
 pub(crate) struct SmpSandbox {
+    registry: std::sync::Arc<FunctionRegistry>,
     #[cfg(test)]
     pub(super) wait_for_park: bool,
     #[cfg(test)]
@@ -612,6 +613,8 @@ pub(crate) struct SmpSandbox {
 
 #[cfg(test)]
 pub(super) struct ReferenceSnapshot {
+    host_functions:
+        hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunctionDetails,
     origin: std::sync::Weak<Image>,
     image: std::sync::Arc<Image>,
     state: crate::sandbox::snapshot::smp::PartitionConfig,
@@ -624,7 +627,12 @@ pub(super) struct SavedReference(crate::sandbox::snapshot::OciDigest);
 impl ReferenceSnapshot {
     pub(super) fn save(self, path: &std::path::Path) -> Result<SavedReference> {
         use crate::sandbox::snapshot::smp_file::{Config, write};
-        let config = Config::new(self.state, &self.image.layout, self.image.elf_sha256);
+        let config = Config::new(
+            self.state,
+            &self.image.layout,
+            self.image.elf_sha256,
+            &self.host_functions,
+        );
         Ok(SavedReference(write(
             path,
             &config,
@@ -646,7 +654,7 @@ impl SmpSandbox {
 
         self.check_guest_resume()?;
         let original = self.fresh.as_ref().map_or(&self.image, |(image, _)| image);
-        let (cfg, bytes) = smp_file::read(
+        let (mut cfg, bytes) = smp_file::read(
             path,
             pin.0,
             original.elf_sha256,
@@ -654,6 +662,7 @@ impl SmpSandbox {
             original.checkpoint_bytes().len(),
         )?;
         let invalid = |reason| crate::HyperlightError::InvalidSmpSnapshot { reason };
+        let host_functions = cfg.take_host_functions();
         let state = cfg.cpus;
         let mut boundaries = Vec::with_capacity(state.vcpus.len());
         for (index, cpu) in state.vcpus.iter().enumerate() {
@@ -683,6 +692,7 @@ impl SmpSandbox {
         )?);
         Ok(ReferenceSnapshot {
             origin: std::sync::Arc::downgrade(original),
+            host_functions,
             image,
             state,
         })
@@ -764,6 +774,7 @@ impl SmpSandbox {
         let original = self.fresh.as_ref().map_or(&self.image, |(image, _)| image);
         Ok(ReferenceSnapshot {
             origin: std::sync::Arc::downgrade(original),
+            host_functions: self.registry.as_ref().into(),
             image,
             state,
         })
@@ -778,6 +789,10 @@ impl SmpSandbox {
         use crate::mem::virtq::VirtqSnapshot;
         use crate::sandbox::snapshot::smp::VcpuConfig;
         self.check_guest_resume()?;
+        crate::sandbox::snapshot::validate_host_functions(
+            &snapshot.host_functions,
+            &self.registry,
+        )?;
         let original = self.fresh.as_ref().map_or(&self.image, |(image, _)| image);
         if !snapshot.origin.ptr_eq(&std::sync::Arc::downgrade(original)) {
             return Err(crate::HyperlightError::InvalidSmpSnapshot {
@@ -889,16 +904,26 @@ impl SmpSandbox {
         self.generation = generation;
         Ok(())
     }
-    pub(crate) fn new(bytes: Vec<u8>, cfg: SandboxConfiguration) -> Result<Self> {
-        Self::with_privatization(bytes, cfg, Privatization::HostCow)
+    pub(crate) fn registry(&self) -> &std::sync::Arc<FunctionRegistry> {
+        &self.registry
+    }
+
+    pub(crate) fn new(
+        bytes: Vec<u8>,
+        cfg: SandboxConfiguration,
+        registry: FunctionRegistry,
+    ) -> Result<Self> {
+        Self::with_privatization(bytes, cfg, Privatization::HostCow, registry)
     }
 
     pub(super) fn with_privatization(
         bytes: Vec<u8>,
         cfg: SandboxConfiguration,
         mode: Privatization,
+        registry: FunctionRegistry,
     ) -> Result<Self> {
         Ok(Self {
+            registry: std::sync::Arc::new(registry),
             #[cfg(test)]
             wait_for_park: false,
             #[cfg(test)]
@@ -917,6 +942,7 @@ impl SmpSandbox {
     #[cfg(test)]
     pub(super) fn sibling(&self) -> Result<Self> {
         Ok(Self {
+            registry: self.registry.clone(),
             wait_for_park: self.wait_for_park,
             generation: 0,
             fresh: None,
@@ -976,11 +1002,7 @@ impl SmpSandbox {
     }
 
     /// Begin a fresh instance. Calls never enter this path.
-    pub(crate) fn boot(
-        &mut self,
-        registry: &FunctionRegistry,
-        deadline: Instant,
-    ) -> Result<kvm_regs> {
+    pub(crate) fn boot(&mut self, deadline: Instant) -> Result<kvm_regs> {
         #[cfg(test)]
         if let Some((image, cfg)) = self.fresh.take() {
             (self.image, self.cfg) = (image, cfg);
@@ -995,7 +1017,7 @@ impl SmpSandbox {
             let regs = machine.run(
                 &self.image,
                 &self.kvm,
-                registry,
+                &self.registry,
                 &self.interrupt,
                 deadline,
                 #[cfg(test)]
@@ -1030,7 +1052,6 @@ impl SmpSandbox {
     pub(crate) fn call(
         &mut self,
         call: &FunctionCall,
-        registry: &FunctionRegistry,
         deadline: Instant,
     ) -> Result<FunctionCallResult> {
         let mut machine = self
@@ -1049,7 +1070,7 @@ impl SmpSandbox {
             machine.run(
                 &self.image,
                 &self.kvm,
-                registry,
+                &self.registry,
                 &self.interrupt,
                 deadline,
                 #[cfg(test)]

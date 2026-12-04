@@ -599,7 +599,7 @@ mod tests {
                     Ok(value + 10)
                 })
                 .unwrap();
-            let (mut sandbox, registry) = crate::SandboxBuilder::from_bytes(bytes.clone())
+            let mut sandbox = crate::SandboxBuilder::from_bytes(bytes.clone())
                 .num_vcpus(count)
                 .unwrap()
                 .scratch_size(4 << 20)
@@ -612,7 +612,7 @@ mod tests {
                 let cancel = count == 2 && attempt == 1;
                 *arrived.0.lock().unwrap() = (0, cancel);
                 assert!(!handle.kill());
-                let result = sandbox.boot(&registry, Instant::now() + Duration::from_secs(5));
+                let result = sandbox.boot(Instant::now() + Duration::from_secs(5));
                 assert!(!handle.dropped());
                 if cancel {
                     assert!(matches!(
@@ -626,7 +626,7 @@ mod tests {
                 assert_eq!(regs.rcx, u64::from(count - 1));
                 for expected in [17, 18] {
                     let result = sandbox
-                        .call(&step, &registry, Instant::now() + Duration::from_secs(5))
+                        .call(&step, Instant::now() + Duration::from_secs(5))
                         .unwrap();
                     assert_eq!(result.into_inner().unwrap(), ReturnValue::UInt(expected));
                 }
@@ -672,7 +672,7 @@ mod tests {
         assert!(sandbox.status().is_unrecoverable());
         for cancel_callback in [true, false] {
             use std::sync::atomic::{AtomicUsize, Ordering};
-            use std::sync::{Arc, mpsc};
+            use std::sync::mpsc;
             let (entered, ready) = mpsc::sync_channel(0);
             let (release, hold) = mpsc::sync_channel(0);
             let hold = parking_lot::Mutex::new(hold);
@@ -693,10 +693,10 @@ mod tests {
             let mut cfg = crate::sandbox::SandboxConfiguration::default();
             cfg.set_num_vcpus(2).unwrap();
             cfg.set_scratch_size(4 << 20);
-            let (mut cpu, registry) = builder.prepare_smp_reference().unwrap();
+            let mut cpu = builder.prepare_smp_reference().unwrap();
             let running = cpu.cpu_in_run(0);
-            cpu.boot(&registry, Instant::now() + timeout).unwrap();
-            let mut sandbox = crate::Sandbox::from_smp(cpu, Arc::clone(&registry), cfg, timeout);
+            cpu.boot(Instant::now() + timeout).unwrap();
+            let mut sandbox = crate::Sandbox::from_smp(cpu, cfg, timeout);
             let handle = sandbox.interrupt_handle();
             assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
             std::thread::scope(|scope| {
@@ -744,7 +744,7 @@ mod tests {
         );
         let (entered, handler) = mpsc::sync_channel(1);
         let callbacks = AtomicUsize::new(0);
-        let (mut sandbox, registry) = crate::SandboxBuilder::from_bytes(bytes)
+        let mut sandbox = crate::SandboxBuilder::from_bytes(bytes)
             .num_vcpus(2)
             .unwrap()
             .scratch_size(4 << 20)
@@ -758,13 +758,13 @@ mod tests {
             .unwrap();
         let timeout = Duration::from_secs(5);
         sandbox.wait_for_park = true;
-        sandbox.boot(&registry, Instant::now() + timeout).unwrap();
+        sandbox.boot(Instant::now() + timeout).unwrap();
         let saved = persisted_checkpoint(&mut sandbox, 4 << 20);
         let handle = sandbox.interrupt_handle();
         let running = sandbox.cpu_in_run(1);
         let deadline = Instant::now() + timeout;
         std::thread::scope(|scope| {
-            let thread = scope.spawn(|| sandbox.call(&step, &registry, deadline));
+            let thread = scope.spawn(|| sandbox.call(&step, deadline));
             handler.recv_timeout(timeout).unwrap();
             while !running() {
                 assert!(Instant::now() < deadline);
@@ -781,7 +781,7 @@ mod tests {
         sandbox.restore_reference(&saved).unwrap();
         assert_eq!(
             sandbox
-                .call(&step, &registry, Instant::now() + timeout)
+                .call(&step, Instant::now() + timeout)
                 .unwrap()
                 .into_inner()
                 .unwrap(),
@@ -814,7 +814,7 @@ mod tests {
         let bsp = (symbol("dispatch"), symbol("bsp_stack_top"), 0);
         let callbacks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = callbacks.clone();
-        let (mut sandbox, registry) = crate::SandboxBuilder::from_bytes(bytes)
+        let mut sandbox = crate::SandboxBuilder::from_bytes(bytes)
             .num_vcpus(2)
             .unwrap()
             .scratch_size(4 << 20)
@@ -825,7 +825,7 @@ mod tests {
             .prepare_smp_reference()
             .unwrap();
         sandbox
-            .boot(&registry, Instant::now() + Duration::from_secs(5))
+            .boot(Instant::now() + Duration::from_secs(5))
             .unwrap();
         let cpu = sandbox.captured_cpus().unwrap();
         assert!(matches!(
@@ -857,7 +857,7 @@ mod tests {
         use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
         assert_eq!(
             sandbox
-                .call(&step, &registry, deadline())
+                .call(&step, deadline())
                 .unwrap()
                 .into_inner()
                 .unwrap(),
@@ -868,7 +868,7 @@ mod tests {
         sandbox.restore_reference(&saved).unwrap();
         assert_eq!(
             sandbox
-                .call(&step, &registry, deadline())
+                .call(&step, deadline())
                 .unwrap()
                 .into_inner()
                 .unwrap(),
@@ -891,23 +891,22 @@ mod tests {
             &["-DPRE_AP_BOUNDARY".into(), "-DSNAPSHOT_QUEUE_ABI".into()],
         );
         let mut sandbox = bulk_sandbox(&bytes, image::Privatization::Eager);
-        let registry = echo_registry();
         let deadline = || Instant::now() + Duration::from_secs(5);
         let call = |sandbox: &mut SmpSandbox| {
             sandbox
-                .call(&step, &registry, deadline())
+                .call(&step, deadline())
                 .unwrap()
                 .into_inner()
                 .unwrap()
         };
-        sandbox.boot(&registry, deadline()).unwrap();
+        sandbox.boot(deadline()).unwrap();
         assert_eq!(call(&mut sandbox), ReturnValue::UInt(17));
         let saved = persisted_checkpoint(&mut sandbox, 2 << 20);
         for _ in 0..2 {
             sandbox.restore_reference(&saved).unwrap();
             assert_eq!(call(&mut sandbox), ReturnValue::UInt(18));
         }
-        sandbox.boot(&registry, deadline()).unwrap();
+        sandbox.boot(deadline()).unwrap();
         assert_eq!(call(&mut sandbox), ReturnValue::UInt(17));
     }
 
@@ -941,7 +940,7 @@ mod tests {
             - base;
         let callbacks = Arc::new(AtomicUsize::new(0));
         let seen = callbacks.clone();
-        let (mut sandbox, registry) = crate::SandboxBuilder::from_bytes(bytes)
+        let mut sandbox = crate::SandboxBuilder::from_bytes(bytes)
             .num_vcpus(2)
             .unwrap()
             .scratch_size(4 << 20)
@@ -953,7 +952,7 @@ mod tests {
             .unwrap();
         let deadline = || Instant::now() + Duration::from_secs(5);
         sandbox.wait_for_park = true;
-        sandbox.boot(&registry, deadline()).unwrap();
+        sandbox.boot(deadline()).unwrap();
         for generation in 1..=2 {
             if generation == 1 {
                 sandbox.publish_test_generation(generation).unwrap();
@@ -976,7 +975,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     sandbox
-                        .call(&step, &registry, deadline())
+                        .call(&step, deadline())
                         .unwrap()
                         .into_inner()
                         .unwrap(),
@@ -987,7 +986,7 @@ mod tests {
                 let saved = sandbox.load_reference(&path, pin).unwrap();
                 sandbox.restore_reference(&saved).unwrap();
             }
-            let result = sandbox.call(&step, &registry, deadline()).unwrap();
+            let result = sandbox.call(&step, deadline()).unwrap();
             assert_eq!(
                 result.into_inner().unwrap(),
                 ReturnValue::UInt(16 + generation as u32)
@@ -1004,7 +1003,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            sandbox.call(&step, &registry, deadline()),
+            sandbox.call(&step, deadline()),
             Err(crate::HyperlightError::UnrecoverableSandbox)
         ));
     }
@@ -1058,7 +1057,7 @@ mod tests {
         let mut cfg = crate::sandbox::SandboxConfiguration::default();
         cfg.set_num_vcpus(2).unwrap();
         cfg.set_scratch_size(4 << 20);
-        SmpSandbox::with_privatization(bytes.to_vec(), cfg, mode).unwrap()
+        SmpSandbox::with_privatization(bytes.to_vec(), cfg, mode, echo_registry()).unwrap()
     }
 
     fn persisted_checkpoint(sandbox: &mut SmpSandbox, size: usize) -> boot::ReferenceSnapshot {
@@ -1079,10 +1078,7 @@ mod tests {
         let (bytes, _) = smp_fixture(&[], &flags);
         let mut source = bulk_sandbox(&bytes, image::Privatization::HostCow);
         source
-            .boot(
-                &echo_registry(),
-                std::time::Instant::now() + std::time::Duration::from_secs(5),
-            )
+            .boot(std::time::Instant::now() + std::time::Duration::from_secs(5))
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checkpoint");
@@ -1106,6 +1102,67 @@ mod tests {
             .register_concurrent_host_function("echo", |n: u32| Ok(n + 10))
             .unwrap();
         funcs.into_inner()
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn persisted_host_functions_match_the_dispatch_registry() {
+        use std::time::{Duration, Instant};
+
+        use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+        let flags = ["-DPRE_AP_BOUNDARY".into(), "-DSNAPSHOT_QUEUE_ABI".into()];
+        let (bytes, step) = smp_fixture(&[], &flags);
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let builder = || {
+            crate::SandboxBuilder::from_bytes(bytes.clone())
+                .num_vcpus(2)
+                .unwrap()
+                .scratch_size(4 << 20)
+                .concurrent_host_function("echo", |n: u32| Ok(n + 10))
+        };
+        let source = || builder().concurrent_host_function("sentinel", |n: u32| Ok(n));
+        let mut original = source().prepare_smp_reference().unwrap();
+        let call = |sandbox: &mut SmpSandbox| {
+            sandbox
+                .call(&step, deadline())
+                .unwrap()
+                .into_inner()
+                .unwrap()
+        };
+        original.boot(deadline()).unwrap();
+        assert_eq!(call(&mut original), ReturnValue::UInt(17));
+        for case in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("checkpoint");
+            let pin = original
+                .capture_reference(4 << 20)
+                .unwrap()
+                .save(&path)
+                .unwrap();
+            let mut dest = match case {
+                0 => builder(),
+                1 => builder().concurrent_host_function("sentinel", |n: u64| Ok(n)),
+                _ => source().concurrent_host_function("extra", |n: u32| Ok(n)),
+            }
+            .prepare_smp_reference()
+            .unwrap();
+            dest.boot(deadline()).unwrap();
+            let saved = dest.load_reference(&path, pin).unwrap();
+            let result = dest.restore_reference(&saved);
+            match case {
+                0 => assert!(
+                    matches!(result, Err(crate::HyperlightError::SnapshotHostFunctionMismatch { missing, .. }) if missing == ["sentinel"])
+                ),
+                1 => assert!(
+                    matches!(result, Err(crate::HyperlightError::SnapshotHostFunctionMismatch { signature_mismatches, .. }) if signature_mismatches.len() == 1)
+                ),
+                _ => result.unwrap(),
+            }
+            assert_eq!(
+                call(&mut dest),
+                ReturnValue::UInt(if case == 2 { 18 } else { 17 })
+            );
+        }
     }
 
     /// Image pages the host kernel has privately copied, by `/proc/self/pagemap`.
@@ -1151,13 +1208,12 @@ mod tests {
         const TOUCH: usize = 64;
         const READ: usize = 64;
         let (bytes, bulk, step) = bulk_fixture(TOUCH, READ);
-        let registry = echo_registry();
         let deadline = || Instant::now() + Duration::from_secs(10);
         let run = |sandbox: &mut SmpSandbox| {
-            let regs = sandbox.boot(&registry, deadline()).unwrap();
+            let regs = sandbox.boot(deadline()).unwrap();
             assert_eq!((regs.rbx, regs.rcx), (42, 1));
             for expected in [17, 18] {
-                let result = sandbox.call(&step, &registry, deadline()).unwrap();
+                let result = sandbox.call(&step, deadline()).unwrap();
                 assert_eq!(result.into_inner().unwrap(), ReturnValue::UInt(expected));
             }
         };
@@ -1175,12 +1231,12 @@ mod tests {
                 .map(|p| p - bulk)
                 .collect()
         };
-        a.boot(&registry, deadline()).unwrap();
+        a.boot(deadline()).unwrap();
         let booted = a.dirty_pages().unwrap();
         assert_eq!(in_bulk(&booted), (0..TOUCH).collect::<Vec<_>>());
         assert_eq!(private_pages(&a), booted);
         for expected in [17, 18] {
-            let result = a.call(&step, &registry, deadline()).unwrap();
+            let result = a.call(&step, deadline()).unwrap();
             assert_eq!(result.into_inner().unwrap(), ReturnValue::UInt(expected));
         }
         let called = a.dirty_pages().unwrap();
@@ -1201,7 +1257,7 @@ mod tests {
         assert_eq!(private_pages(&a), called);
 
         // Reset discards every private page, so the guest sees baseline bytes.
-        a.boot(&registry, deadline()).unwrap();
+        a.boot(deadline()).unwrap();
         let rebooted = a.dirty_pages().unwrap();
         println!(
             "dirty pages: boot {} ({} bulk), boot and calls {}, reboot {}",
@@ -1213,7 +1269,7 @@ mod tests {
         assert_eq!(rebooted, booted);
         assert_eq!(private_pages(&a), rebooted);
         for expected in [17, 18] {
-            let result = a.call(&step, &registry, deadline()).unwrap();
+            let result = a.call(&step, deadline()).unwrap();
             assert_eq!(result.into_inner().unwrap(), ReturnValue::UInt(expected));
         }
 
@@ -1251,7 +1307,6 @@ mod tests {
             .ok()
             .and_then(|n| n.parse().ok())
             .unwrap_or(31);
-        let registry = echo_registry();
         let deadline = || Instant::now() + Duration::from_secs(30);
         let stats = |mut v: Vec<Duration>| {
             v.sort();
@@ -1273,7 +1328,7 @@ mod tests {
                 let mut sandbox = bulk_sandbox(&bytes, mode);
                 let load = start.elapsed();
                 let start = Instant::now();
-                sandbox.boot(&registry, deadline()).unwrap();
+                sandbox.boot(deadline()).unwrap();
                 let cold = start.elapsed();
                 println!("touch {touch:>4} {mode:?}: load {load:?}  cold boot {cold:?}");
                 sandboxes.push((mode, sandbox, Vec::new(), Vec::new()));
@@ -1281,7 +1336,7 @@ mod tests {
             for _ in 0..rounds {
                 for (mode, sandbox, resets, boots) in &mut sandboxes {
                     let start = Instant::now();
-                    sandbox.boot(&registry, deadline()).unwrap();
+                    sandbox.boot(deadline()).unwrap();
                     boots.push(start.elapsed());
                     resets.push(boot::RESET.get());
                     if *mode == HostCow {

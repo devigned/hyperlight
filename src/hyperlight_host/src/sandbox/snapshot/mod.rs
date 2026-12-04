@@ -2,9 +2,9 @@
 // Copyright 2025 The Hyperlight Authors.
 
 mod compact;
+mod file;
 #[cfg(all(test, kvm, target_arch = "x86_64"))]
 pub(crate) mod smp;
-mod file;
 #[cfg(all(test, kvm, target_arch = "x86_64"))]
 pub(crate) use file::smp as smp_file;
 mod file_tests;
@@ -1196,54 +1196,61 @@ impl Snapshot {
         &self,
         provided: &crate::sandbox::host_funcs::FunctionRegistry,
     ) -> Result<()> {
-        let required = match &self.state.host_functions.host_functions {
-            Some(v) => v,
-            None => return Ok(()),
-        };
-        if required.is_empty() {
-            return Ok(());
-        }
-
-        let mut missing: Vec<String> = Vec::new();
-        let mut signature_mismatches: Vec<String> = Vec::new();
-
-        for req in required {
-            match provided.function_signature(&req.function_name) {
-                // Function name is absent from the provided registry.
-                None => missing.push(req.function_name.clone()),
-                // Function exists, but signature does not match.
-                Some((found_parameter_types, found_return_type))
-                    if {
-                        let params_match = match req.parameter_types.as_deref() {
-                            Some(params) => params == found_parameter_types,
-                            None => found_parameter_types.is_empty(),
-                        };
-                        !params_match || req.return_type != found_return_type
-                    } =>
-                {
-                    signature_mismatches.push(format!(
-                        "{}: snapshot has {:?} -> {:?}, registered {:?} -> {:?}",
-                        req.function_name,
-                        req.parameter_types,
-                        req.return_type,
-                        Some(found_parameter_types.to_vec()),
-                        found_return_type,
-                    ));
-                }
-                // Function exists and signature matches.
-                Some(_) => {}
-            }
-        }
-
-        if missing.is_empty() && signature_mismatches.is_empty() {
-            return Ok(());
-        }
-
-        Err(crate::HyperlightError::SnapshotHostFunctionMismatch {
-            missing,
-            signature_mismatches,
-        })
+        validate_host_functions(&self.state.host_functions, provided)
     }
+}
+
+pub(crate) fn validate_host_functions(
+    required: &HostFunctionDetails,
+    provided: &crate::sandbox::host_funcs::FunctionRegistry,
+) -> Result<()> {
+    let required = match &required.host_functions {
+        Some(v) => v,
+        None => return Ok(()),
+    };
+    if required.is_empty() {
+        return Ok(());
+    }
+
+    let mut missing: Vec<String> = Vec::new();
+    let mut signature_mismatches: Vec<String> = Vec::new();
+
+    for req in required {
+        match provided.function_signature(&req.function_name) {
+            // Function name is absent from the provided registry.
+            None => missing.push(req.function_name.clone()),
+            // Function exists, but signature does not match.
+            Some((found_parameter_types, found_return_type))
+                if {
+                    let params_match = match req.parameter_types.as_deref() {
+                        Some(params) => params == found_parameter_types,
+                        None => found_parameter_types.is_empty(),
+                    };
+                    !params_match || req.return_type != found_return_type
+                } =>
+            {
+                signature_mismatches.push(format!(
+                    "{}: snapshot has {:?} -> {:?}, registered {:?} -> {:?}",
+                    req.function_name,
+                    req.parameter_types,
+                    req.return_type,
+                    Some(found_parameter_types.to_vec()),
+                    found_return_type,
+                ));
+            }
+            // Function exists and signature matches.
+            Some(_) => {}
+        }
+    }
+
+    if missing.is_empty() && signature_mismatches.is_empty() {
+        return Ok(());
+    }
+
+    Err(crate::HyperlightError::SnapshotHostFunctionMismatch {
+        missing,
+        signature_mismatches,
+    })
 }
 
 #[cfg(test)]
@@ -1279,10 +1286,11 @@ mod tests {
 
     #[test]
     fn multi_vcpu_requests_fail_cleanly() {
-        use crate::HyperlightError as E;
         use hyperlight_common::version_note::{
             FEATURE_SMP, GuestFeatures, HYPERLIGHT_FEATURES_NOTE_TYPE as T,
         };
+
+        use crate::HyperlightError as E;
         let desc = |features, cpu_maxcount| {
             GuestFeatures {
                 features,

@@ -55,6 +55,8 @@ Unaccounted scratch pages and changed mappings are rejected. Each online
 CPU receives its own recorded root index when scratch is rebuilt.
 Each online CPU retains its kernel GS base across restore. The base must
 be zero or point into writable image memory. All CPUs use one saved TSC.
+Restore requires a matching signature for every host function recorded
+at capture. The destination may register additional functions.
 This format is experimental. The public snapshot writer still emits v6.
 
 ### Configuration

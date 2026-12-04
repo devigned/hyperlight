@@ -3,6 +3,8 @@
 
 //! Pinned OCI layouts for the fixed-root KVM reference.
 
+use hyperlight_common::flatbuffer_wrappers::host_function_details::HostFunctionDetails;
+
 use super::*;
 use crate::sandbox::snapshot::smp::PartitionConfig;
 use crate::{HyperlightError, Result};
@@ -15,6 +17,7 @@ const CONFIG_LIMIT: u64 = 64 * 1024;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     pub(crate) cpus: PartitionConfig,
+    host_functions: Vec<config::HostFunction>,
     pub(crate) scratch_size: usize,
     pub(crate) elf_sha256: [u8; 32],
     abi: u32,
@@ -29,9 +32,16 @@ impl Config {
         cpus: PartitionConfig,
         layout: &SandboxMemoryLayout,
         elf_sha256: [u8; 32],
+        functions: &HostFunctionDetails,
     ) -> Self {
         Self {
             cpus,
+            host_functions: functions
+                .host_functions
+                .iter()
+                .flatten()
+                .map(Into::into)
+                .collect(),
             elf_sha256,
             scratch_size: layout.get_scratch_size(),
             abi: SNAPSHOT_ABI_VERSION,
@@ -39,6 +49,17 @@ impl Config {
             arch: Arch::X86_64,
             hypervisor: Hypervisor::Kvm,
             transport: transport(layout),
+        }
+    }
+
+    pub(crate) fn take_host_functions(&mut self) -> HostFunctionDetails {
+        HostFunctionDetails {
+            host_functions: Some(
+                std::mem::take(&mut self.host_functions)
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            ),
         }
     }
 }

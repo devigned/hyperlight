@@ -200,13 +200,12 @@ impl Sandbox {
     #[cfg(all(kvm, target_arch = "x86_64"))]
     pub(crate) fn from_smp(
         cpu: crate::hypervisor::virtual_machine::kvm::SmpSandbox,
-        host_funcs: Arc<FunctionRegistry>,
         config: super::SandboxConfiguration,
         timeout: std::time::Duration,
     ) -> Self {
         Self {
+            host_funcs: cpu.registry().clone(),
             backend: Backend::Smp(Box::new(cpu), timeout),
-            host_funcs,
             config,
             status: SandboxStatus::Ready,
             snapshot: None,
@@ -1236,7 +1235,7 @@ impl Sandbox {
             );
             // An unwind drops the machine taken by this call.
             self.status = SandboxStatus::Unrecoverable;
-            let result = cpu.call(&call, &self.host_funcs, deadline);
+            let result = cpu.call(&call, deadline);
             if cpu.ready() {
                 self.status = SandboxStatus::Ready;
             }
