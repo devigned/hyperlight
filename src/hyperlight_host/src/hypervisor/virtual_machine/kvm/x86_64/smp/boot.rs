@@ -12,11 +12,11 @@ use hyperlight_common::outb::{OutBAction, VmAction};
 use kvm_bindings::kvm_regs;
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd};
 
-use super::image::{Image, Privatization};
+use super::image::{Image, Initrd, Privatization};
 use super::{Cpu, Partition, Worker};
 use crate::hypervisor::epoch::ParkExit;
 use crate::hypervisor::{InterruptHandle, InterruptHandleInternal, InterruptHandleStateMachine};
-use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory, ReadonlySharedMemory};
+use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory};
 use crate::mem::virtq::{G2hConsumer, H2gConsumer, bind_smp_queues};
 use crate::sandbox::SandboxConfiguration;
 use crate::sandbox::host_funcs::FunctionRegistry;
@@ -257,7 +257,7 @@ impl Image {
         kvm: &Kvm,
         cfg: &SandboxConfiguration,
         reuse: Option<super::image::Backing>,
-        initrd: Option<&ReadonlySharedMemory>,
+        initrd: Option<&Initrd>,
         initialize: impl FnOnce(&mut ExclusiveSharedMemory) -> Result<()>,
     ) -> Result<Machine> {
         let size = self.layout.get_scratch_size();
@@ -633,7 +633,7 @@ impl Machine {
 }
 
 pub(crate) struct SmpSandbox {
-    initrd: Option<ReadonlySharedMemory>,
+    initrd: Option<Initrd>,
     registry: std::sync::Arc<FunctionRegistry>,
     #[cfg(test)]
     pub(super) wait_for_park: bool,

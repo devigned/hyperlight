@@ -1048,27 +1048,32 @@ mod tests {
     #[test]
     #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
     fn initrd_boot_rejects_checkpoints_and_retains_calls() {
-        use crate::mem::layout::KVM_SMP_INITRD_GPA;
+        check_initrd_boot(crate::mem::layout::KVM_SMP_INITRD_GPA, 4097);
+    }
 
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn high_initrd_boot_rejects_checkpoints_and_retains_calls() {
+        check_initrd_boot(crate::mem::layout::KVM_SMP_HIGH_INITRD_GPA, 42_508_800);
+    }
+
+    fn check_initrd_boot(gpa: u64, len: usize) {
         let (elf, _) = smp_fixture(
             &[],
             &[
                 "-DSNAPSHOT_QUEUE_ABI".into(),
-                format!("-DTEST_INITRD_GPA={KVM_SMP_INITRD_GPA:#x}"),
+                format!("-DTEST_INITRD_GPA={gpa:#x}ULL"),
+                format!("-DTEST_INITRD_LEN={len}"),
             ],
         );
-        let mut archive = vec![3; 4097];
-        archive[4096] = 7;
+        let mut archive = vec![3; len];
+        archive[len - 1] = 7;
         let mut sandbox = crate::SandboxBuilder::from_bytes(elf)
             .num_vcpus(2)
             .unwrap()
             .scratch_size(4 << 20)
             .concurrent_host_function("echo", |n: u32| Ok(n + 10))
-            .build_kvm_smp_with_initrd(
-                std::time::Duration::from_secs(5),
-                KVM_SMP_INITRD_GPA,
-                archive,
-            )
+            .build_kvm_smp_with_initrd(std::time::Duration::from_secs(5), gpa, archive)
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checkpoint");

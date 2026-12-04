@@ -97,8 +97,10 @@ level overrides and core dumps are unsupported.
 The configured kick signal must be unblocked on worker threads.
 
 `build_kvm_smp_with_initrd(timeout, gpa, bytes)` accepts one nonempty archive
-at `0xFEF00000`. Its page-aligned end must fit below or at the KVM identity
-page at `0xFFFBC000`. The largest archive is `0x10BC000` bytes. The caller
+at either fixed GPA. At `0xFEF00000` the limit is `0x10BC000` bytes, up
+to the KVM identity page. At `0x100000000` the limit is `0x288B000` bytes
+(42,512,384). This second window sits above 32-bit MMIO and below scratch.
+Neither window may overlap the ELF's physical or virtual extent. The caller
 reports the GPA and original byte length to the guest. The guest maps those
 pages itself. Padding in the last page reads as zero.
 

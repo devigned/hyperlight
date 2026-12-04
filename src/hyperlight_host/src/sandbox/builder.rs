@@ -179,7 +179,7 @@ impl SandboxBuilder {
         self.build_smp_boot(timeout, None)
     }
 
-    /// Boot with one immutable archive at GPA `0xFEF00000`. The caller
+    /// Boot with one immutable archive at GPA `0xFEF00000` or `0x100000000`. The caller
     /// supplies this address and the original byte length to the guest.
     /// KVM enforces read-only access. Only the guest page tables enforce NX.
     /// Capture and restore are unsupported for this sandbox.

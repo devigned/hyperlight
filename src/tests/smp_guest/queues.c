@@ -89,27 +89,44 @@ void init_calls(void) {
     *(volatile uint64_t *)align_up(ring + 16 * meta(0x58) + 8, 8) = 1;
 }
 
-void step_call(void) {
 #ifdef TEST_INITRD_GPA
-    /* The initrd and LAPIC share a leaf table in this fixture. */
-    const uint64_t gpa = TEST_INITRD_GPA;
+/* The BSP maps only the two sampled pages, after the AP has parked. */
+static void map_archive_page(uint64_t gpa) {
+    const uint64_t scratch_offset = UINT64_C(0xffffffeffffff000);
     uint64_t table;
     __asm__ volatile ("mov %%cr3, %0" : "=r"(table));
     for (unsigned shift = 39; shift > 12; shift -= 9) {
-        const uint64_t *entries = (const uint64_t *)(table + UINT64_C(0xffffffeffffff000));
-        uint64_t entry = entries[(gpa >> shift) & 511];
-        if (!(entry & 1) || (entry & 128))
+        uint64_t *entries = (uint64_t *)(table + scratch_offset);
+        uint64_t *entry = &entries[(gpa >> shift) & 511];
+        if (!*entry) {
+            uint64_t *next = (uint64_t *)(UINT64_C(0xfffffffffffff000) - 0x10);
+            if (*next + 4096 > meta(0x38))
+                __builtin_trap();
+            uint64_t page = *next;
+            *next += 4096;
+            uint64_t *new_table = (uint64_t *)(page + scratch_offset);
+            for (unsigned i = 0; i < 512; ++i)
+                new_table[i] = 0;
+            *entry = page | 3;
+        }
+        if (!(*entry & 1) || (*entry & 128))
             __builtin_trap();
-        table = entry & UINT64_C(0x000ffffffffff000);
+        table = *entry & UINT64_C(0x000ffffffffff000);
     }
-    uint64_t *entries = (uint64_t *)(table + UINT64_C(0xffffffeffffff000));
-    for (unsigned i = 0; i < 2; ++i) {
-        uint64_t addr = gpa + i * 4096;
-        entries[(addr >> 12) & 511] = addr | (UINT64_C(1) << 63) | 1;
-        __asm__ volatile ("invlpg (%0)" :: "r"(addr) : "memory");
-    }
-    const volatile unsigned char *archive = (const volatile unsigned char *)gpa;
-    if (archive[0] != 3 || archive[4096] != 7 || archive[4097] || archive[8191])
+    uint64_t *entries = (uint64_t *)(table + scratch_offset);
+    entries[(gpa >> 12) & 511] = gpa | (UINT64_C(1) << 63) | 1;
+    __asm__ volatile ("invlpg (%0)" :: "r"(gpa) : "memory");
+}
+#endif
+
+void step_call(void) {
+#ifdef TEST_INITRD_GPA
+    const uint64_t last_page = (TEST_INITRD_LEN - 1) & ~UINT64_C(4095);
+    map_archive_page(TEST_INITRD_GPA);
+    map_archive_page(TEST_INITRD_GPA + last_page);
+    const volatile unsigned char *archive = (const volatile unsigned char *)TEST_INITRD_GPA;
+    if (archive[0] != 3 || archive[TEST_INITRD_LEN - 1] != 7 ||
+        archive[TEST_INITRD_LEN] || archive[last_page + 4095])
         __builtin_trap();
 #endif
     const unsigned i = calls++;

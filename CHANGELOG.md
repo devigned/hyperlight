@@ -5,7 +5,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Prerelease] - Unreleased
 
 ### Added
-* `SandboxBuilder::build_kvm_smp_with_initrd` boots a fresh SMP ELF with one read-only archive. Checkpoints are unsupported for this configuration.
+* `SandboxBuilder::build_kvm_smp_with_initrd` boots a fresh SMP ELF with one read-only archive at a fixed GPA below or at 4 GiB. Checkpoints are unsupported for this configuration.
 * `FEATURE_SMP_SNAPSHOT_RESUME` declares generation-aware queue re-entry. SMP guests without it cannot capture or restore snapshots.
 * `SandboxBuilder::build_kvm_smp` runs an SMP ELF with 2 to 8 vCPUs on Linux x86-64 KVM. Calls retain guest state.
 * `Sandbox::capture_smp_checkpoint` writes a v7 checkpoint and continues execution. Checked restore requires the original ELF and an independently trusted capture digest. See [SMP ABI](docs/smp-abi.md).
