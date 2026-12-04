@@ -192,6 +192,14 @@ reported interrupt and timer state. It reports optional readback limits.
 The second `step` runs on the same VM and must exit with status zero.
 This boundary does not authorize capture or scratch replacement.
 
+The private placement test pins one exact `rampark` ELF. At the stopped
+first Step it reads three labels from the live writable image. It checks
+their typed spans against the fixture heap window `[0x400000000, 0x430010000)`
+before asking KVM to translate each starting address on the AP. Each must
+land in runtime RAM. The host reads no target data. Stack, TLS, auxiliary
+stack, idle SP and page table ownership remain unverified. After exit the
+test checks only the fixed completion count and result, `(1, 167)`.
+
 ### Image memory
 
 The guest maps every ELF segment as ordinary memory. The guest page

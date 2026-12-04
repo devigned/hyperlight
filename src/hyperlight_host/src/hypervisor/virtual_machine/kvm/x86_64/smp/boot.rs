@@ -24,6 +24,11 @@ use crate::sandbox::SandboxConfiguration;
 use crate::sandbox::host_funcs::FunctionRegistry;
 use crate::{Result, new_error};
 
+#[cfg(test)]
+mod rampark;
+#[cfg(test)]
+pub(super) use rampark::ELF_SHA256 as RAMPARK_SHA256;
+
 enum Action {
     Continue,
     Halt,

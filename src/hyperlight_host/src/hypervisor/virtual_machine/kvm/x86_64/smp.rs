@@ -1188,9 +1188,16 @@ mod tests {
         native_allocator(AllocatorGuest::Rampark);
     }
 
+    #[test]
+    #[ignore = "requires KVM and the signed rampark metadata fixture"]
+    fn private_native_allocator_park_sites() {
+        native_allocator(AllocatorGuest::RamparkSites);
+    }
+
     enum AllocatorGuest {
         Ramstep,
         Rampark,
+        RamparkSites,
     }
 
     fn native_allocator(guest: AllocatorGuest) {
@@ -1206,11 +1213,14 @@ mod tests {
 
         let prefix = match guest {
             AllocatorGuest::Ramstep => "HL_NATIVE_ALLOCATOR",
-            AllocatorGuest::Rampark => "HL_NATIVE_RAMPARK",
+            AllocatorGuest::Rampark | AllocatorGuest::RamparkSites => "HL_NATIVE_RAMPARK",
         };
         let elf = std::fs::read(std::env::var(format!("{prefix}_ELF")).unwrap()).unwrap();
         let pin = std::env::var(format!("{prefix}_SHA256")).unwrap();
         assert_eq!(hex::encode(Sha256::digest(&elf)), pin);
+        if matches!(guest, AllocatorGuest::RamparkSites) {
+            assert_eq!(pin, boot::RAMPARK_SHA256);
+        }
 
         enum Event {
             Yield(u64),
@@ -1285,7 +1295,7 @@ mod tests {
                 call(&mut vm);
                 calls += 1;
             },
-            AllocatorGuest::Rampark => {
+            AllocatorGuest::Rampark | AllocatorGuest::RamparkSites => {
                 assert!(
                     matches!(observed(), Event::Yield(0)),
                     "expected untimed boot Yield"
@@ -1297,7 +1307,11 @@ mod tests {
                     matches!(observed(), Event::Yield(0)),
                     "expected untimed first Step Yield"
                 );
-                vm.observe_native_park().unwrap();
+                if matches!(guest, AllocatorGuest::RamparkSites) {
+                    vm.check_rampark_sites().unwrap();
+                } else {
+                    vm.observe_native_park().unwrap();
+                }
                 vm.wait_for_park = false;
                 call(&mut vm);
                 calls += 1;
@@ -1305,6 +1319,9 @@ mod tests {
                     matches!(observed(), Event::Exited(0)),
                     "expected final Exited(0)"
                 );
+                if matches!(guest, AllocatorGuest::RamparkSites) {
+                    vm.check_rampark_completion().unwrap();
+                }
             }
         }
         assert!(calls > 0);
