@@ -1160,6 +1160,136 @@ mod tests {
         assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
     }
 
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn private_fixed_archive_replay() {
+        use std::time::{Duration, Instant};
+
+        use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+
+        use crate::mem::layout::KVM_SMP_INITRD_GPA;
+        use crate::sandbox::snapshot::smp_file::{self, Format};
+
+        let (elf, step) = smp_fixture(
+            &[],
+            &[
+                "-DSNAPSHOT_QUEUE_ABI".into(),
+                "-DPRE_AP_BOUNDARY".into(),
+                "-DSTART_AP_ON_RESUME".into(),
+                "-DTEST_CPL0_SYSCALL".into(),
+                "-DFIXED_ARCHIVE_REPLAY".into(),
+                "-DTEST_INITRD_GPA=0xfef00000ULL".into(),
+                "-DTEST_INITRD_LEN=4097".into(),
+            ],
+        );
+        let mut cfg = crate::sandbox::SandboxConfiguration::default();
+        cfg.set_num_vcpus(2).unwrap();
+        cfg.set_scratch_size(4 << 20);
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let mut archive = vec![3; 4097];
+        archive[4096] = 7;
+        let fresh = |elf: &[u8], archive: Vec<u8>| {
+            let mut vm = SmpSandbox::with_privatization(
+                elf.to_vec(),
+                cfg,
+                image::Privatization::HostCow,
+                echo_registry(),
+                Some((KVM_SMP_INITRD_GPA, archive)),
+                true,
+            )
+            .unwrap();
+            vm.bind_fixed_reference().unwrap();
+            vm.boot(deadline()).unwrap();
+            vm
+        };
+        let call = |vm: &mut SmpSandbox, expected| {
+            assert_eq!(
+                vm.call(&step, deadline()).unwrap().into_inner().unwrap(),
+                ReturnValue::UInt(expected)
+            );
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture");
+        let mut source = fresh(&elf, archive.clone());
+        call(&mut source, 17);
+        let checkpoint = source.capture_reference(4 << 20).unwrap();
+        let pin = checkpoint.save(&path).unwrap();
+        call(&mut source, 18);
+
+        let mut dest = fresh(&elf, archive.clone());
+        let Format::Fixed(binding) = dest.image().format() else {
+            panic!("missing binding")
+        };
+        let read = |format| {
+            smp_file::read(
+                &path,
+                pin.clone(),
+                dest.image().elf_sha256,
+                &dest.image().layout,
+                dest.image().checkpoint_bytes().len(),
+                format,
+            )
+        };
+        assert!(read(Format::V7).is_err());
+        assert!(crate::sandbox::snapshot::Snapshot::load(&path, pin.clone()).is_err());
+        let (config, layer) = read(Format::Fixed(binding)).unwrap();
+        assert!(
+            dest.capture_to_disk(&dir.path().join("public"), None, None)
+                .is_err()
+        );
+        assert!(dest.restore_from_disk(&path, pin.clone()).is_err());
+        let wrong_pin = format!("sha256:{}", "0".repeat(64)).parse().unwrap();
+        assert!(dest.load_reference(&path, wrong_pin).is_err());
+
+        // Each alternative has its own trusted pin, so digest integrity alone cannot reject it.
+        use crate::sandbox::snapshot::smp_file::FixedBinding;
+        let mut changed = archive.clone();
+        changed[2048] ^= 1;
+        let mut extended = archive.clone();
+        extended.push(0);
+        let mut other_elf = elf.clone();
+        other_elf.push(0);
+        for (name, image, bytes) in [
+            ("different-archive", &elf, changed),
+            ("same-padded-bytes", &elf, extended),
+            ("different-elf", &other_elf, archive),
+        ] {
+            let other = dir.path().join(name);
+            let other_pin = fresh(image, bytes)
+                .capture_reference(4 << 20)
+                .unwrap()
+                .save(&other)
+                .unwrap();
+            assert!(dest.load_reference(&other, other_pin).is_err());
+        }
+        for (i, format) in [
+            Format::Fixed(FixedBinding {
+                archive_bytes: binding.archive_bytes + 1,
+                ..binding
+            }),
+            Format::Fixed(FixedBinding {
+                archive_gpa: crate::mem::layout::KVM_SMP_HIGH_INITRD_GPA,
+                ..binding
+            }),
+            Format::Fixed(FixedBinding {
+                lstar: binding.lstar + 1,
+                ..binding
+            }),
+            Format::V7,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let other = dir.path().join(i.to_string());
+            let other_pin = smp_file::write(&other, &config, &layer, format).unwrap();
+            assert!(dest.load_reference(&other, other_pin).is_err());
+        }
+        call(&mut dest, 17);
+        let saved = dest.load_reference(&path, pin).unwrap();
+        dest.restore_reference(&saved).unwrap();
+        call(&mut dest, 18);
+    }
+
     fn persisted_checkpoint(sandbox: &mut SmpSandbox, size: usize) -> boot::ReferenceSnapshot {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("checkpoint");

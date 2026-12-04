@@ -13,6 +13,34 @@ const CONFIG: &str = "application/vnd.hyperlight.snapshot.config.v7+json";
 const IMAGE: &str = "application/vnd.hyperlight.snapshot.smp.image.v1";
 const CONFIG_LIMIT: u64 = 64 * 1024;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Format {
+    V7,
+    #[cfg(test)]
+    Fixed(FixedBinding),
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FixedBinding {
+    pub(crate) archive_gpa: u64,
+    pub(crate) archive_bytes: usize,
+    pub(crate) archive_sha256: [u8; 32],
+    pub(crate) lstar: u64,
+}
+
+impl Format {
+    fn media_type(self) -> &'static str {
+        match self {
+            Self::V7 => CONFIG,
+            // v1 fixes the CPL0 ABI, identity mapping and supervisor RO/NX policy.
+            #[cfg(test)]
+            Self::Fixed(_) => "application/vnd.hyperlight.test.fixed-cpl0-initrd.v1+json",
+        }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
@@ -75,8 +103,18 @@ fn transport(layout: &SandboxMemoryLayout) -> [usize; 6] {
     ]
 }
 
-pub(crate) fn write(path: &Path, config: &Config, image: &[u8]) -> Result<OciDigest> {
-    let bytes = serde_json::to_vec(config)?;
+pub(crate) fn write(
+    path: &Path,
+    config: &Config,
+    image: &[u8],
+    format: Format,
+) -> Result<OciDigest> {
+    let bytes = match format {
+        Format::V7 => serde_json::to_vec(config)?,
+        #[cfg(test)]
+        Format::Fixed(binding) => serde_json::to_vec(&(config, binding))?,
+    };
+    let media = format.media_type();
     if bytes.len() as u64 > CONFIG_LIMIT {
         return Err(HyperlightError::InvalidSmpSnapshot {
             reason: "v7 config exceeds 64 KiB",
@@ -94,8 +132,8 @@ pub(crate) fn write(path: &Path, config: &Config, image: &[u8]) -> Result<OciDig
     let manifest = ImageManifestBuilder::default()
         .schema_version(SCHEMA_VERSION)
         .media_type(MediaType::ImageManifest)
-        .artifact_type(MediaType::Other(CONFIG.into()))
-        .config(put(CONFIG, &bytes)?)
+        .artifact_type(MediaType::Other(media.into()))
+        .config(put(media, &bytes)?)
         .layers(vec![put(IMAGE, image)?])
         .build()
         .map_err(|e| crate::new_error!("build v7 manifest: {e}"))?;
@@ -129,6 +167,7 @@ pub(crate) fn read(
     elf: [u8; 32],
     layout: &SandboxMemoryLayout,
     image_len: usize,
+    format: Format,
 ) -> Result<(Config, Vec<u8>)> {
     let invalid = |reason| HyperlightError::InvalidSmpSnapshot { reason };
     read_layout_marker(path)?;
@@ -140,21 +179,26 @@ pub(crate) fn read(
     if !manifest
         .artifact_type()
         .as_ref()
-        .is_some_and(|ty| ty.to_string() == CONFIG)
-        || manifest.config().media_type().to_string() != CONFIG
+        .is_some_and(|ty| ty.to_string() == format.media_type())
+        || manifest.config().media_type().to_string() != format.media_type()
         || layer.media_type().to_string() != IMAGE
         || layer.size() != image_len as u64
         || manifest.config().size() > CONFIG_LIMIT
     {
         return Err(invalid("incompatible SMP manifest descriptors"));
     }
-    let cfg: Config = serde_json::from_slice(&load_blob(
-        "v7 config",
-        &blobs,
-        manifest.config(),
-        CONFIG_LIMIT,
-        true,
-    )?)?;
+    let bytes = load_blob("v7 config", &blobs, manifest.config(), CONFIG_LIMIT, true)?;
+    let cfg: Config = match format {
+        Format::V7 => serde_json::from_slice(&bytes)?,
+        #[cfg(test)]
+        Format::Fixed(expected) => {
+            let (cfg, binding): (Config, FixedBinding) = serde_json::from_slice(&bytes)?;
+            if binding != expected {
+                return Err(invalid("incompatible fixed archive or syscall ABI"));
+            }
+            cfg
+        }
+    };
     if cfg.abi != SNAPSHOT_ABI_VERSION
         || cfg.vendor != CpuVendor::current()
         || cfg.arch != Arch::X86_64

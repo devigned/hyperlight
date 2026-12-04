@@ -99,6 +99,12 @@ dispatch:
 #ifdef SNAPSHOT_QUEUE_ABI
 .global _hyperlight_bsp_dispatch
 _hyperlight_bsp_dispatch:
+#ifdef FIXED_ARCHIVE_REPLAY
+    mov $71, %eax
+    syscall
+    cmp $71, %eax
+    jne bad_boot
+#endif
 #ifdef CHECK_FPU_RESET
     cmpq $0, -0x1020
     je 4f
@@ -303,6 +309,12 @@ setup_tables:
     swapgs
     wrgsbase %rax
     swapgs
+#ifdef FIXED_ARCHIVE_REPLAY
+    /* FSGSBASE is needed only to initialize this CPU's kernel GS base. */
+    mov %cr4, %rax
+    btr $16, %rax
+    mov %rax, %cr4
+#endif
     mov $37, %eax
     std
     syscall

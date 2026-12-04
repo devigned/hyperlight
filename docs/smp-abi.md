@@ -122,6 +122,14 @@ vCPU, and maintains thread TLS and an auxiliary stack across scheduling.
 The host neither initializes thread state nor verifies the handler's behavior.
 This configuration does not support checkpoints.
 
+The KVM test fixture has a private checkpoint format for a two-page
+archive at `0xFEF00000`. Its manifest binds the original ELF, unpadded
+archive digest and length, address, and fixed CPL0 entry. Replay needs an
+independently retained manifest digest. The destination supplies the ELF
+and archive. Scratch size is fixed. One canonical root maps the archive
+read-only and NX in guest page tables. The archive is not a checkpoint
+layer. No public checkpoint API accepts this format.
+
 ### Image memory
 
 The guest maps every ELF segment as ordinary memory. The guest page

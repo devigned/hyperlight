@@ -89,7 +89,7 @@ void init_calls(void) {
     *(volatile uint64_t *)align_up(ring + 16 * meta(0x58) + 8, 8) = 1;
 }
 
-#ifdef TEST_INITRD_GPA
+#if defined(TEST_INITRD_GPA) && !defined(FIXED_ARCHIVE_REPLAY)
 /* The BSP maps only the two sampled pages, after the AP has parked. */
 static void map_archive_page(uint64_t gpa) {
     const uint64_t scratch_offset = UINT64_C(0xffffffeffffff000);
@@ -122,12 +122,19 @@ static void map_archive_page(uint64_t gpa) {
 void step_call(void) {
 #ifdef TEST_INITRD_GPA
     const uint64_t last_page = (TEST_INITRD_LEN - 1) & ~UINT64_C(4095);
+#ifndef FIXED_ARCHIVE_REPLAY
     map_archive_page(TEST_INITRD_GPA);
     map_archive_page(TEST_INITRD_GPA + last_page);
+#endif
     const volatile unsigned char *archive = (const volatile unsigned char *)TEST_INITRD_GPA;
     if (archive[0] != 3 || archive[TEST_INITRD_LEN - 1] != 7 ||
         archive[TEST_INITRD_LEN] || archive[last_page + 4095])
         __builtin_trap();
+#ifdef FIXED_ARCHIVE_REPLAY
+    for (unsigned j = 1; j < TEST_INITRD_LEN - 1; ++j)
+        if (archive[j] != 3)
+            __builtin_trap();
+#endif
 #endif
     const unsigned i = calls++;
     const unsigned slot = h2g_slot++;

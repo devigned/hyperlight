@@ -88,17 +88,28 @@ fn lease_bsp_scratch(
     EpochScratchLease::with_token(scratch_mem, vec![window], token)?.take_window(0)
 }
 
+type SmpQueues = (
+    Vec<G2hConsumer>,
+    H2gConsumer,
+    HostSharedMemory,
+    HostSharedMemory,
+);
+
 /// Bind N G2H queues and one BSP H2G queue. Descriptors name pool bytes only.
 pub(crate) fn bind_smp_queues(
     layout: &SandboxMemoryLayout,
     scratch: &HostSharedMemory,
     token: ScratchLeaseToken,
-) -> Result<(
-    Vec<G2hConsumer>,
-    H2gConsumer,
-    HostSharedMemory,
-    HostSharedMemory,
-)> {
+) -> Result<SmpQueues> {
+    Ok(bind_smp_queues_with_windows(layout, scratch, token, [])?.0)
+}
+
+pub(crate) fn bind_smp_queues_with_windows<const N: usize>(
+    layout: &SandboxMemoryLayout,
+    scratch: &HostSharedMemory,
+    token: ScratchLeaseToken,
+    extra: [std::ops::Range<u64>; N],
+) -> Result<(SmpQueues, [HostSharedMemory; N])> {
     let arena = layout.get_transport_arena();
     let n = arena.num_vcpus();
     let size = scratch.mem_size();
@@ -156,7 +167,10 @@ pub(crate) fn bind_smp_queues(
     windows.push(gva(start)?..gva(end)?);
     let mailbox = gva(arena.mbx_addr())?;
     windows.push(mailbox..mailbox + size_of::<u64>() as u64);
+    windows.extend(extra);
     let mut windows = SubSliceMemOps::partition(scratch, token, windows)?;
+    let extra = std::array::from_fn(|i| windows[windows.len() - N + i].host_window());
+    windows.truncate(windows.len() - N);
     let mailbox = windows
         .pop()
         .ok_or_else(|| new_error!("missing BSP mailbox window"))?
@@ -185,7 +199,7 @@ pub(crate) fn bind_smp_queues(
     let h2g = queues
         .pop()
         .ok_or_else(|| new_error!("missing BSP H2G queue"))?;
-    Ok((queues, h2g, run_window, mailbox))
+    Ok(((queues, h2g, run_window, mailbox), extra))
 }
 
 /// Bootstrap ring images cached outside ordinary snapshot pages.

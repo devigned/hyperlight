@@ -257,6 +257,42 @@ fn smp_bootstrap_discards_stale_rings() {
 }
 
 #[test]
+fn smp_checkpoint_windows_share_the_run_reservation() {
+    let mut cfg = SandboxConfiguration::default();
+    cfg.set_num_vcpus(2).unwrap();
+    cfg.set_scratch_size(4 << 20);
+    let layout = SandboxMemoryLayout::new(cfg, 4096).unwrap();
+    let size = layout.get_scratch_size();
+    let host = ExclusiveSharedMemory::new(size).unwrap().build().0;
+    let base = scratch_base_gva(size);
+    let offset = size - SCRATCH_TOP_ALLOCATOR_OFFSET as usize;
+    host.write(offset, 42_u64).unwrap();
+    let (queues, [table, metadata]) = bind_smp_queues_with_windows(
+        &layout,
+        &host,
+        host.acquire_scratch_lease().unwrap(),
+        [
+            base..base + 4096,
+            base + offset as u64..base + offset as u64 + 8,
+        ],
+    )
+    .unwrap();
+    assert_eq!(metadata.read::<u64>(offset).unwrap(), 42);
+    assert!(table.read::<u64>(offset).is_err());
+    assert!(host.read::<u64>(offset).is_err());
+    queues
+        .2
+        .with_partition_run(|| {
+            assert!(metadata.read::<u64>(offset).is_err());
+        })
+        .unwrap();
+    drop((queues, table));
+    assert!(host.acquire_scratch_lease().is_err());
+    drop(metadata);
+    assert!(host.acquire_scratch_lease().is_ok());
+}
+
+#[test]
 fn smp_queues_copy_from_their_own_pools() {
     for n in 2..=8 {
         let mut cfg = SandboxConfiguration::default();

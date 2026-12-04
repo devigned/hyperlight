@@ -266,8 +266,22 @@ impl Image {
         self.initialize_scratch(&mut scratch)?;
         initialize(&mut scratch)?;
         let host = scratch.build().0;
-        let (queues, h2g, control, mailbox) =
-            bind_smp_queues(&self.layout, &host, host.acquire_scratch_lease()?)?;
+        let token = host.acquire_scratch_lease()?;
+        #[cfg(not(test))]
+        let queues = bind_smp_queues(&self.layout, &host, token)?;
+        #[cfg(test)]
+        let (queues, fixed_windows) = if let Some(ranges) = self.fixed_windows() {
+            let (queues, windows) = crate::mem::virtq::bind_smp_queues_with_windows(
+                &self.layout,
+                &host,
+                token,
+                ranges,
+            )?;
+            (queues, Some(windows))
+        } else {
+            (bind_smp_queues(&self.layout, &host, token)?, None)
+        };
+        let (queues, h2g, control, mailbox) = queues;
         let partition = Partition::new(kvm, count, control, scratch_base_gpa(size), cfg)?;
         #[cfg(test)]
         let start = Instant::now();
@@ -280,6 +294,8 @@ impl Image {
             .map(|(i, queue)| Ok((partition.cpu(i as u8)?.fd, queue, None)))
             .collect::<Result<_>>()?;
         Ok(Machine {
+            #[cfg(test)]
+            fixed_windows,
             cpus,
             mailbox,
             partition,
@@ -302,6 +318,8 @@ struct Ap {
 }
 
 struct Machine {
+    #[cfg(test)]
+    fixed_windows: Option<[HostSharedMemory; 2]>,
     // Close vCPU fds before releasing the VM and its memory slots.
     cpus: Vec<(VcpuFd, G2hConsumer, Option<Ap>)>,
     mailbox: HostSharedMemory,
@@ -325,6 +343,8 @@ impl Machine {
         crate::mem::shared_mem::ScratchLeaseToken,
     )> {
         let Self {
+            #[cfg(test)]
+            fixed_windows,
             mut partition,
             host,
             cpus,
@@ -333,6 +353,8 @@ impl Machine {
             ..
         } = self;
         drop((cpus, h2g, mailbox));
+        #[cfg(test)]
+        drop(fixed_windows);
         partition.scratch = host.clone();
         let token = partition.epoch.drain()?;
         if !token.guards(&host)
@@ -667,7 +689,12 @@ impl ReferenceSnapshot {
             self.image.elf_sha256,
             &self.host_functions,
         );
-        write(path, &config, self.image.checkpoint_bytes())
+        write(
+            path,
+            &config,
+            self.image.checkpoint_bytes(),
+            self.image.format(),
+        )
     }
 }
 
@@ -735,6 +762,7 @@ impl SmpSandbox {
         size: Option<usize>,
         finder: Option<&crate::sandbox::PtRootFinder>,
     ) -> Result<crate::sandbox::snapshot::OciDigest> {
+        self.check_guest_resume()?;
         self.capture_reference_with_roots(
             size.unwrap_or(self.image.layout.get_scratch_size()),
             finder,
@@ -747,6 +775,7 @@ impl SmpSandbox {
         path: &std::path::Path,
         trusted_digest: crate::sandbox::snapshot::OciDigest,
     ) -> Result<()> {
+        self.check_guest_resume()?;
         let snapshot = self.load_reference(path, trusted_digest)?;
         self.restore_reference(&snapshot)
     }
@@ -759,7 +788,7 @@ impl SmpSandbox {
         use crate::sandbox::snapshot::smp::VcpuConfig;
         use crate::sandbox::snapshot::smp_file;
 
-        self.check_guest_resume()?;
+        self.check_reference_resume()?;
         let original = self.fresh.as_ref().map_or(&self.image, |(image, _)| image);
         let (mut cfg, bytes) = smp_file::read(
             path,
@@ -767,10 +796,19 @@ impl SmpSandbox {
             original.elf_sha256,
             &original.layout,
             original.checkpoint_bytes().len(),
+            original.format(),
         )?;
         let invalid = |reason| crate::HyperlightError::InvalidSmpSnapshot { reason };
         let host_functions = cfg.take_host_functions();
         let state = cfg.cpus;
+        #[cfg(test)]
+        if matches!(
+            original.format(),
+            crate::sandbox::snapshot::smp_file::Format::Fixed(_)
+        ) && state.root_count != 1
+        {
+            return Err(invalid("fixed archive requires one canonical root"));
+        }
         if state.cpuid_sha256 != self.cpuid_digest()? {
             return Err(invalid("incompatible destination CPUID"));
         }
@@ -831,6 +869,32 @@ impl SmpSandbox {
         use crate::sandbox::snapshot::smp::VcpuConfig;
         let mut state = self.captured_cpus()?;
         let (layout, tables) = self.image.checkpoint_tables(size)?;
+        #[cfg(test)]
+        if matches!(
+            self.image.format(),
+            crate::sandbox::snapshot::smp_file::Format::Fixed(_)
+        ) {
+            let machine = self
+                .machine
+                .as_ref()
+                .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+            let [table_window, allocator_window] = machine
+                .fixed_windows
+                .as_ref()
+                .ok_or_else(|| new_error!("missing fixed scratch windows"))?;
+            if finder.is_some()
+                || state.generation == u64::MAX
+                || state.root_count != 1
+                || self
+                    .image
+                    .check_table_windows(table_window, allocator_window)?
+                    != 1
+            {
+                return Err(new_error!(
+                    "fixed archive requires one canonical root and an available generation"
+                ));
+            }
+        }
         let (mut partition, host, _reservation) = self
             .machine
             .take()
@@ -881,7 +945,7 @@ impl SmpSandbox {
         use crate::hypervisor::regs::MSR_TSC;
         use crate::mem::virtq::VirtqSnapshot;
         use crate::sandbox::snapshot::smp::VcpuConfig;
-        self.check_guest_resume()?;
+        self.check_reference_resume()?;
         crate::sandbox::snapshot::validate_host_functions(
             &snapshot.host_functions,
             &self.registry,
@@ -903,8 +967,12 @@ impl SmpSandbox {
                 reason: "different vCPU count",
             });
         }
-        let mut machine =
-            image.prepare_with_scratch(&self.kvm, &self.cfg, None, None, |scratch| {
+        let mut machine = image.prepare_with_scratch(
+            &self.kvm,
+            &self.cfg,
+            None,
+            self.initrd.as_ref(),
+            |scratch| {
                 VirtqSnapshot::bootstrap(&image.layout)?
                     .write_rings(&image.layout, |src, offset| {
                         Ok(scratch.copy_from_slice(src, offset)?)
@@ -914,7 +982,8 @@ impl SmpSandbox {
                     image.layout.get_scratch_size()
                         - SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET as usize,
                 )?)
-            })?;
+            },
+        )?;
         let tsc = Msrs::from_entries(&[kvm_msr_entry {
             index: MSR_TSC,
             data: state.tsc,
@@ -960,7 +1029,13 @@ impl SmpSandbox {
             };
             // Configure topology and reset LAPIC on a fresh vCPU, before any entry.
             let mut cpu = machine.partition.bind(id as u8, fd);
-            cpu.boot_long_mode(&self.kvm, root, regs, sregs.gs.base, None)?;
+            cpu.boot_long_mode(
+                &self.kvm,
+                root,
+                regs,
+                sregs.gs.base,
+                image.cpl0_syscall_entry,
+            )?;
             if Self::fresh_controls(&cpu.fd)? != *reset_controls_sha256 {
                 return Err(crate::HyperlightError::InvalidSmpSnapshot {
                     reason: "noncanonical vCPU reset controls",
@@ -1057,6 +1132,21 @@ impl SmpSandbox {
             cfg,
             interrupt: std::sync::Arc::new(Interrupt::new()),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn bind_fixed_reference(&mut self) -> Result<()> {
+        self.check_resume_symbols()?;
+        if self.machine.is_some() || self.fresh.is_some() {
+            return Err(new_error!("bind fixed reference before boot"));
+        }
+        let archive = self
+            .initrd
+            .as_ref()
+            .ok_or_else(|| new_error!("missing fixed archive"))?;
+        std::sync::Arc::get_mut(&mut self.image)
+            .ok_or_else(|| new_error!("fixed reference requires a private image"))?
+            .bind_fixed(archive)
     }
 
     /// A second sandbox sharing this one's image and baseline.
@@ -1241,6 +1331,21 @@ impl SmpSandbox {
                 "SMP checkpoints do not support an external initrd"
             ));
         }
+        self.check_resume_symbols()
+    }
+
+    fn check_reference_resume(&self) -> Result<()> {
+        #[cfg(test)]
+        if matches!(
+            self.image.format(),
+            crate::sandbox::snapshot::smp_file::Format::Fixed(_)
+        ) {
+            return self.check_resume_symbols();
+        }
+        self.check_guest_resume()
+    }
+
+    fn check_resume_symbols(&self) -> Result<()> {
         if !self.image.snapshot_resume {
             return Err(crate::HyperlightError::GuestNotSmpResumeCapable);
         }
@@ -1256,7 +1361,7 @@ impl SmpSandbox {
         use crate::hypervisor::regs::MSR_TSC;
         use crate::sandbox::snapshot::smp::{PartitionConfig, RESUME_FEATURES, VcpuConfig};
 
-        self.check_guest_resume()?;
+        self.check_reference_resume()?;
         let invalid = |reason| crate::HyperlightError::InvalidSmpSnapshot { reason };
         let machine = self
             .machine
@@ -1404,6 +1509,7 @@ impl SmpSandbox {
 
         self.check_guest_resume()?;
         let Machine {
+            fixed_windows,
             mut partition,
             host,
             cpus,
@@ -1418,7 +1524,7 @@ impl SmpSandbox {
             .take()
             .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
         let cpus: Vec<_> = cpus.into_iter().map(|(fd, _, ap)| (fd, ap)).collect();
-        drop((h2g, mailbox));
+        drop((h2g, mailbox, fixed_windows));
         partition.scratch = host.clone();
         let token = partition.epoch.drain()?;
         let layout = &self.image.layout;
@@ -1431,6 +1537,7 @@ impl SmpSandbox {
         let (queues, h2g, control, mailbox) = bind_smp_queues(layout, &host, token)?;
         partition.scratch = control;
         self.machine = Some(Machine {
+            fixed_windows: None,
             cpus: cpus
                 .into_iter()
                 .zip(queues)

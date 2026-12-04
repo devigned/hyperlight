@@ -29,6 +29,8 @@ pub(super) enum Privatization {
 }
 
 pub(super) struct Image {
+    #[cfg(test)]
+    fixed: Option<crate::sandbox::snapshot::smp_file::FixedBinding>,
     pub(super) elf_sha256: [u8; 32],
     roots: u32,
     template: ReadonlySharedMemory,
@@ -47,6 +49,8 @@ pub(super) struct Image {
 #[derive(Clone)]
 pub(super) struct Initrd {
     gpa: u64,
+    #[cfg(test)]
+    raw_len: usize,
     memory: ReadonlySharedMemory,
 }
 
@@ -58,11 +62,87 @@ impl Image {
                 "no KVM memory slot available for the SMP initrd"
             ));
         }
+        #[cfg(test)]
+        let raw_len = bytes.len();
         bytes.resize(len, 0);
         Ok(Initrd {
             gpa,
+            #[cfg(test)]
+            raw_len,
             memory: ReadonlySharedMemory::sealed(&bytes)?.0,
         })
+    }
+
+    pub(super) fn format(&self) -> crate::sandbox::snapshot::smp_file::Format {
+        use crate::sandbox::snapshot::smp_file::Format;
+        #[cfg(test)]
+        if let Some(binding) = self.fixed {
+            return Format::Fixed(binding);
+        }
+        Format::V7
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixed_windows(&self) -> Option<[Range<u64>; 2]> {
+        use hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET;
+        self.fixed?;
+        let size = self.layout.get_scratch_size();
+        let base = scratch_base_gva(size);
+        let tables = base + self.layout.get_pt_base_scratch_offset() as u64;
+        let allocator = base + (size as u64 - SCRATCH_TOP_ALLOCATOR_OFFSET);
+        Some([
+            tables..tables + self.tables.len() as u64,
+            allocator..allocator + 8,
+        ])
+    }
+
+    #[cfg(test)]
+    pub(super) fn bind_fixed(&mut self, archive: &Initrd) -> Result<()> {
+        use sha2::{Digest, Sha256};
+
+        use crate::mem::layout::KVM_SMP_INITRD_GPA;
+        use crate::sandbox::snapshot::smp_file::FixedBinding;
+        let len = self
+            .layout
+            .smp_initrd_slot_size(archive.gpa, archive.raw_len)?;
+        if archive.gpa != KVM_SMP_INITRD_GPA
+            || len != 2 * PAGE_SIZE
+            || len != archive.memory.mem_size()
+        {
+            return Err(new_error!("fixed reference requires two low archive pages"));
+        }
+        let lstar = self
+            .cpl0_syscall_entry
+            .ok_or_else(|| new_error!("fixed reference requires CPL0 syscall ABI"))?;
+        let pt = Self::canonical_buffer(&self.layout, &self.segments, self.base);
+        // SAFETY: The buffer is private. The validated low range is aligned and disjoint.
+        unsafe {
+            vmem::map(
+                &pt,
+                Mapping {
+                    phys_base: archive.gpa,
+                    virt_base: archive.gpa,
+                    len: len as u64,
+                    kind: MappingKind::Basic(BasicMapping {
+                        readable: true,
+                        writable: false,
+                        executable: false,
+                    }),
+                },
+            );
+        }
+        let tables = pt.into_bytes();
+        if tables.len() != self.tables.len() {
+            return Err(new_error!("fixed archive requires another lower table"));
+        }
+        self.fixed = Some(FixedBinding {
+            archive_gpa: archive.gpa,
+            archive_bytes: archive.raw_len,
+            archive_sha256: Sha256::digest(&archive.memory.as_slice()[..archive.raw_len]).into(),
+            lstar,
+        });
+        self.tables = tables;
+        Ok(())
     }
 
     pub(super) fn check_kernel_gs_base(&self, base: u64) -> Result<()> {
@@ -127,8 +207,16 @@ impl Image {
         &self,
         host: &crate::mem::shared_mem::HostSharedMemory,
     ) -> Result<u32> {
+        self.check_table_windows(host, host)
+    }
+
+    pub(super) fn check_table_windows(
+        &self,
+        host: &crate::mem::shared_mem::HostSharedMemory,
+        metadata: &crate::mem::shared_mem::HostSharedMemory,
+    ) -> Result<u32> {
         use hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET;
-        let allocator = host
+        let allocator = metadata
             .read::<u64>(self.layout.get_scratch_size() - SCRATCH_TOP_ALLOCATOR_OFFSET as usize)?;
         let extra = allocator
             .checked_sub(self.layout.get_pt_base_gpa() + self.tables.len() as u64)
@@ -322,6 +410,8 @@ impl Image {
         };
         let tables = Self::build_tables(&layout, &segments, base)?;
         Ok(Self {
+            #[cfg(test)]
+            fixed: None,
             elf_sha256,
             roots: 1,
             template,
@@ -342,6 +432,16 @@ impl Image {
         segments: &[(Range<usize>, BasicMapping)],
         base: u64,
     ) -> Result<Box<[u8]>> {
+        let tables = Self::canonical_buffer(layout, segments, base).into_bytes();
+        layout.ensure_page_tables_fit(tables.len())?;
+        Ok(tables)
+    }
+
+    fn canonical_buffer(
+        layout: &SandboxMemoryLayout,
+        segments: &[(Range<usize>, BasicMapping)],
+        base: u64,
+    ) -> GuestPageTableBuffer {
         let gpa = layout.get_guest_code_gpa() as u64;
         let pt = GuestPageTableBuffer::new(layout.get_pt_base_gpa() as usize);
         for (r, perms) in segments {
@@ -367,9 +467,7 @@ impl Image {
                 },
             );
         }
-        let tables = pt.into_bytes();
-        layout.ensure_page_tables_fit(tables.len())?;
-        Ok(tables)
+        pt
     }
 
     pub(super) fn initialize_scratch(&self, scratch: &mut ExclusiveSharedMemory) -> Result<()> {
@@ -630,6 +728,15 @@ impl Image {
         size: usize,
     ) -> Result<(SandboxMemoryLayout, Box<[u8]>)> {
         let layout = self.layout.with_scratch_size(size)?;
+        #[cfg(test)]
+        if self.fixed.is_some() {
+            if size != self.layout.get_scratch_size() {
+                return Err(new_error!(
+                    "fixed reference requires original scratch geometry"
+                ));
+            }
+            return Ok((layout, self.tables.clone()));
+        }
         if self
             .base
             .checked_add(self.template.mem_size() as u64)
@@ -678,6 +785,8 @@ impl Image {
             (ReadonlySharedMemory::from_bytes(bytes, bytes.len())?, None)
         };
         Ok(Self {
+            #[cfg(test)]
+            fixed: self.fixed,
             elf_sha256: self.elf_sha256,
             roots,
             template,
@@ -795,6 +904,8 @@ impl Partition {
             }
         };
         Ok(Image {
+            #[cfg(test)]
+            fixed: image.fixed,
             elf_sha256: image.elf_sha256,
             roots,
             template,
