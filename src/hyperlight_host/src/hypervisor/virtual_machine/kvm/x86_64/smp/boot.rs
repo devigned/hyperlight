@@ -17,6 +17,8 @@ use super::{Cpu, Partition, Worker};
 use crate::hypervisor::epoch::ParkExit;
 use crate::hypervisor::{InterruptHandle, InterruptHandleInternal, InterruptHandleStateMachine};
 use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory};
+#[cfg(test)]
+use crate::mem::shared_mem::{GuestSharedMemory, SharedMemory};
 use crate::mem::virtq::{G2hConsumer, H2gConsumer, bind_smp_queues};
 use crate::sandbox::SandboxConfiguration;
 use crate::sandbox::host_funcs::FunctionRegistry;
@@ -258,8 +260,21 @@ impl Image {
         cfg: &SandboxConfiguration,
         reuse: Option<super::image::Backing>,
         initrd: Option<&Initrd>,
+        #[cfg(test)] runtime: Option<GuestSharedMemory>,
         initialize: impl FnOnce(&mut ExclusiveSharedMemory) -> Result<()>,
     ) -> Result<Machine> {
+        #[cfg(test)]
+        if self.runtime_slot.is_some() != runtime.is_some()
+            || runtime.as_ref().is_some_and(|ram| {
+                ram.mem_size() != super::image::RUNTIME_BYTES
+                    || !ram
+                        .base_addr()
+                        .is_multiple_of(hyperlight_common::vmem::PAGE_SIZE)
+                    || initrd.is_none()
+            })
+        {
+            return Err(new_error!("missing or incompatible fixed runtime backing"));
+        }
         let size = self.layout.get_scratch_size();
         let count = self.layout.get_transport_arena().num_vcpus();
         let mut scratch = ExclusiveSharedMemory::new(size)?;
@@ -286,6 +301,25 @@ impl Image {
         #[cfg(test)]
         let start = Instant::now();
         let partition = self.attach(partition, reuse, initrd)?;
+        #[cfg(test)]
+        let partition = if let (Some(slot), Some(ram)) = (self.runtime_slot, runtime) {
+            let mut partition = partition;
+            let ram = partition.runtime.insert(ram);
+            let region = kvm_bindings::kvm_userspace_memory_region {
+                slot,
+                flags: kvm_bindings::KVM_MEM_LOG_DIRTY_PAGES,
+                guest_phys_addr: super::image::RUNTIME_GPA,
+                memory_size: ram.mem_size() as u64,
+                userspace_addr: ram.base_addr() as u64,
+            };
+            // SAFETY: The private partition owns the sole handle past VM teardown.
+            // The checked fixture slot has no host window and permits only guest writes.
+            unsafe { partition.vm.set_user_memory_region(region) }
+                .map_err(|e| new_error!("map fixed runtime RAM: {e}"))?;
+            partition
+        } else {
+            partition
+        };
         #[cfg(test)]
         RESET.set(RESET.get() + start.elapsed());
         let cpus = queues
@@ -790,6 +824,10 @@ impl SmpSandbox {
 
         self.check_reference_resume()?;
         let original = self.fresh.as_ref().map_or(&self.image, |(image, _)| image);
+        #[cfg(test)]
+        if original.runtime_slot.is_some() {
+            return Err(new_error!("runtime RAM is not a checkpoint layer"));
+        }
         let (mut cfg, bytes) = smp_file::read(
             path,
             pin,
@@ -856,7 +894,16 @@ impl SmpSandbox {
         size: usize,
         finder: Option<&crate::sandbox::PtRootFinder>,
     ) -> Result<ReferenceSnapshot> {
-        let snapshot = self.take_checkpoint(size, finder)?;
+        #[cfg(test)]
+        if self.image.runtime_slot.is_some() {
+            return Err(new_error!("runtime RAM requires a live handoff"));
+        }
+        let snapshot = self.take_checkpoint(
+            size,
+            finder,
+            #[cfg(test)]
+            |_| Ok(()),
+        )?;
         self.restore_reference(&snapshot)?;
         Ok(snapshot)
     }
@@ -865,6 +912,7 @@ impl SmpSandbox {
         &mut self,
         size: usize,
         finder: Option<&crate::sandbox::PtRootFinder>,
+        #[cfg(test)] finish: impl FnOnce(Partition) -> Result<()>,
     ) -> Result<ReferenceSnapshot> {
         use crate::sandbox::snapshot::smp::VcpuConfig;
         let mut state = self.captured_cpus()?;
@@ -930,6 +978,8 @@ impl SmpSandbox {
             });
         }
         let original = self.fresh.as_ref().map_or(&self.image, |(image, _)| image);
+        #[cfg(test)]
+        finish(partition)?;
         Ok(ReferenceSnapshot {
             origin: std::sync::Arc::downgrade(original),
             host_functions: self.registry.as_ref().into(),
@@ -939,6 +989,18 @@ impl SmpSandbox {
     }
 
     pub(super) fn restore_reference(&mut self, snapshot: &ReferenceSnapshot) -> Result<()> {
+        self.restore_with_backing(
+            snapshot,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn restore_with_backing(
+        &mut self,
+        snapshot: &ReferenceSnapshot,
+        #[cfg(test)] runtime: Option<GuestSharedMemory>,
+    ) -> Result<()> {
         use hyperlight_common::layout::SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET;
         use kvm_bindings::{Msrs, kvm_msr_entry};
 
@@ -972,6 +1034,8 @@ impl SmpSandbox {
             &self.cfg,
             None,
             self.initrd.as_ref(),
+            #[cfg(test)]
+            runtime,
             |scratch| {
                 VirtqSnapshot::bootstrap(&image.layout)?
                     .write_rings(&image.layout, |src, offset| {
@@ -1136,6 +1200,11 @@ impl SmpSandbox {
 
     #[cfg(test)]
     pub(super) fn bind_fixed_reference(&mut self) -> Result<()> {
+        self.bind_fixed_fixture(None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn bind_fixed_fixture(&mut self, runtime: Option<(u64, usize)>) -> Result<()> {
         self.check_resume_symbols()?;
         if self.machine.is_some() || self.fresh.is_some() {
             return Err(new_error!("bind fixed reference before boot"));
@@ -1146,7 +1215,33 @@ impl SmpSandbox {
             .ok_or_else(|| new_error!("missing fixed archive"))?;
         std::sync::Arc::get_mut(&mut self.image)
             .ok_or_else(|| new_error!("fixed reference requires a private image"))?
-            .bind_fixed(archive)
+            .bind_fixed(archive, runtime, self.kvm.get_nr_memslots())
+    }
+
+    #[cfg(test)]
+    pub(super) fn rebuild_runtime_fixture(&mut self, size: usize) -> Result<Vec<u64>> {
+        let slot = self
+            .image
+            .runtime_slot
+            .ok_or_else(|| new_error!("missing runtime slot"))?;
+        let mut runtime = None;
+        let mut dirty = Vec::new();
+        let snapshot = self.take_checkpoint(size, None, |mut partition| {
+            dirty = partition
+                .vm
+                .get_dirty_log(slot, super::image::RUNTIME_BYTES)
+                .map_err(|e| new_error!("read runtime dirty log: {e}"))?;
+            runtime = Some(
+                partition
+                    .runtime
+                    .take()
+                    .ok_or_else(|| new_error!("missing runtime backing"))?,
+            );
+            // No new VM can use the mapping until this partition drops.
+            Ok(())
+        })?;
+        self.restore_with_backing(&snapshot, runtime)?;
+        Ok(dirty)
     }
 
     /// A second sandbox sharing this one's image and baseline.
@@ -1235,6 +1330,14 @@ impl SmpSandbox {
                 &self.cfg,
                 reuse,
                 self.initrd.as_ref(),
+                #[cfg(test)]
+                self.image
+                    .runtime_slot
+                    .map(|_| {
+                        ExclusiveSharedMemory::new(super::image::RUNTIME_BYTES)
+                            .map(|ram| ram.build().1)
+                    })
+                    .transpose()?,
                 |_| Ok(()),
             )?;
             let regs = machine.run(

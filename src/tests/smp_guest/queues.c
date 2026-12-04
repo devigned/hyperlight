@@ -139,10 +139,27 @@ void step_call(void) {
     const unsigned i = calls++;
     const unsigned slot = h2g_slot++;
     volatile struct desc *h2g = (volatile struct desc *)(arena() + ring_stride(0x40));
-    if (i >= 2 || !(__atomic_load_n(&h2g[slot].flags, __ATOMIC_ACQUIRE) & 0x8000) ||
+#ifdef TEST_RUNTIME_GPA
+    if (i != generation[0] || i > 2)
+        __builtin_trap();
+#else
+    if (i >= 2)
+        __builtin_trap();
+#endif
+    if (!(__atomic_load_n(&h2g[slot].flags, __ATOMIC_ACQUIRE) & 0x8000) ||
         h2g[slot].len != step_len)
         __builtin_trap();
     uint64_t pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096);
+#ifdef TEST_RUNTIME_GPA
+    volatile uint64_t *state = (volatile uint64_t *)TEST_RUNTIME_GPA;
+    volatile unsigned char *scratch_marker =
+        (volatile unsigned char *)(pool + meta(0x48) * 4096 - 1);
+    if (*scratch_marker || state[0] != i || state[1023] != i * UINT64_C(0x102030405))
+        __builtin_trap();
+    *scratch_marker = 0xa5;
+    state[0] = i + 1;
+    state[1023] = (i + 1) * UINT64_C(0x102030405);
+#endif
     unsigned buffer = slot;
 #ifdef SNAPSHOT_QUEUE_ABI
     if (generation[0])

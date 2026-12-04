@@ -130,6 +130,26 @@ and archive. Scratch size is fixed. One canonical root maps the archive
 read-only and NX in guest page tables. The archive is not a checkpoint
 layer. No public checkpoint API accepts this format.
 
+The two-vCPU KVM runtime RAM test uses the same fixed root and low
+archive. Its next two pages, `[0xFEF02000, 0xFEF04000)`, are identity
+mapped as readable, writable, non-executable guest data. Scratch uses
+slot 0. ELF slots start at 1. Runtime RAM occupies the slot after the
+read-only archive. Neither its address nor its capacity is a guest input.
+
+One logical instance owns the zeroed runtime backing. After workers and
+callbacks join, the host reserves scratch and validates the fixed tables.
+It closes the old VM before registering the same backing in the next VM.
+The host rebuilds scratch, queues and tables from their templates. Only
+the fixture's ordinary data lives in the runtime slot. No checkpoint file
+contains it. A fresh boot receives new zeroed runtime RAM.
+
+A paired allocator would need a host-supplied range for its metadata
+and dependent frames throughout the logical instance's lifetime. Two
+pages are a test capacity, not a Unikraft sizing estimate. Dynamic tables
+and dormant roots need separate accounting. Re-entry also needs valid
+thread stacks, TLS and allocator references on every CPU. This fixture
+does not establish those properties or enable restore for Unikraft.
+
 ### Image memory
 
 The guest maps every ELF segment as ordinary memory. The guest page

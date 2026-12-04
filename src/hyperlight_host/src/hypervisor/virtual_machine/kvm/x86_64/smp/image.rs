@@ -30,6 +30,8 @@ pub(super) enum Privatization {
 
 pub(super) struct Image {
     #[cfg(test)]
+    pub(super) runtime_slot: Option<u32>,
+    #[cfg(test)]
     fixed: Option<crate::sandbox::snapshot::smp_file::FixedBinding>,
     pub(super) elf_sha256: [u8; 32],
     roots: u32,
@@ -53,6 +55,11 @@ pub(super) struct Initrd {
     raw_len: usize,
     memory: ReadonlySharedMemory,
 }
+
+#[cfg(test)]
+pub(super) const RUNTIME_BYTES: usize = 2 * PAGE_SIZE;
+#[cfg(test)]
+pub(super) const RUNTIME_GPA: u64 = crate::mem::layout::KVM_SMP_INITRD_GPA + 2 * PAGE_SIZE as u64;
 
 impl Image {
     pub(super) fn seal_initrd(&self, gpa: u64, mut bytes: Vec<u8>, slots: usize) -> Result<Initrd> {
@@ -97,7 +104,12 @@ impl Image {
     }
 
     #[cfg(test)]
-    pub(super) fn bind_fixed(&mut self, archive: &Initrd) -> Result<()> {
+    pub(super) fn bind_fixed(
+        &mut self,
+        archive: &Initrd,
+        runtime: Option<(u64, usize)>,
+        slots: usize,
+    ) -> Result<()> {
         use sha2::{Digest, Sha256};
 
         use crate::mem::layout::KVM_SMP_INITRD_GPA;
@@ -115,6 +127,40 @@ impl Image {
             .cpl0_syscall_entry
             .ok_or_else(|| new_error!("fixed reference requires CPL0 syscall ABI"))?;
         let pt = Self::canonical_buffer(&self.layout, &self.segments, self.base);
+        let runtime_slot = if let Some((gpa, bytes)) = runtime {
+            if gpa != RUNTIME_GPA || bytes != RUNTIME_BYTES {
+                return Err(new_error!("incompatible fixed runtime RAM geometry"));
+            }
+            // Validate the entire low window against both ELF extents, scratch and KVM.
+            self.layout
+                .smp_initrd_slot_size(archive.gpa, len + RUNTIME_BYTES)?;
+            let slot = self
+                .segments
+                .len()
+                .checked_add(2)
+                .filter(|&n| n < slots)
+                .ok_or_else(|| new_error!("no KVM slot for fixed runtime RAM"))?;
+            // SAFETY: These two aligned pages immediately follow the checked archive.
+            // The new buffer is private and no other mapping covers the low window.
+            unsafe {
+                vmem::map(
+                    &pt,
+                    Mapping {
+                        phys_base: gpa,
+                        virt_base: gpa,
+                        len: bytes as u64,
+                        kind: MappingKind::Basic(BasicMapping {
+                            readable: true,
+                            writable: true,
+                            executable: false,
+                        }),
+                    },
+                );
+            }
+            Some(u32::from(u16::try_from(slot)?))
+        } else {
+            None
+        };
         // SAFETY: The buffer is private. The validated low range is aligned and disjoint.
         unsafe {
             vmem::map(
@@ -135,6 +181,7 @@ impl Image {
         if tables.len() != self.tables.len() {
             return Err(new_error!("fixed archive requires another lower table"));
         }
+        self.runtime_slot = runtime_slot;
         self.fixed = Some(FixedBinding {
             archive_gpa: archive.gpa,
             archive_bytes: archive.raw_len,
@@ -412,6 +459,8 @@ impl Image {
         Ok(Self {
             #[cfg(test)]
             fixed: None,
+            #[cfg(test)]
+            runtime_slot: None,
             elf_sha256,
             roots: 1,
             template,
@@ -787,6 +836,8 @@ impl Image {
         Ok(Self {
             #[cfg(test)]
             fixed: self.fixed,
+            #[cfg(test)]
+            runtime_slot: self.runtime_slot,
             elf_sha256: self.elf_sha256,
             roots,
             template,
@@ -906,6 +957,8 @@ impl Partition {
         Ok(Image {
             #[cfg(test)]
             fixed: image.fixed,
+            #[cfg(test)]
+            runtime_slot: image.runtime_slot,
             elf_sha256: image.elf_sha256,
             roots,
             template,

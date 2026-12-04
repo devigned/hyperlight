@@ -22,6 +22,8 @@ pub(crate) use boot::SmpSandbox;
 
 pub(super) struct Partition {
     vm: VmFd,
+    #[cfg(test)]
+    runtime: Option<crate::mem::shared_mem::GuestSharedMemory>,
     image: Option<image::Backing>,
     initrd: Option<crate::mem::shared_mem::ReadonlySharedMemory>,
     scratch_gpa: u64,
@@ -182,6 +184,8 @@ impl Partition {
         Ok(Self {
             epoch,
             vm,
+            #[cfg(test)]
+            runtime: None,
             image: None,
             initrd: None,
             scratch_gpa: gpa,
@@ -1158,6 +1162,90 @@ mod tests {
         }
         assert!(!path.exists());
         assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn private_fixed_runtime_ram() {
+        use std::time::{Duration, Instant};
+
+        use hyperlight_common::flatbuffer_wrappers::function_types::ReturnValue;
+        use image::{RUNTIME_BYTES, RUNTIME_GPA};
+
+        use crate::mem::layout::KVM_SMP_INITRD_GPA;
+
+        let (elf, step) = smp_fixture(
+            &[],
+            &[
+                "-DSNAPSHOT_QUEUE_ABI".into(),
+                "-DTEST_CPL0_SYSCALL".into(),
+                "-DFIXED_ARCHIVE_REPLAY".into(),
+                "-DTEST_INITRD_GPA=0xfef00000ULL".into(),
+                "-DTEST_INITRD_LEN=4097".into(),
+                format!("-DTEST_RUNTIME_GPA={RUNTIME_GPA:#x}ULL"),
+            ],
+        );
+        let mut cfg = crate::sandbox::SandboxConfiguration::default();
+        cfg.set_num_vcpus(2).unwrap();
+        let size = 4 << 20;
+        cfg.set_scratch_size(size);
+        let mut archive = vec![3; 4097];
+        archive[4096] = 7;
+        let mut vm = SmpSandbox::with_privatization(
+            elf,
+            cfg,
+            image::Privatization::HostCow,
+            echo_registry(),
+            Some((KVM_SMP_INITRD_GPA, archive)),
+            true,
+        )
+        .unwrap();
+        for geometry in [
+            (RUNTIME_GPA + 1, RUNTIME_BYTES),
+            (KVM_SMP_INITRD_GPA, RUNTIME_BYTES),
+            (RUNTIME_GPA, 0),
+            (RUNTIME_GPA, RUNTIME_BYTES + 1),
+            (u64::MAX, usize::MAX),
+        ] {
+            assert!(vm.bind_fixed_fixture(Some(geometry)).is_err());
+            assert!(vm.image().runtime_slot.is_none());
+        }
+        vm.bind_fixed_fixture(Some((RUNTIME_GPA, RUNTIME_BYTES)))
+            .unwrap();
+        vm.wait_for_park = true;
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        vm.boot(deadline()).unwrap();
+        for generation in 0..3 {
+            assert_eq!(
+                vm.call(&step, deadline()).unwrap().into_inner().unwrap(),
+                ReturnValue::UInt(if generation == 0 { 17 } else { 18 })
+            );
+            if generation < 2 {
+                let state = vm.captured_cpus().unwrap();
+                assert_eq!(state.vcpus.len(), 2);
+                assert!(state.vcpus.iter().all(|cpu| matches!(
+                    cpu,
+                    crate::sandbox::snapshot::smp::VcpuConfig::OnlineParked {
+                        root_pt_index: 0,
+                        ..
+                    }
+                )));
+                assert!(vm.rebuild_runtime_fixture(size / 2).is_err());
+                assert!(vm.capture_reference(size).is_err());
+                let start = Instant::now();
+                let dirty = vm.rebuild_runtime_fixture(size).unwrap();
+                assert_eq!(dirty, [3]);
+                eprintln!(
+                    "runtime handoff {generation}: {RUNTIME_BYTES} bytes, dirty={dirty:?}, {:?}",
+                    start.elapsed()
+                );
+            }
+        }
+        vm.boot(deadline()).unwrap();
+        assert_eq!(
+            vm.call(&step, deadline()).unwrap().into_inner().unwrap(),
+            ReturnValue::UInt(17)
+        );
     }
 
     #[test]
