@@ -16,7 +16,7 @@ use super::image::{Image, Privatization};
 use super::{Cpu, Partition, Worker};
 use crate::hypervisor::epoch::ParkExit;
 use crate::hypervisor::{InterruptHandle, InterruptHandleInternal, InterruptHandleStateMachine};
-use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory};
+use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory, ReadonlySharedMemory};
 use crate::mem::virtq::{G2hConsumer, H2gConsumer, bind_smp_queues};
 use crate::sandbox::SandboxConfiguration;
 use crate::sandbox::host_funcs::FunctionRegistry;
@@ -252,20 +252,12 @@ impl Boot<'_> {
 impl Image {
     /// Boot one fresh private partition. All worker threads join before the
     /// scratch reservation or any writable ELF backing is released.
-    fn prepare(
-        &self,
-        kvm: &Kvm,
-        cfg: &SandboxConfiguration,
-        reuse: Option<super::image::Backing>,
-    ) -> Result<Machine> {
-        self.prepare_with_scratch(kvm, cfg, reuse, |_| Ok(()))
-    }
-
     fn prepare_with_scratch(
         &self,
         kvm: &Kvm,
         cfg: &SandboxConfiguration,
         reuse: Option<super::image::Backing>,
+        initrd: Option<&ReadonlySharedMemory>,
         initialize: impl FnOnce(&mut ExclusiveSharedMemory) -> Result<()>,
     ) -> Result<Machine> {
         let size = self.layout.get_scratch_size();
@@ -279,7 +271,7 @@ impl Image {
         let partition = Partition::new(kvm, count, control, scratch_base_gpa(size), cfg)?;
         #[cfg(test)]
         let start = Instant::now();
-        let partition = self.attach(partition, reuse)?;
+        let partition = self.attach(partition, reuse, initrd)?;
         #[cfg(test)]
         RESET.set(RESET.get() + start.elapsed());
         let cpus = queues
@@ -641,6 +633,7 @@ impl Machine {
 }
 
 pub(crate) struct SmpSandbox {
+    initrd: Option<ReadonlySharedMemory>,
     registry: std::sync::Arc<FunctionRegistry>,
     #[cfg(test)]
     pub(super) wait_for_park: bool,
@@ -909,16 +902,18 @@ impl SmpSandbox {
                 reason: "different vCPU count",
             });
         }
-        let mut machine = image.prepare_with_scratch(&self.kvm, &self.cfg, None, |scratch| {
-            VirtqSnapshot::bootstrap(&image.layout)?
-                .write_rings(&image.layout, |src, offset| {
-                    Ok(scratch.copy_from_slice(src, offset)?)
-                })?;
-            Ok(scratch.copy_from_slice(
-                &generation.to_le_bytes(),
-                image.layout.get_scratch_size() - SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET as usize,
-            )?)
-        })?;
+        let mut machine =
+            image.prepare_with_scratch(&self.kvm, &self.cfg, None, None, |scratch| {
+                VirtqSnapshot::bootstrap(&image.layout)?
+                    .write_rings(&image.layout, |src, offset| {
+                        Ok(scratch.copy_from_slice(src, offset)?)
+                    })?;
+                Ok(scratch.copy_from_slice(
+                    &generation.to_le_bytes(),
+                    image.layout.get_scratch_size()
+                        - SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET as usize,
+                )?)
+            })?;
         let tsc = Msrs::from_entries(&[kvm_msr_entry {
             index: MSR_TSC,
             data: state.tsc,
@@ -1022,8 +1017,9 @@ impl SmpSandbox {
         bytes: Vec<u8>,
         cfg: SandboxConfiguration,
         registry: FunctionRegistry,
+        initrd: Option<(u64, Vec<u8>)>,
     ) -> Result<Self> {
-        Self::with_privatization(bytes, cfg, Privatization::HostCow, registry)
+        Self::with_privatization(bytes, cfg, Privatization::HostCow, registry, initrd)
     }
 
     pub(super) fn with_privatization(
@@ -1031,16 +1027,23 @@ impl SmpSandbox {
         cfg: SandboxConfiguration,
         mode: Privatization,
         registry: FunctionRegistry,
+        initrd: Option<(u64, Vec<u8>)>,
     ) -> Result<Self> {
+        let image = Image::load(bytes, cfg, mode)?;
+        let kvm = Kvm::new().map_err(|e| new_error!("open KVM: {e}"))?;
+        let initrd = initrd
+            .map(|(gpa, bytes)| image.seal_initrd(gpa, bytes, kvm.get_nr_memslots()))
+            .transpose()?;
         Ok(Self {
+            initrd,
             registry: std::sync::Arc::new(registry),
             #[cfg(test)]
             wait_for_park: false,
             generation: 0,
             fresh: None,
             machine: None,
-            image: std::sync::Arc::new(Image::load(bytes, cfg, mode)?),
-            kvm: Kvm::new().map_err(|e| new_error!("open KVM: {e}"))?,
+            image: std::sync::Arc::new(image),
+            kvm,
             cfg,
             interrupt: std::sync::Arc::new(Interrupt::new()),
         })
@@ -1050,6 +1053,7 @@ impl SmpSandbox {
     #[cfg(test)]
     pub(super) fn sibling(&self) -> Result<Self> {
         Ok(Self {
+            initrd: self.initrd.clone(),
             registry: self.registry.clone(),
             wait_for_park: self.wait_for_park,
             generation: 0,
@@ -1126,7 +1130,13 @@ impl SmpSandbox {
         #[cfg(test)]
         RESET.set(start.elapsed());
         let (machine, regs) = self.interrupt.operation(|| {
-            let mut machine = self.image.prepare(&self.kvm, &self.cfg, reuse)?;
+            let mut machine = self.image.prepare_with_scratch(
+                &self.kvm,
+                &self.cfg,
+                reuse,
+                self.initrd.as_ref(),
+                |_| Ok(()),
+            )?;
             let regs = machine.run(
                 &self.image,
                 &self.kvm,
@@ -1211,6 +1221,11 @@ impl SmpSandbox {
     }
 
     pub(crate) fn check_guest_resume(&self) -> Result<()> {
+        if self.initrd.is_some() {
+            return Err(new_error!(
+                "SMP checkpoints do not support an external initrd"
+            ));
+        }
         if !self.image.snapshot_resume {
             return Err(crate::HyperlightError::GuestNotSmpResumeCapable);
         }

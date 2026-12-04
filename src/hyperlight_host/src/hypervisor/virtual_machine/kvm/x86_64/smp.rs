@@ -23,6 +23,7 @@ pub(crate) use boot::SmpSandbox;
 pub(super) struct Partition {
     vm: VmFd,
     image: Option<image::Backing>,
+    initrd: Option<crate::mem::shared_mem::ReadonlySharedMemory>,
     scratch_gpa: u64,
     scratch: HostSharedMemory,
     count: usize,
@@ -163,7 +164,7 @@ impl Partition {
         // Reserve Intel's real-mode TSS and identity page outside the fixture slot.
         vm.set_tss_address(0xfffb_d000)
             .map_err(|e| new_error!("set TSS address: {e}"))?;
-        vm.set_identity_map_address(0xfffb_c000)
+        vm.set_identity_map_address(crate::mem::layout::KVM_IDENTITY_MAP_GPA)
             .map_err(|e| new_error!("set identity map address: {e}"))?;
         let slot = kvm_userspace_memory_region {
             slot: 0,
@@ -182,6 +183,7 @@ impl Partition {
             epoch,
             vm,
             image: None,
+            initrd: None,
             scratch_gpa: gpa,
             scratch,
             count,
@@ -604,7 +606,7 @@ mod tests {
                 .unwrap()
                 .scratch_size(4 << 20)
                 .host_functions(funcs)
-                .prepare_smp_reference()
+                .prepare_smp_reference(None)
                 .unwrap();
             let handle = sandbox.interrupt_handle();
             handle_cell.set(handle.clone()).unwrap();
@@ -693,7 +695,7 @@ mod tests {
             let mut cfg = crate::sandbox::SandboxConfiguration::default();
             cfg.set_num_vcpus(2).unwrap();
             cfg.set_scratch_size(4 << 20);
-            let mut cpu = builder.prepare_smp_reference().unwrap();
+            let mut cpu = builder.prepare_smp_reference(None).unwrap();
             let running = cpu.cpu_in_run(0);
             cpu.boot(Instant::now() + timeout).unwrap();
             let mut sandbox = crate::Sandbox::from_smp(cpu, cfg, timeout);
@@ -761,7 +763,7 @@ mod tests {
                 }
                 Ok(n + 10)
             })
-            .prepare_smp_reference()
+            .prepare_smp_reference(None)
             .unwrap();
         let timeout = Duration::from_secs(5);
         sandbox.wait_for_park = true;
@@ -828,7 +830,7 @@ mod tests {
                 observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(n + 10)
             })
-            .prepare_smp_reference()
+            .prepare_smp_reference(None)
             .unwrap();
         sandbox
             .boot(Instant::now() + Duration::from_secs(5))
@@ -941,7 +943,7 @@ mod tests {
                 seen.fetch_add(1, Ordering::Relaxed);
                 Ok(n + 10)
             })
-            .prepare_smp_reference()
+            .prepare_smp_reference(None)
             .unwrap();
         let deadline = || Instant::now() + Duration::from_secs(5);
         sandbox.wait_for_park = true;
@@ -1040,7 +1042,47 @@ mod tests {
         let mut cfg = crate::sandbox::SandboxConfiguration::default();
         cfg.set_num_vcpus(2).unwrap();
         cfg.set_scratch_size(4 << 20);
-        SmpSandbox::with_privatization(bytes.to_vec(), cfg, mode, echo_registry()).unwrap()
+        SmpSandbox::with_privatization(bytes.to_vec(), cfg, mode, echo_registry(), None).unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn initrd_boot_rejects_checkpoints_and_retains_calls() {
+        use crate::mem::layout::KVM_SMP_INITRD_GPA;
+
+        let (elf, _) = smp_fixture(
+            &[],
+            &[
+                "-DSNAPSHOT_QUEUE_ABI".into(),
+                format!("-DTEST_INITRD_GPA={KVM_SMP_INITRD_GPA:#x}"),
+            ],
+        );
+        let mut archive = vec![3; 4097];
+        archive[4096] = 7;
+        let mut sandbox = crate::SandboxBuilder::from_bytes(elf)
+            .num_vcpus(2)
+            .unwrap()
+            .scratch_size(4 << 20)
+            .concurrent_host_function("echo", |n: u32| Ok(n + 10))
+            .build_kvm_smp_with_initrd(
+                std::time::Duration::from_secs(5),
+                KVM_SMP_INITRD_GPA,
+                archive,
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        let pin = format!("sha256:{}", "0".repeat(64)).parse().unwrap();
+        for error in [
+            sandbox
+                .capture_smp_checkpoint(&path, &Default::default())
+                .unwrap_err(),
+            sandbox.restore_smp_checkpoint(&path, pin).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("external initrd"), "{error}");
+        }
+        assert!(!path.exists());
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
     }
 
     fn persisted_checkpoint(sandbox: &mut SmpSandbox, size: usize) -> boot::ReferenceSnapshot {

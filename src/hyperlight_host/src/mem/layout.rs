@@ -55,6 +55,11 @@ use crate::error::HyperlightError::{MemoryRequestTooBig, MemoryRequestTooSmall};
 use crate::sandbox::SandboxConfiguration;
 use crate::{Result, new_error};
 
+#[cfg(any(all(kvm, target_arch = "x86_64"), test))]
+pub(crate) const KVM_SMP_INITRD_GPA: u64 = 0xfef0_0000;
+#[cfg(any(all(kvm, target_arch = "x86_64"), test))]
+pub(crate) const KVM_IDENTITY_MAP_GPA: u64 = 0xfffb_c000;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) struct SandboxMemoryLayout {
     /// The size of the guest code section.
@@ -236,6 +241,34 @@ impl SandboxMemoryLayout {
         self.scratch_size
     }
 
+    /// Validate the physical slot and the guest's identity mapping.
+    #[cfg(any(all(kvm, target_arch = "x86_64"), test))]
+    pub(crate) fn smp_initrd_slot_size(&self, gpa: u64, bytes: usize) -> Result<usize> {
+        if gpa != KVM_SMP_INITRD_GPA || bytes == 0 {
+            return Err(new_error!(
+                "SMP initrd requires nonempty bytes at {KVM_SMP_INITRD_GPA:#x}"
+            ));
+        }
+        let len = bytes
+            .checked_next_multiple_of(PAGE_SIZE)
+            .filter(|&len| len as u64 <= KVM_IDENTITY_MAP_GPA - gpa)
+            .ok_or_else(|| {
+                new_error!("SMP initrd exceeds the window below {KVM_IDENTITY_MAP_GPA:#x}")
+            })?;
+        let end = gpa + len as u64;
+        let code_len = self.get_memory_size()? as u64;
+        for base in [self.get_guest_code_gpa(), self.get_guest_code_gva()] {
+            let base = base as u64;
+            if base < end && base.checked_add(code_len).is_none_or(|e| e > gpa) {
+                return Err(new_error!("SMP initrd overlaps the ELF image"));
+            }
+        }
+        if end > hyperlight_common::layout::scratch_base_gpa(self.scratch_size) {
+            return Err(new_error!("SMP initrd overlaps scratch"));
+        }
+        Ok(len)
+    }
+
     pub(crate) fn get_g2h_queue_size(&self) -> usize {
         usize::from(self.g2h_dims.size().get())
     }
@@ -413,6 +446,28 @@ impl SandboxMemoryLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smp_initrd_slot_checks_padded_range_and_image_alias() {
+        let base = KVM_SMP_INITRD_GPA;
+        let limit = (KVM_IDENTITY_MAP_GPA - base) as usize;
+        let mut layout = SandboxMemoryLayout::new(SandboxConfiguration::default(), 4096).unwrap();
+        assert_eq!(layout.smp_initrd_slot_size(base, 4097).unwrap(), 8192);
+        assert_eq!(layout.smp_initrd_slot_size(base, limit).unwrap(), limit);
+        for (addr, len) in [
+            (base, 0),
+            (base, limit + 1),
+            (base, usize::MAX),
+            (base + 1, 1),
+            (u64::MAX, 4096),
+            (0xfee0_0000, 4096),
+        ] {
+            assert!(layout.smp_initrd_slot_size(addr, len).is_err());
+        }
+        layout.set_code_gva(base + 4096).unwrap();
+        assert!(layout.smp_initrd_slot_size(base, 4096).is_ok());
+        assert!(layout.smp_initrd_slot_size(base, 4097).is_err());
+    }
 
     /// Only guest code occupies the initial snapshot data region.
     #[test]

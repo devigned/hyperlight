@@ -90,6 +90,28 @@ void init_calls(void) {
 }
 
 void step_call(void) {
+#ifdef TEST_INITRD_GPA
+    /* The initrd and LAPIC share a leaf table in this fixture. */
+    const uint64_t gpa = TEST_INITRD_GPA;
+    uint64_t table;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(table));
+    for (unsigned shift = 39; shift > 12; shift -= 9) {
+        const uint64_t *entries = (const uint64_t *)(table + UINT64_C(0xffffffeffffff000));
+        uint64_t entry = entries[(gpa >> shift) & 511];
+        if (!(entry & 1) || (entry & 128))
+            __builtin_trap();
+        table = entry & UINT64_C(0x000ffffffffff000);
+    }
+    uint64_t *entries = (uint64_t *)(table + UINT64_C(0xffffffeffffff000));
+    for (unsigned i = 0; i < 2; ++i) {
+        uint64_t addr = gpa + i * 4096;
+        entries[(addr >> 12) & 511] = addr | (UINT64_C(1) << 63) | 1;
+        __asm__ volatile ("invlpg (%0)" :: "r"(addr) : "memory");
+    }
+    const volatile unsigned char *archive = (const volatile unsigned char *)gpa;
+    if (archive[0] != 3 || archive[4096] != 7 || archive[4097] || archive[8191])
+        __builtin_trap();
+#endif
     const unsigned i = calls++;
     const unsigned slot = h2g_slot++;
     volatile struct desc *h2g = (volatile struct desc *)(arena() + ring_stride(0x40));

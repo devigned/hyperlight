@@ -9,7 +9,7 @@ use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, kvm_userspace_memo
 
 use super::Partition;
 use crate::mem::elf::ElfInfo;
-use crate::mem::layout::SandboxMemoryLayout;
+use crate::mem::layout::{KVM_SMP_INITRD_GPA, SandboxMemoryLayout};
 use crate::mem::mgr::GuestPageTableBuffer;
 use crate::mem::shared_mem::{
     ExclusiveSharedMemory, GuestSharedMemory, PrivateFileView, ReadonlySharedMemory, SharedMemory,
@@ -44,6 +44,22 @@ pub(super) struct Image {
 }
 
 impl Image {
+    pub(super) fn seal_initrd(
+        &self,
+        gpa: u64,
+        mut bytes: Vec<u8>,
+        slots: usize,
+    ) -> Result<ReadonlySharedMemory> {
+        let len = self.layout.smp_initrd_slot_size(gpa, bytes.len())?;
+        if self.segments.len() + 1 >= slots {
+            return Err(new_error!(
+                "no KVM memory slot available for the SMP initrd"
+            ));
+        }
+        bytes.resize(len, 0);
+        Ok(ReadonlySharedMemory::sealed(&bytes)?.0)
+    }
+
     pub(super) fn check_kernel_gs_base(&self, base: u64) -> Result<()> {
         if base != 0 && !self.contains(base, true, false) {
             return Err(crate::HyperlightError::InvalidSmpSnapshot {
@@ -478,6 +494,7 @@ impl Image {
         &self,
         mut partition: Partition,
         reuse: Option<Backing>,
+        initrd: Option<&ReadonlySharedMemory>,
     ) -> Result<Partition> {
         if partition.image.is_some()
             || partition.scratch.mem_size() != self.layout.get_scratch_size()
@@ -539,6 +556,19 @@ impl Image {
             // SAFETY: The VM drops before its owned backings, including after a registration error.
             unsafe { partition.vm.set_user_memory_region(slot) }
                 .map_err(|e| new_error!("map SMP image slot {}: {e}", slot.slot))?;
+        }
+        if let Some(initrd) = initrd {
+            let backing = partition.initrd.insert(initrd.clone());
+            let slot = kvm_userspace_memory_region {
+                slot: u32::try_from(self.segments.len() + 1)?,
+                flags: KVM_MEM_READONLY,
+                guest_phys_addr: KVM_SMP_INITRD_GPA,
+                memory_size: backing.mem_size() as u64,
+                userspace_addr: backing.base_addr() as u64,
+            };
+            // SAFETY: The partition owns the sealed mapping until after the VM drops.
+            unsafe { partition.vm.set_user_memory_region(slot) }
+                .map_err(|e| new_error!("map SMP initrd: {e}"))?;
         }
         Ok(partition)
     }

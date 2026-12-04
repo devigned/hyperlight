@@ -96,6 +96,17 @@ and the default reset and retry policies. Debuggers, custom MSRs, log
 level overrides and core dumps are unsupported.
 The configured kick signal must be unblocked on worker threads.
 
+`build_kvm_smp_with_initrd(timeout, gpa, bytes)` accepts one nonempty archive
+at `0xFEF00000`. Its page-aligned end must fit below or at the KVM identity
+page at `0xFFFBC000`. The largest archive is `0x10BC000` bytes. The caller
+reports the GPA and original byte length to the guest. The guest maps those
+pages itself. Padding in the last page reads as zero.
+
+The VM retains a sealed, read-only host mapping. KVM enforces write
+protection. The x86 KVM slot does not enforce NX. Non-execution depends on
+the guest kernel's page tables. The archive cannot be replaced. Checkpoint
+capture and restore are unsupported because v7 binds only the original ELF.
+
 ### Image memory
 
 The guest maps every ELF segment as ordinary memory. The guest page
