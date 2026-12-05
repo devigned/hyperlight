@@ -134,7 +134,7 @@ fn reservation_inputs() -> (SandboxConfiguration, Inputs) {
     (cfg, i)
 }
 
-fn check_reservation_pair(bytes: &[u8]) {
+fn check_reservation_pair(bytes: &[u8]) -> crate::mem::pt_graph::reservations::Admitted {
     use crate::mem::pt_graph::reservations::{BuddyLayout, Link};
 
     let (cfg, i) = reservation_inputs();
@@ -185,6 +185,7 @@ fn check_reservation_pair(bytes: &[u8]) {
     assert_ne!(root_entry & 1, 0);
     let pdpt = ((root_entry & 0x000f_ffff_ffff_f000) - p.root()) as usize;
     assert_eq!(&graph.template[pdpt + 64 * 8..pdpt + 66 * 8], &[0; 16]);
+    admitted
 }
 
 #[test]
@@ -264,7 +265,24 @@ fn applied_yield_consumes_only_the_matching_nonterminal_report() {
     assert!(events.take_drained().is_err());
 }
 
+pub(super) struct DrainedStep(super::boot::StepId);
+
+impl DrainedStep {
+    pub(super) fn receipt(self) -> super::boot::StepId {
+        self.0
+    }
+}
+
 fn run(cmd: &'static str, refusal: Option<u32>, expected_boot: &str) -> Result<()> {
+    run_profile(cmd, refusal, expected_boot, None)
+}
+
+fn run_profile(
+    cmd: &'static str,
+    refusal: Option<u32>,
+    expected_boot: &str,
+    host: Option<super::boot::StockGraphHost>,
+) -> Result<()> {
     let lifecycle = cmd == "poolcycle";
     let reservation = expected_boot == RESERVATION_BOOT;
     // Supplied by the verifier, not derived from the proposal or a guest echo.
@@ -326,13 +344,14 @@ fn run(cmd: &'static str, refusal: Option<u32>, expected_boot: &str) -> Result<(
         Ok(0i32)
     })?;
     let bytes = elf();
+    let mut binding = None;
     let (cfg, inputs) = if reservation {
         assert_eq!(
             std::env::var("HL_RSV_APPROVED_POLICY_SHA256")
                 .expect("independent reservation pin required"),
             RESERVATION_PIN
         );
-        check_reservation_pair(&bytes);
+        binding = Some(check_reservation_pair(&bytes));
         reservation_inputs()
     } else if lifecycle {
         poolcycle_inputs()
@@ -355,6 +374,8 @@ fn run(cmd: &'static str, refusal: Option<u32>, expected_boot: &str) -> Result<(
     );
     let mut calls = 0;
     let mut final_step = None;
+    let mut receipt = None;
+    let mut inspection = None;
     let observe = |vm: &SmpSandbox, event, bytes: &[u8], calls| -> Result<_> {
         let markers = poolcycle::output(bytes);
         let (parks, timed) = vm.profile_ap_parks()?;
@@ -397,6 +418,20 @@ fn run(cmd: &'static str, refusal: Option<u32>, expected_boot: &str) -> Result<(
                             "guest-reported mapped={n} rollback=1 ack=1 reused=1 pruned=1; drained after {calls} steps; AP1 parks={parks} timed={timed}"
                         );
                         final_step = Some(calls + 1);
+                        if let Some(host) = &host {
+                            let step = receipt
+                                .take()
+                                .ok_or_else(|| new_error!("missing joined Step receipt"))?;
+                            inspection = Some(
+                                vm.check_admitted_structure(
+                                    host,
+                                    DrainedStep(step),
+                                    binding
+                                        .as_ref()
+                                        .ok_or_else(|| new_error!("missing structural pair"))?,
+                                ),
+                            );
+                        }
                     } else {
                         assert!(!matches!(output, poolcycle::Output::Passed(_)));
                     }
@@ -405,12 +440,16 @@ fn run(cmd: &'static str, refusal: Option<u32>, expected_boot: &str) -> Result<(
                 let delay = Duration::from_nanos(ns);
                 assert!(delay < until.saturating_duration_since(Instant::now()));
                 std::thread::sleep(delay);
-                assert_eq!(
-                    vm.call(&step, until)?
-                        .into_inner()
-                        .map_err(|e| new_error!("stepwait call failed: {e:?}"))?,
-                    ReturnValue::VecBytes(Vec::new())
-                );
+                if host.is_some() && final_step.is_none() {
+                    receipt = Some(vm.structural_step(until)?);
+                } else {
+                    assert_eq!(
+                        vm.call(&step, until)?
+                            .into_inner()
+                            .map_err(|e| new_error!("stepwait call failed: {e:?}"))?,
+                        ReturnValue::VecBytes(Vec::new())
+                    );
+                }
                 calls += 1;
             }
         }
@@ -422,6 +461,9 @@ fn run(cmd: &'static str, refusal: Option<u32>, expected_boot: &str) -> Result<(
         "steps={calls} AP1 parks={parks} timed={timed}"
     );
     eprintln!("{cmd}: steps={calls} AP1 parks={parks} timed={timed} Exited(0)");
+    if host.is_some() {
+        inspection.ok_or_else(|| new_error!("missing structural check"))??;
+    }
     Ok(())
 }
 
@@ -441,6 +483,13 @@ fn native_poolcycle() {
 #[ignore = "exact reservation pair without inspection; requires approved KVM slot"]
 fn native_reservation_no_inspection() {
     run("poolcycle", None, RESERVATION_BOOT).unwrap();
+}
+
+#[test]
+#[ignore = "admitted-root graph only; requires separately approved exact VMX slot"]
+fn native_reservation_admitted_root() {
+    let host = super::boot::StockGraphHost::qualify().unwrap();
+    run_profile("poolcycle", None, RESERVATION_BOOT, Some(host)).unwrap();
 }
 
 #[test]

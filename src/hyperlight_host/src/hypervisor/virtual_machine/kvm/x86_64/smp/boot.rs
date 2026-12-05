@@ -38,6 +38,8 @@ enum Action {
 
 #[cfg(test)]
 mod frozen_native;
+#[cfg(test)]
+pub(super) use frozen_native::{StepId, StockGraphHost};
 
 fn pending_events(events: &kvm_bindings::kvm_vcpu_events) -> bool {
     [
@@ -273,11 +275,17 @@ impl Boot<'_> {
         mut worker: Worker<'_, &mut G2hConsumer>,
         ap: &mut Ap,
     ) -> Result<()> {
+        #[cfg(test)]
+        let mut saw_park_out = false;
         loop {
             if let Some((deadline, retired)) = &mut ap.park {
                 if !*retired {
                     cpu.retire_io(&mut worker)?;
                     *retired = true;
+                    #[cfg(test)]
+                    {
+                        ap.same_worker_retirement = saw_park_out;
+                    }
                 }
                 if worker.wait_parked(*deadline)? == ParkExit::Closed {
                     return Ok(());
@@ -303,6 +311,11 @@ impl Boot<'_> {
             match self.step(cpu, &mut worker)? {
                 Action::Continue => {}
                 Action::Park(deadline) => {
+                    #[cfg(test)]
+                    {
+                        saw_park_out = true;
+                        ap.same_worker_retirement = false;
+                    }
                     #[cfg(test)]
                     if self.image.boot_plan.is_some() {
                         ap.profile_parks.0 += 1;
@@ -422,6 +435,8 @@ impl Image {
 }
 
 struct Ap {
+    #[cfg(test)]
+    same_worker_retirement: bool,
     #[cfg(test)]
     profile_parks: (usize, usize),
     reset_controls: Option<[u8; 32]>,
@@ -733,6 +748,8 @@ impl Machine {
                                 p.check_mode(&cpu.fd)?;
                             }
                             *ap = Some(Ap {
+                                #[cfg(test)]
+                                same_worker_retirement: false,
                                 #[cfg(test)]
                                 profile_parks: (0, 0),
                                 reset_controls: image
@@ -1354,6 +1371,8 @@ impl SmpSandbox {
                 None
             } else {
                 Some(Ap {
+                    #[cfg(test)]
+                    same_worker_retirement: false,
                     #[cfg(test)]
                     profile_parks: (0, 0),
                     reset_controls: Some(*reset_controls_sha256),

@@ -124,6 +124,33 @@ pub(super) struct Backing {
 }
 
 impl Backing {
+    /// # Safety
+    /// The caller must qualify both slots and exclude all writers throughout the copy.
+    pub(super) unsafe fn copy_structure(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use crate::mem::pt_graph::reservations::{BOOT, CAPACITY, POOL, ROLE_BYTES, STRIDE};
+        let mut tables = vec![0; (BOOT + POOL) * PAGE_SIZE];
+        let mut ledger = vec![0; ROLE_BYTES];
+        let mut records = vec![0; CAPACITY * STRIDE];
+        // SAFETY: qualify checks these private extents. The admitted layout fixes each
+        // offset. The caller excludes concurrent access by writers to either slot.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.tables.base_ptr(),
+                tables.as_mut_ptr(),
+                tables.len(),
+            );
+            std::ptr::copy_nonoverlapping(self.data.base_ptr(), ledger.as_mut_ptr(), ledger.len());
+            std::ptr::copy_nonoverlapping(
+                self.data
+                    .base_ptr()
+                    .add(ROLE_BYTES.next_multiple_of(PAGE_SIZE)),
+                records.as_mut_ptr(),
+                records.len(),
+            );
+        }
+        (tables, ledger, records)
+    }
+
     pub(super) fn qualify(
         &mut self,
         graph: &crate::mem::pt_graph::Policy<'_>,
@@ -147,6 +174,14 @@ impl Backing {
 }
 
 impl Plan {
+    pub(super) fn qualify_structure(
+        &self,
+        backing: &mut Backing,
+        graph: &crate::mem::pt_graph::Policy<'_>,
+    ) -> Result<()> {
+        backing.qualify(graph, &self.descriptor)
+    }
+
     pub(super) fn reservation_graph(
         &self,
         binding: &crate::mem::pt_graph::reservations::Admitted,
@@ -762,7 +797,10 @@ mod tests {
             windows: &[],
         };
         let bytes = [0; PAGE_SIZE];
-        let (other, data) = ExclusiveSharedMemory::new(64 << 20).unwrap().build();
+        let mut data = ExclusiveSharedMemory::new(64 << 20).unwrap();
+        data.copy_from_slice(&[0xaa, 0x77], 10239).unwrap();
+        data.copy_from_slice(&[0x99, 0xbb], 0x2fff).unwrap();
+        let (other, data) = data.build();
         let mut backing = Backing {
             descriptor: ReadonlySharedMemory::sealed(&bytes).unwrap().0,
             data,
@@ -775,6 +813,13 @@ mod tests {
         drop(other);
         assert!(backing.qualify(&g, &[1; PAGE_SIZE]).is_err());
         assert!(backing.qualify(&g, &bytes).is_ok());
+        // SAFETY: These mappings have never been registered with a VM and have no twins.
+        let (tables, ledger, records) = unsafe { backing.copy_structure() };
+        assert_eq!(
+            (tables.len(), ledger.len(), records.len()),
+            (786432, 10240, 6144)
+        );
+        assert_eq!((ledger.last(), records.first()), (Some(&0xaa), Some(&0xbb)));
     }
 
     #[test]

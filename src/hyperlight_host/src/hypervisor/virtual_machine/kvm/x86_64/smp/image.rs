@@ -1130,6 +1130,41 @@ enum Writable {
 }
 
 impl Backing {
+    #[cfg(test)]
+    pub(super) fn scalar_fields<'a>(
+        &'a mut self,
+        image: &Image,
+        binding: &crate::mem::pt_graph::reservations::Admitted,
+    ) -> Result<ScalarFields<'a>> {
+        let Writable::HostCow { views, .. } = &mut self.writable else {
+            return Err(new_error!("structural read requires private image views"));
+        };
+        if self.template.base_addr() != image.template.base_addr()
+            || !binding.check_loaded(self.template.as_slice())
+            || views.len() != image.writable_slots().count()
+            || !views.iter_mut().all(PrivateFileView::sole_mapping_owner)
+        {
+            return Err(new_error!("unexpected or shared structural image backing"));
+        }
+        let mut fields = Vec::with_capacity(8);
+        for (i, &rva) in binding.scalars().iter().enumerate() {
+            let width = crate::mem::pt_graph::reservations::width(i);
+            let start = usize::try_from(rva)?;
+            let end = start
+                .checked_add(width)
+                .ok_or_else(|| new_error!("scalar wraps"))?;
+            let ((_, range), view) = image
+                .writable_slots()
+                .zip(views.iter())
+                .find(|((_, r), view)| {
+                    r.start <= start && end <= r.end && r.len() == view.mem_size()
+                })
+                .ok_or_else(|| new_error!("scalar exceeds registered image extent"))?;
+            fields.push((view, start - range.start, width));
+        }
+        Ok(ScalarFields(fields))
+    }
+
     /// Return every writable page to baseline bytes. The caller must hold
     /// the only reference to the backing, so no vCPU or callback can touch it.
     fn reset(&mut self) -> Result<()> {
@@ -1159,6 +1194,32 @@ impl Backing {
             // SAFETY: The caller keeps vCPUs out.
             .map(|((_, r), view)| (r.start, unsafe { view.as_slice() }))
             .collect()
+    }
+}
+
+#[cfg(test)]
+pub(super) struct ScalarFields<'a>(Vec<(&'a PrivateFileView, usize, usize)>);
+
+#[cfg(test)]
+impl ScalarFields<'_> {
+    /// # Safety
+    /// The registered machine must exclude all writers through the last field copy.
+    pub(super) unsafe fn copy(&self) -> [u64; 8] {
+        let mut out = [0; 8];
+        for (dst, &(view, offset, len)) in out.iter_mut().zip(&self.0) {
+            let mut word = [0; 8];
+            // SAFETY: scalar_fields checked the full private view extent and width.
+            // The caller excludes guest and kernel writes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (view.base_addr() as *const u8).add(offset),
+                    word.as_mut_ptr(),
+                    len,
+                )
+            };
+            *dst = u64::from_le_bytes(word);
+        }
+        out
     }
 }
 
