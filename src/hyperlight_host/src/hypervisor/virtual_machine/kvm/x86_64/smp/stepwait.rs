@@ -151,7 +151,7 @@ fn proposal_preflight() {
 
 enum Event {
     Yield(u64, usize),
-    Exit(i32),
+    Exit(i32, usize),
 }
 
 #[derive(Default)]
@@ -217,7 +217,8 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
             .filter(|line| line.strip_suffix(b"\r").unwrap_or(line) == b"smptest: PASS")
             .count()
             == 1;
-        s.pending.push(Event::Exit(status));
+        let len = s.stdout.len();
+        s.pending.push(Event::Exit(status, len));
         Ok(0i32)
     })?;
     let (cfg, inputs) = if lifecycle {
@@ -241,40 +242,50 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
     );
     let mut calls = 0;
     let mut final_step = None;
+    let observe = |vm: &SmpSandbox, event, bytes: &[u8], calls| -> Result<_> {
+        let markers = poolcycle::output(bytes);
+        let (parks, timed) = vm.profile_ap_parks()?;
+        let idle = vm.profile_ap_idle()?;
+        eprintln!(
+            "poolcycle {event}: steps={calls} stdout_bytes={} markers={markers:?} AP1 parks={parks} timed={timed} retired_indefinite={idle}",
+            bytes.len()
+        );
+        Ok((markers.map_err(|e| new_error!("{e}"))?, parks, timed, idle))
+    };
     loop {
         let mut pending = std::mem::take(&mut events.lock().pending);
         assert_eq!(pending.len(), 1, "expected one event at each halt");
         match pending.pop().unwrap() {
-            Event::Exit(code) => {
-                assert_eq!(code, 0);
-                assert!(events.lock().pass_at_exit);
+            Event::Exit(code, len) => {
+                let s = events.lock();
                 if lifecycle {
-                    assert_eq!(final_step, Some(calls));
-                    assert_eq!(
-                        poolcycle::output(&events.lock().stdout),
-                        Ok(poolcycle::Output::Passed)
-                    );
+                    let (markers, ..) = observe(&vm, "Exited", &s.stdout[..len], calls)?;
+                    assert_eq!(s.stdout.len(), len, "output after Exited");
+                    poolcycle::check_exit(markers, final_step, calls)
+                        .map_err(|e| new_error!("{e}"))?;
                 }
+                assert_eq!(code, 0);
+                assert!(s.pass_at_exit);
                 break;
             }
             Event::Yield(ns, len) => {
                 if lifecycle {
-                    assert!(final_step.is_none(), "extra Yield after drained Step");
                     let s = events.lock();
+                    let (output, parks, timed, idle) =
+                        observe(&vm, "Yield", &s.stdout[..len], calls)?;
+                    assert!(final_step.is_none(), "extra Yield after drained Step");
                     assert_eq!(s.stdout.len(), len, "output after Yield");
-                    let output = poolcycle::output(&s.stdout[..len]).expect("poolcycle protocol");
                     if calls < 2 {
                         assert_eq!((ns, output), (0, poolcycle::Output::Waiting));
                     } else if let poolcycle::Output::Drained(n) = output {
                         assert_eq!(ns, 0);
-                        let (parks, timed) = vm.profile_ap_parks()?;
-                        assert!(parks >= 2 && timed > 0 && vm.profile_ap_idle()?);
+                        assert!(parks >= 2 && timed > 0 && idle);
                         eprintln!(
                             "guest-reported mapped={n} rollback=1 ack=1 reused=1 pruned=1; drained after {calls} steps; AP1 parks={parks} timed={timed}"
                         );
                         final_step = Some(calls + 1);
                     } else {
-                        assert_ne!(output, poolcycle::Output::Passed);
+                        assert!(!matches!(output, poolcycle::Output::Passed(_)));
                     }
                 }
                 eprintln!("Yield after {calls} completed steps: {ns} ns");
