@@ -398,6 +398,8 @@ mod tests {
     use super::*;
     use crate::mem::elf::tests::reservation_elf;
 
+    mod continuations;
+
     fn buddy() -> BuddyLayout {
         BuddyLayout {
             header: 256,
