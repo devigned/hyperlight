@@ -353,6 +353,7 @@ impl Image {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn check_fixed_tables(
         &self,
         host: &crate::mem::shared_mem::HostSharedMemory,
@@ -360,6 +361,7 @@ impl Image {
         self.check_table_windows(host, host)
     }
 
+    #[cfg(test)]
     pub(super) fn check_table_windows(
         &self,
         host: &crate::mem::shared_mem::HostSharedMemory,
@@ -368,6 +370,32 @@ impl Image {
         use hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET;
         let allocator = metadata
             .read::<u64>(self.layout.get_scratch_size() - SCRATCH_TOP_ALLOCATOR_OFFSET as usize)?;
+        self.check_table_bytes(
+            allocator,
+            |dst, offset| Ok(host.copy_to_slice(dst, offset)?),
+        )
+    }
+
+    pub(super) fn check_frozen_tables(
+        &self,
+        frozen: &crate::mem::shared_mem::FrozenScratch,
+    ) -> Result<u32> {
+        use hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET;
+        let mut allocator = [0; 8];
+        frozen.copy_to_slice(
+            &mut allocator,
+            self.layout.get_scratch_size() - SCRATCH_TOP_ALLOCATOR_OFFSET as usize,
+        )?;
+        self.check_table_bytes(u64::from_le_bytes(allocator), |dst, offset| {
+            Ok(frozen.copy_to_slice(dst, offset)?)
+        })
+    }
+
+    fn check_table_bytes(
+        &self,
+        allocator: u64,
+        read: impl Fn(&mut [u8], usize) -> Result<()>,
+    ) -> Result<u32> {
         let extra = allocator
             .checked_sub(self.layout.get_pt_base_gpa() + self.tables.len() as u64)
             .filter(|n| n.is_multiple_of(PAGE_SIZE as u64) && *n <= 7 * PAGE_SIZE as u64)
@@ -383,7 +411,7 @@ impl Image {
             .chain(std::iter::repeat_n(&pages[0], roots as usize - 1))
             .enumerate()
         {
-            host.copy_to_slice(
+            read(
                 &mut page,
                 self.layout.get_pt_base_scratch_offset() + n * PAGE_SIZE,
             )?;
@@ -1008,6 +1036,39 @@ impl Backing {
 }
 
 impl Partition {
+    /// # Safety
+    /// The candidate must still be private and no vCPU may have entered it.
+    pub(super) unsafe fn verify_staged_image(&mut self, image: &Image) -> Result<()> {
+        let backing = self
+            .image
+            .as_mut()
+            .ok_or_else(|| new_error!("missing staged image"))?;
+        if backing.template.base_addr() != image.template.base_addr() {
+            return Err(new_error!(
+                "staged image has a different immutable baseline"
+            ));
+        }
+        for (i, (_, range)) in image.writable_slots().enumerate() {
+            let expected = &image.template.as_slice()[range.clone()];
+            let matches = match &mut backing.writable {
+                // SAFETY: The candidate has not run and the backing is private.
+                Writable::HostCow { views, .. } => views
+                    .get(i)
+                    .is_some_and(|v| unsafe { v.as_slice() } == expected),
+                Writable::Eager(copies) => copies
+                    .get_mut(i)
+                    .ok_or_else(|| new_error!("missing staged segment"))?
+                    .with_contents(|bytes| bytes == expected)?,
+            };
+            if !matches {
+                return Err(new_error!(
+                    "staged writable segment differs from checkpoint"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Capture the image with no writable mapping shared with the source.
     ///
     /// # Safety
@@ -1023,11 +1084,6 @@ impl Partition {
         Image::checked_table_len(&layout, tables.len(), roots)?;
         let mut bytes = ExclusiveSharedMemory::new(image.template.mem_size())?;
         bytes.copy_from_slice(image.template.as_slice(), 0)?;
-        let pages = if image.baseline.is_some() {
-            self.dirty_pages(image)?
-        } else {
-            Vec::new()
-        };
         let backing = self
             .image
             .as_mut()
@@ -1037,15 +1093,7 @@ impl Partition {
                 for ((_, range), view) in image.writable_slots().zip(views) {
                     // SAFETY: All writers joined before capture.
                     let src = unsafe { view.as_slice() };
-                    let first = range.start / PAGE_SIZE;
-                    let end = range.end / PAGE_SIZE;
-                    for &page in &pages
-                        [pages.partition_point(|p| *p < first)..pages.partition_point(|p| *p < end)]
-                    {
-                        let offset = (page - first) * PAGE_SIZE;
-                        bytes
-                            .copy_from_slice(&src[offset..offset + PAGE_SIZE], page * PAGE_SIZE)?;
-                    }
+                    bytes.copy_from_slice(src, range.start)?;
                 }
                 let (template, file) = ReadonlySharedMemory::sealed(bytes.as_slice())?;
                 (template, Some(file))

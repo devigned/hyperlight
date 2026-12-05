@@ -458,7 +458,7 @@ mod tests {
 
     /// Compile the SMP test guest with extra sources and compiler arguments.
     /// Returns the ELF and its `step` call.
-    fn smp_fixture(
+    pub(super) fn smp_fixture(
         extra: &[(&str, &str)],
         args: &[String],
     ) -> (
@@ -519,7 +519,12 @@ mod tests {
         .unwrap();
         let mut ext = ExternalValues::new();
         let spin = FunctionCall::new(
-            "spin".into(),
+            if args.iter().any(|a| a == "-DPREFLIGHT_NEXT") {
+                "next"
+            } else {
+                "spin"
+            }
+            .into(),
             Some(vec![ParameterValue::UInt(7)]),
             FunctionCallType::Guest,
             ReturnType::UInt,
@@ -1018,10 +1023,7 @@ mod tests {
                 reason: "unaccounted scratch root"
             })
         ));
-        assert!(matches!(
-            sandbox.call::<u32>("step", 7u32),
-            Err(crate::HyperlightError::UnrecoverableSandbox)
-        ));
+        assert!(sandbox.status().is_ready());
     }
     const BULK_TAG: u64 = 0x5a5a_0000_0000_0000;
 

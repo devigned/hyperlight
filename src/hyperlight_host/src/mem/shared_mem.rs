@@ -1398,6 +1398,8 @@ struct HostWindow {
 #[derive(Debug, Default)]
 struct ScratchRuns(std::sync::atomic::AtomicIsize);
 
+const FROZEN: isize = isize::MIN;
+
 struct ScratchUse<'a>(&'a ScratchRuns, isize);
 
 impl Drop for ScratchUse<'_> {
@@ -1410,11 +1412,12 @@ impl ScratchRuns {
     fn enter(&self, delta: isize) -> Result<ScratchUse<'_>> {
         let mut n = self.0.load(Ordering::Acquire);
         loop {
-            if n != 0 && n.signum() != delta {
+            if n == FROZEN || (n != 0 && n.signum() != delta) {
                 return Err(SharedMemoryError::ScratchAccessConflict);
             }
             let next = n
                 .checked_add(delta)
+                .filter(|&count| count != FROZEN)
                 .ok_or(SharedMemoryError::ScratchAccessConflict)?;
             match self
                 .0
@@ -1425,6 +1428,45 @@ impl ScratchRuns {
             }
         }
         Ok(ScratchUse(self, delta))
+    }
+}
+
+/// Read authority over a stopped partition. Existing windows keep their reservation.
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+pub(crate) struct FrozenScratch {
+    owner: HostSharedMemory,
+    window: Arc<HostWindow>,
+    retired: bool,
+}
+
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+impl FrozenScratch {
+    pub(crate) fn copy_to_slice(&self, dst: &mut [u8], offset: usize) -> Result<()> {
+        bounds_check!(offset, dst.len(), self.owner.mem_size());
+        // SAFETY: PARTITIONED excludes unrestricted access. FROZEN excludes
+        // every window copy and guest run. The guard owns the mapping and lease.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.owner.base_ptr().add(offset),
+                dst.as_mut_ptr(),
+                dst.len(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Stale windows may outlive their VM but cannot access the retired partition.
+    pub(crate) fn retire(mut self) {
+        self.retired = true;
+    }
+}
+
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+impl Drop for FrozenScratch {
+    fn drop(&mut self) {
+        if !self.retired {
+            self.window.runs.0.store(0, Ordering::Release);
+        }
     }
 }
 
@@ -1452,6 +1494,27 @@ impl Drop for ScratchLeaseToken {
 }
 
 impl HostSharedMemory {
+    #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+    pub(crate) fn freeze_partition(&self, control: &Self) -> Result<FrozenScratch> {
+        let window = control
+            .window
+            .as_ref()
+            .ok_or(SharedMemoryError::InvalidScratchWindow)?;
+        if self.window.is_some() || !window._reservation.guards(self) {
+            return Err(SharedMemoryError::InvalidScratchWindow);
+        }
+        window
+            .runs
+            .0
+            .compare_exchange(0, FROZEN, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| SharedMemoryError::ScratchAccessConflict)?;
+        Ok(FrozenScratch {
+            owner: self.clone(),
+            window: window.clone(),
+            retired: false,
+        })
+    }
+
     /// Authorize VM entry on the mapping reserved by this window.
     #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
     pub(crate) fn with_partition_run<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
@@ -2443,6 +2506,34 @@ mod tests {
             hshm.store_atomic::<AtomicU16>(0, 0, Ordering::Acquire)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn retained_windows_freeze_thaw_and_retire_together() {
+        let (host, _) = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build();
+        let windows = host
+            .partition(host.acquire_scratch_lease().unwrap(), &[0..8, 8..16])
+            .unwrap();
+        let retained = windows[1].clone();
+        retained.write(8, 19u64).unwrap();
+        let in_use = retained.access(8, 8).unwrap();
+        assert!(host.freeze_partition(&windows[0]).is_err());
+        drop(in_use);
+        let frozen = host.freeze_partition(&windows[0]).unwrap();
+        assert!(retained.write(8, 20u64).is_err());
+        assert!(windows[0].with_partition_run(|| ()).is_err());
+        assert!(host.write(0, 20u64).is_err());
+        let mut bytes = [0; 8];
+        frozen.copy_to_slice(&mut bytes, 8).unwrap();
+        assert_eq!(u64::from_ne_bytes(bytes), 19);
+        assert!(frozen.copy_to_slice(&mut bytes, usize::MAX).is_err());
+        drop(frozen);
+        retained.write(8, 20u64).unwrap();
+        host.freeze_partition(&windows[0]).unwrap().retire();
+        assert!(retained.read::<u64>(8).is_err());
+        assert!(windows[0].with_partition_run(|| ()).is_err());
     }
 
     #[test]

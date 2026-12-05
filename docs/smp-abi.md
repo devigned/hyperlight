@@ -73,11 +73,11 @@ digest from the input directory, its index or a tag. `Snapshot::load`
 and `Sandbox::from_snapshot` remain single-vCPU interfaces.
 
 Capture requires every online AP to have retired an indefinite park,
-with no pending wake, interrupt or timer. Failure before partition
-teardown leaves the live VM intact. A failure during teardown or
-reconstruction can leave it `Unrecoverable`. Restore a prior trusted
-checkpoint or discard it. If writing the directory fails after a
-successful capture, the live VM continues on the rebuilt state.
+with no pending wake, interrupt or timer. Capture freezes the existing
+scratch windows and stages the new VM on private writable backing.
+Rejection before publication leaves a healthy source, its queues and its
+dirty history intact. If writing the directory fails after a successful
+capture, the live VM continues on the rebuilt state.
 
 ### Configuration
 

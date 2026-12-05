@@ -253,6 +253,16 @@ impl Epoch {
         });
         state.wakes
     }
+
+    /// Hold admission closed without consuming a joined epoch or its scratch lease.
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    pub(crate) fn freeze_idle(&self) -> Result<impl Drop + '_> {
+        let state = self.state.lock();
+        if state.copies != 0 || state.workers.iter().any(|&p| p != Phase::Idle) {
+            return Err(new_error!("checkpoint requires a joined epoch"));
+        }
+        Ok(state)
+    }
 }
 
 pub(crate) struct CopyPermit<'a>(&'a Epoch);

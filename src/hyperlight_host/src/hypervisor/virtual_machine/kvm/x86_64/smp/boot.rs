@@ -16,7 +16,7 @@ use super::image::{Image, Initrd, Privatization};
 use super::{Cpu, Partition, Worker};
 use crate::hypervisor::epoch::ParkExit;
 use crate::hypervisor::{InterruptHandle, InterruptHandleInternal, InterruptHandleStateMachine};
-use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory};
+use crate::mem::shared_mem::{ExclusiveSharedMemory, FrozenScratch, HostSharedMemory};
 #[cfg(test)]
 use crate::mem::shared_mem::{GuestSharedMemory, SharedMemory};
 use crate::mem::virtq::{G2hConsumer, H2gConsumer, bind_smp_queues};
@@ -404,8 +404,22 @@ struct Machine {
 }
 
 impl Machine {
+    fn freeze_scratch(&self) -> Result<FrozenScratch> {
+        if self
+            .partition
+            .kicks
+            .targets
+            .iter()
+            .any(|target| target.lock().is_some())
+        {
+            return Err(new_error!("checkpoint retains a signal target"));
+        }
+        Ok(self.host.freeze_partition(&self.partition.scratch)?)
+    }
+
     /// Return the stopped VM with sole access to scratch. KVM dirty logs
     /// remain available until the caller drops the partition.
+    #[cfg(test)]
     fn drain_for_checkpoint(
         self,
     ) -> Result<(
@@ -931,20 +945,82 @@ impl SmpSandbox {
         size: usize,
         finder: Option<&crate::sandbox::PtRootFinder>,
     ) -> Result<ReferenceSnapshot> {
+        self.preflight_checkpoint(
+            size,
+            finder,
+            #[cfg(test)]
+            || Ok(()),
+        )
+    }
+
+    fn preflight_checkpoint(
+        &mut self,
+        size: usize,
+        finder: Option<&crate::sandbox::PtRootFinder>,
+        #[cfg(test)] staged: impl FnOnce() -> Result<()>,
+    ) -> Result<ReferenceSnapshot> {
         #[cfg(test)]
         if self.image.runtime_slot.is_some() {
             return Err(new_error!("runtime RAM requires a live handoff"));
         }
-        let snapshot = self.take_checkpoint(
-            size,
-            finder,
+        #[cfg(test)]
+        if self.image.fixed_windows().is_some() {
+            let snapshot = self.take_checkpoint(size, finder, |_| Ok(()))?;
+            self.restore_reference(&snapshot)?;
+            return Ok(snapshot);
+        }
+        let machine = self
+            .machine
+            .as_ref()
+            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        let epoch = machine.partition.epoch.clone();
+        let _admission = epoch.freeze_idle()?;
+        let frozen = machine.freeze_scratch()?;
+        let mut state = self.captured_cpus()?;
+        let (layout, tables) = self.image.checkpoint_tables(size)?;
+        state.root_count = self.image.check_frozen_tables(&frozen)?;
+        // SAFETY: All workers have joined. The epoch and backing gates exclude
+        // guest runs and host window access through publication.
+        let image = std::sync::Arc::new(unsafe {
+            self.machine
+                .as_mut()
+                .ok_or(crate::HyperlightError::UnrecoverableSandbox)?
+                .partition
+                .capture_image(&self.image, layout, tables, state.root_count)?
+        });
+        let roots = if let Some(finder) = finder {
+            use crate::sandbox::snapshot::smp::VcpuConfig;
+            let VcpuConfig::OnlineParked { sregs, .. } = &state.vcpus[0] else {
+                return Err(new_error!("missing BSP root"));
+            };
+            let read = |gpa, dst: &mut [u8]| image.read_checkpoint_gpa(gpa, dst);
+            let size = self.image.layout.get_scratch_size();
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(size)
+                .map_err(|e| new_error!("reserve scratch copy for root finder: {e}"))?;
+            copy.resize(size, 0);
+            frozen.copy_to_slice(&mut copy, 0)?;
+            finder(
+                &crate::sandbox::SnapshotMemoryReader::smp(&read),
+                &copy,
+                sregs.cr3,
+            )?
+        } else {
+            Vec::new()
+        };
+        let snapshot = self.finish_checkpoint(state, image, roots)?;
+        let (candidate, generation) = self.stage_reference(
+            &snapshot,
             #[cfg(test)]
-            |_| Ok(()),
+            None,
         )?;
-        self.restore_reference(&snapshot)?;
+        #[cfg(test)]
+        staged()?;
+        self.publish_reference(&snapshot, candidate, generation, Some(frozen))?;
         Ok(snapshot)
     }
 
+    #[cfg(test)]
     fn take_checkpoint(
         &mut self,
         size: usize,
@@ -991,23 +1067,36 @@ impl SmpSandbox {
         let image = std::sync::Arc::new(unsafe {
             partition.capture_image(&self.image, layout, tables, state.root_count)?
         });
+        let roots = if let Some(finder) = finder {
+            let read = |gpa, dst: &mut [u8]| image.read_checkpoint_gpa(gpa, dst);
+            let reader = crate::sandbox::SnapshotMemoryReader::smp(&read);
+            let VcpuConfig::OnlineParked { sregs, .. } = &state.vcpus[0] else {
+                return Err(new_error!("missing BSP root"));
+            };
+            host.with_exclusive_contents(|scratch| finder(&reader, scratch, sregs.cr3))??
+        } else {
+            Vec::new()
+        };
+        let snapshot = self.finish_checkpoint(state, image, roots)?;
+        finish(partition)?;
+        Ok(snapshot)
+    }
+
+    fn finish_checkpoint(
+        &self,
+        state: crate::sandbox::snapshot::smp::PartitionConfig,
+        image: std::sync::Arc<Image>,
+        roots: Vec<u64>,
+    ) -> Result<ReferenceSnapshot> {
+        use crate::sandbox::snapshot::smp::VcpuConfig;
         let mut claimed = 1u32;
         for cpu in &state.vcpus {
             if let VcpuConfig::OnlineParked { root_pt_index, .. } = cpu {
                 claimed |= 1 << root_pt_index;
             }
         }
-        if let Some(finder) = finder {
-            let read = |gpa, dst: &mut [u8]| image.read_checkpoint_gpa(gpa, dst);
-            let reader = crate::sandbox::SnapshotMemoryReader::smp(&read);
-            let VcpuConfig::OnlineParked { sregs, .. } = &state.vcpus[0] else {
-                return Err(new_error!("missing BSP root"));
-            };
-            let roots =
-                host.with_exclusive_contents(|scratch| finder(&reader, scratch, sregs.cr3))??;
-            for root in roots {
-                claimed |= 1 << self.image.root_index(root)?;
-            }
+        for root in roots {
+            claimed |= 1 << self.image.root_index(root)?;
         }
         if claimed != (1 << state.root_count) - 1 {
             return Err(crate::HyperlightError::InvalidSmpSnapshot {
@@ -1015,8 +1104,6 @@ impl SmpSandbox {
             });
         }
         let original = self.fresh.as_ref().map_or(&self.image, |(image, _)| image);
-        #[cfg(test)]
-        finish(partition)?;
         Ok(ReferenceSnapshot {
             origin: std::sync::Arc::downgrade(original),
             host_functions: self.registry.as_ref().into(),
@@ -1038,6 +1125,26 @@ impl SmpSandbox {
         snapshot: &ReferenceSnapshot,
         #[cfg(test)] runtime: Option<GuestSharedMemory>,
     ) -> Result<()> {
+        let (candidate, generation) = self.stage_reference(
+            snapshot,
+            #[cfg(test)]
+            runtime,
+        )?;
+        let epoch = self.machine.as_ref().map(|m| m.partition.epoch.clone());
+        let _admission = epoch.as_ref().map(|e| e.freeze_idle()).transpose()?;
+        let frozen = self
+            .machine
+            .as_ref()
+            .map(Machine::freeze_scratch)
+            .transpose()?;
+        self.publish_reference(snapshot, candidate, generation, frozen)
+    }
+
+    fn stage_reference(
+        &self,
+        snapshot: &ReferenceSnapshot,
+        #[cfg(test)] runtime: Option<GuestSharedMemory>,
+    ) -> Result<(Machine, u64)> {
         use hyperlight_common::layout::SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET;
         use kvm_bindings::{Msrs, kvm_msr_entry};
 
@@ -1175,9 +1282,36 @@ impl SmpSandbox {
             machine.cpus.push((cpu.fd, queue, ap));
         }
         machine.next_cid = state.next_cid;
-        if let Some(old) = self.machine.take() {
-            drop(old.drain_for_checkpoint()?);
+        #[cfg(test)]
+        let verify = image.runtime_slot.is_none();
+        #[cfg(not(test))]
+        let verify = true;
+        if verify {
+            let frozen = machine.freeze_scratch()?;
+            if image.check_frozen_tables(&frozen)? != state.root_count {
+                return Err(new_error!("staged table roots differ from checkpoint"));
+            }
+            // SAFETY: No vCPU in this private candidate has entered KVM.
+            unsafe { machine.partition.verify_staged_image(image)? };
         }
+        Ok((machine, generation))
+    }
+
+    fn publish_reference(
+        &mut self,
+        snapshot: &ReferenceSnapshot,
+        machine: Machine,
+        generation: u64,
+        frozen: Option<FrozenScratch>,
+    ) -> Result<()> {
+        let slot = self.interrupt.slot.lock();
+        if !matches!(*slot, Slot::Idle) {
+            return Err(new_error!("checkpoint interrupt route is not idle"));
+        }
+        if let Some(frozen) = frozen {
+            frozen.retire();
+        }
+        let image = &snapshot.image;
         self.machine = Some(machine);
         self.fresh
             .get_or_insert_with(|| (self.image.clone(), self.cfg));
@@ -1924,6 +2058,113 @@ pub(super) fn with_interrupt(partition: &Partition, run: impl FnOnce(&dyn Interr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn rejected_staged_checkpoint_preserves_live_call_and_dirty_state() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
+        use hyperlight_common::flatbuffer_wrappers::function_types::{
+            ParameterValue, ReturnType, ReturnValue,
+        };
+        use hyperlight_common::vmem::PAGE_SIZE;
+        let (elf, step) = super::super::tests::smp_fixture(
+            &[],
+            &["-DSNAPSHOT_QUEUE_ABI".into(), "-DPREFLIGHT_NEXT".into()],
+        );
+        let binary = goblin::elf::Elf::parse(&elf).unwrap();
+        let base = binary
+            .program_headers
+            .iter()
+            .filter(|ph| ph.p_type == goblin::elf::program_header::PT_LOAD)
+            .map(|ph| ph.p_vaddr)
+            .min()
+            .unwrap();
+        let offset = |name| {
+            binary
+                .syms
+                .iter()
+                .find(|s| binary.strtab.get_at(s.st_name) == Some(name))
+                .unwrap()
+                .st_value
+                - base
+        };
+        let calls = offset("calls");
+        let counter = offset("counter");
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let seen = callbacks.clone();
+        let size = 4 << 20;
+        let mut vm = crate::SandboxBuilder::from_bytes(elf)
+            .num_vcpus(2)
+            .unwrap()
+            .scratch_size(size)
+            .concurrent_host_function("echo", move |n: u32| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                Ok(n + 10)
+            })
+            .prepare_smp_reference(None, false)
+            .unwrap();
+        let until = || Instant::now() + Duration::from_secs(5);
+        vm.wait_for_park = true;
+        vm.boot(until()).unwrap();
+        assert_eq!(
+            vm.call(&step, until()).unwrap().into_inner().unwrap(),
+            ReturnValue::UInt(17)
+        );
+        let before = callbacks.load(Ordering::Relaxed);
+        let machine = vm.machine.as_ref().unwrap();
+        let cid = machine.next_cid;
+        let generation = vm.generation;
+        let window = machine.mailbox.clone();
+        let offset = vm.image.layout.mbx_scratch_offset();
+        let mailbox = window.read::<u64>(offset).unwrap();
+        let handle = vm.interrupt_handle();
+        let err = vm
+            .preflight_checkpoint(size, None, || {
+                assert!(window.write(offset, mailbox).is_err());
+                std::thread::scope(|scope| assert!(!scope.spawn(|| handle.kill()).join().unwrap()));
+                Err(new_error!("injected after staging"))
+            })
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("injected after staging"));
+        assert_eq!(vm.machine.as_ref().unwrap().next_cid, cid);
+        assert_eq!(vm.generation, generation);
+        assert_eq!(window.read::<u64>(offset).unwrap(), mailbox);
+        assert!(
+            vm.dirty_pages()
+                .unwrap()
+                .contains(&(counter as usize / PAGE_SIZE))
+        );
+        let next = FunctionCall::new(
+            "next".into(),
+            Some(vec![ParameterValue::UInt(7)]),
+            FunctionCallType::Guest,
+            ReturnType::UInt,
+        );
+        assert_eq!(
+            vm.call(&next, until()).unwrap().into_inner().unwrap(),
+            ReturnValue::UInt(18)
+        );
+        assert_eq!(callbacks.load(Ordering::Relaxed), before + 1);
+        let saved = vm.capture_reference(size).unwrap();
+        assert!(window.read::<u64>(offset).is_err());
+        assert_eq!(saved.state.next_cid, cid + 1);
+        assert_eq!(vm.generation, generation + 1);
+        for (offset, value) in [(counter, 42), (calls, 2)] {
+            let mut bytes = [0; 4];
+            saved
+                .image
+                .read_checkpoint_gpa(
+                    saved.image.layout.get_guest_code_gpa() as u64 + offset,
+                    &mut bytes,
+                )
+                .unwrap();
+            assert_eq!(u32::from_le_bytes(bytes), value);
+        }
+    }
 
     #[test]
     fn smp_ports_require_known_action_and_dword() {

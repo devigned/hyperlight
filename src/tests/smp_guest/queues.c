@@ -187,9 +187,14 @@ void step_call(void) {
         __builtin_trap();
     echo_at(0, g2h_slot[0]);
     g2h_slot[0] += 2;
+#ifdef PREFLIGHT_NEXT
+    if (spin != (i == 1))
+        __builtin_trap();
+#else
     if (spin)
         for (;;)
             __asm__ volatile ("pause");
+#endif
     unsigned result_slot = g2h_slot[0]++;
     volatile struct desc *q = (volatile struct desc *)arena() + result_slot;
     volatile unsigned char *out = (volatile unsigned char *)pool;

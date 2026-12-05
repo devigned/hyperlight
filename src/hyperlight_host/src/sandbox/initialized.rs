@@ -201,7 +201,8 @@ impl Sandbox {
     /// Capture a Linux x86-64 KVM SMP checkpoint in a new OCI directory.
     /// The sandbox continues from the rebuilt state. Retain the returned
     /// manifest digest separately from the directory, in trusted storage.
-    /// A late capture failure can leave the sandbox unrecoverable.
+    /// A preflight rejection leaves the healthy source unchanged. A file
+    /// write failure after replacement leaves the rebuilt sandbox running.
     pub fn capture_smp_checkpoint(
         &mut self,
         path: impl AsRef<std::path::Path>,
