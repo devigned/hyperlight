@@ -277,6 +277,59 @@ fn run(cmd: &'static str, refusal: Option<u32>, expected_boot: &str) -> Result<(
     run_profile(cmd, refusal, expected_boot, None)
 }
 
+// The inner result is reported after checking the final guest event.
+fn finish_cut<T>(
+    source: &mut T,
+    until: Instant,
+    inspect: impl FnOnce(&mut T) -> Result<()>,
+    step: impl FnOnce(&mut T, Instant) -> Result<()>,
+) -> Result<Result<()>> {
+    let in_time = || {
+        (Instant::now() < until)
+            .then_some(())
+            .ok_or_else(|| new_error!("inspection deadline expired"))
+    };
+    let checked = in_time()
+        .and_then(|()| inspect(source))
+        .and_then(|()| in_time());
+    let final_deadline = Instant::now() + Duration::from_secs(3);
+    if let Err(e) = step(source, final_deadline) {
+        return Err(match checked {
+            Ok(()) => e,
+            Err(refusal) => new_error!("inspection: {refusal}. Final Step: {e}"),
+        });
+    }
+    Ok(checked)
+}
+
+#[test]
+fn refused_or_late_inspection_attempts_one_fresh_final_step() {
+    for late in [true, false] {
+        let now = Instant::now();
+        let mut state = (0, 0);
+        let result = finish_cut(
+            &mut state,
+            if late {
+                now
+            } else {
+                now + Duration::from_secs(15)
+            },
+            |state| {
+                state.0 += 1;
+                Err(new_error!("missing receipt"))
+            },
+            |state, deadline| {
+                assert!(deadline > now);
+                state.1 += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(state, (usize::from(!late), 1));
+    }
+}
+
 fn run_profile(
     cmd: &'static str,
     refusal: Option<u32>,
@@ -377,14 +430,20 @@ fn run_profile(
     let mut receipt = None;
     let mut inspection = None;
     let observe = |vm: &SmpSandbox, event, bytes: &[u8], calls| -> Result<_> {
-        let markers = poolcycle::output(bytes);
-        let (parks, timed) = vm.profile_ap_parks()?;
-        let idle = vm.profile_ap_idle()?;
+        let markers = poolcycle::output(bytes).map_err(|e| new_error!("{e}"))?;
+        let ap = vm
+            .profile_ap_parks()
+            .and_then(|(parks, timed)| Ok((parks, timed, vm.profile_ap_idle()?)));
         eprintln!(
-            "poolcycle {event}: steps={calls} stdout_bytes={} markers={markers:?} AP1 parks={parks} timed={timed} retired_indefinite={idle}",
+            "poolcycle {event}: steps={calls} stdout_bytes={} markers={markers:?} AP1 (parks,timed,retired_indefinite)={ap:?}",
             bytes.len()
         );
-        Ok((markers.map_err(|e| new_error!("{e}"))?, parks, timed, idle))
+        Ok((markers, ap))
+    };
+    let empty_step = |vm: &mut SmpSandbox, deadline| match vm.call(&step, deadline)?.into_inner() {
+        Ok(ReturnValue::VecBytes(v)) if v.is_empty() => Ok(()),
+        Ok(_) => Err(new_error!("expected empty Step result")),
+        Err(e) => Err(new_error!("Step failed: {e:?}")),
     };
     loop {
         let mut pending = std::mem::take(&mut events.lock().pending);
@@ -393,7 +452,8 @@ fn run_profile(
             Event::Exit(code, len) => {
                 let s = events.lock();
                 if lifecycle {
-                    let (markers, ..) = observe(&vm, "Exited", &s.stdout[..len], calls)?;
+                    let (markers, ap) = observe(&vm, "Exited", &s.stdout[..len], calls)?;
+                    ap?;
                     assert_eq!(s.stdout.len(), len, "output after Exited");
                     poolcycle::check_exit(markers, final_step, calls)
                         .map_err(|e| new_error!("{e}"))?;
@@ -405,34 +465,53 @@ fn run_profile(
             Event::Yield(ns, len) => {
                 if lifecycle {
                     let s = events.lock();
-                    let (output, parks, timed, idle) =
-                        observe(&vm, "Yield", &s.stdout[..len], calls)?;
+                    let (output, ap) = observe(&vm, "Yield", &s.stdout[..len], calls)?;
                     assert!(final_step.is_none(), "extra Yield after drained Step");
                     assert_eq!(s.stdout.len(), len, "output after Yield");
                     if calls < 2 {
+                        ap?;
                         assert_eq!((ns, output), (0, poolcycle::Output::Waiting));
                     } else if let poolcycle::Output::Drained(n) = output {
-                        assert_eq!(ns, 0);
-                        assert!(parks >= 2 && timed > 0 && idle);
-                        eprintln!(
-                            "guest-reported mapped={n} rollback=1 ack=1 reused=1 pruned=1; drained after {calls} steps; AP1 parks={parks} timed={timed}"
-                        );
+                        drop(s);
                         final_step = Some(calls + 1);
-                        if let Some(host) = &host {
-                            let step = receipt
-                                .take()
-                                .ok_or_else(|| new_error!("missing joined Step receipt"))?;
-                            inspection = Some(
-                                vm.check_admitted_structure(
-                                    host,
-                                    DrainedStep(step),
-                                    binding
-                                        .as_ref()
-                                        .ok_or_else(|| new_error!("missing structural pair"))?,
-                                ),
+                        let eligible = || {
+                            let (parks, timed, idle) = ap?;
+                            if ns != 0 || parks < 2 || timed == 0 || !idle {
+                                return Err(new_error!(
+                                    "ineligible drained Yield: ns={ns} parks={parks} timed={timed} retired_indefinite={idle}"
+                                ));
+                            }
+                            eprintln!(
+                                "guest-reported mapped={n} rollback=1 ack=1 reused=1 pruned=1; drained after {calls} steps; AP1 parks={parks} timed={timed}"
                             );
+                            Ok(())
+                        };
+                        if let Some(host) = &host {
+                            inspection = Some(finish_cut(
+                                &mut vm,
+                                until,
+                                |vm| {
+                                    eligible()?;
+                                    let step = receipt
+                                        .take()
+                                        .ok_or_else(|| new_error!("missing joined Step receipt"))?;
+                                    vm.check_admitted_structure(
+                                        host,
+                                        DrainedStep(step),
+                                        binding
+                                            .as_ref()
+                                            .ok_or_else(|| new_error!("missing structural pair"))?,
+                                        until,
+                                    )
+                                },
+                                empty_step,
+                            )?);
+                            calls += 1;
+                            continue;
                         }
+                        eligible()?;
                     } else {
+                        ap?;
                         assert!(!matches!(output, poolcycle::Output::Passed(_)));
                     }
                 }
@@ -443,12 +522,7 @@ fn run_profile(
                 if host.is_some() && final_step.is_none() {
                     receipt = Some(vm.structural_step(until)?);
                 } else {
-                    assert_eq!(
-                        vm.call(&step, until)?
-                            .into_inner()
-                            .map_err(|e| new_error!("stepwait call failed: {e:?}"))?,
-                        ReturnValue::VecBytes(Vec::new())
-                    );
+                    empty_step(&mut vm, until)?;
                 }
                 calls += 1;
             }

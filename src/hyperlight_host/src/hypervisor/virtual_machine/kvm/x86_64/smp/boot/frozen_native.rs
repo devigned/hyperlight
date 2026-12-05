@@ -32,6 +32,76 @@ pub(in super::super) struct StepId {
 
 pub(in super::super) struct StockGraphHost(());
 
+// Populate only after independent verification of the Canonical image, modules
+// and matching config. The two inventoried module IDs alone cannot identify the kernel.
+const REVIEWED_KERNEL_AND_CONFIG: Option<(&str, &str)> = None;
+const KVM_ID: &str = "ba93096676b62f6b4c61fa5d0473553f6092983f";
+const VMX_ID: &str = "e03d2101e6fdc3e62c6f3ab49c79776f0ae75f58";
+
+fn build_id(mut notes: &[u8]) -> Option<&[u8]> {
+    fn field<'a>(notes: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+        let (field, rest) = notes.split_at_checked(len.checked_next_multiple_of(4)?)?;
+        *notes = rest;
+        Some(&field[..len])
+    }
+    let mut found = None;
+    while !notes.is_empty() {
+        let header = field(&mut notes, 12)?;
+        let word = |off| u32::from_le_bytes(header[off..off + 4].try_into().unwrap());
+        let name = field(&mut notes, word(0) as usize)?;
+        let desc = field(&mut notes, word(4) as usize)?;
+        if name == b"GNU\0" && word(8) == 3 && (desc.len() != 20 || found.replace(desc).is_some()) {
+            return None;
+        }
+    }
+    found
+}
+
+fn check_builds(reviewed: Option<(&str, &str)>, notes: [&[u8]; 3], config: &[u8]) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let (kernel, digest) =
+        reviewed.ok_or_else(|| new_error!("missing verified Canonical kernel and config pins"))?;
+    for (note, expected) in notes.into_iter().zip([kernel, KVM_ID, VMX_ID]) {
+        if build_id(note).is_none_or(|id| hex::encode(id) != expected) {
+            return Err(new_error!("unverified running kernel or KVM module"));
+        }
+    }
+    if hex::encode(Sha256::digest(config)) != digest {
+        return Err(new_error!("config differs from verified Canonical build"));
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_or_mismatched_builds_refuse_before_copy() {
+    use sha2::{Digest, Sha256};
+    let note = |id: &str| {
+        let mut bytes = b"\x04\0\0\0\x14\0\0\0\x03\0\0\0GNU\0".to_vec();
+        bytes.extend(hex::decode(id).unwrap());
+        bytes
+    };
+    let kernel = "00112233445566778899aabbccddeeff00112233";
+    let config = b"fixture config";
+    let digest = hex::encode(Sha256::digest(config));
+    let pins = Some((kernel, digest.as_str()));
+    let (k, m, v) = (note(kernel), note(KVM_ID), note(VMX_ID));
+    let notes = [k.as_slice(), m.as_slice(), v.as_slice()];
+    assert!(check_builds(pins, notes, config).is_ok());
+    let duplicate = [k.as_slice(), &k].concat();
+    for rejected in [
+        check_builds(None, notes, config),
+        check_builds(pins, [&m, &m, &v], config),
+        check_builds(pins, [&k, &v, &m], config),
+        check_builds(pins, [&duplicate, &m, &v], config),
+        check_builds(pins, [&k[..k.len() - 1], &m, &v], config),
+        check_builds(pins, notes, b"other"),
+    ] {
+        let mut copied = false;
+        assert!(rejected.map(|()| copied = true).is_err());
+        assert!(!copied);
+    }
+}
+
 impl StockGraphHost {
     pub(in super::super) fn qualify() -> Result<Self> {
         use std::fs::read_to_string;
@@ -45,6 +115,31 @@ impl StockGraphHost {
             return Err(new_error!("unreviewed structural-read kernel"));
         }
         let config = read_to_string("/boot/config-7.0.0-1020-azure")?;
+        let kernel = std::fs::read("/sys/kernel/notes")?;
+        let kvm = std::fs::read("/sys/module/kvm/notes/.note.gnu.build-id")?;
+        let vmx = std::fs::read("/sys/module/kvm_intel/notes/.note.gnu.build-id")?;
+        check_builds(
+            REVIEWED_KERNEL_AND_CONFIG,
+            [&kernel, &kvm, &vmx],
+            config.as_bytes(),
+        )?;
+        // Scoped workers inherit this driver's syscall policy and install no filters.
+        let status = read_to_string("/proc/thread-self/status")?;
+        for key in ["TracerPid:", "Seccomp:"] {
+            if !status
+                .lines()
+                .any(|line| line.strip_prefix(key).is_some_and(|v| v.trim() == "0"))
+            {
+                return Err(new_error!(
+                    "structural driver requires untraced, unfiltered syscalls"
+                ));
+            }
+        }
+        if std::fs::read_dir("/sys/kernel/livepatch")?.next().is_some() {
+            return Err(new_error!(
+                "structural driver requires an unpatched running kernel"
+            ));
+        }
         if !config.lines().any(|l| l == "CONFIG_KVM_ASYNC_PF=y")
             || config
                 .lines()
@@ -110,9 +205,12 @@ impl SmpSandbox {
         _host: &StockGraphHost,
         applied: super::super::stepwait::DrainedStep,
         binding: &crate::mem::pt_graph::reservations::Admitted,
+        until: std::time::Instant,
     ) -> Result<()> {
         use crate::mem::pt_graph::reservations::Evidence;
 
+        // This VM now pins both loaded modules through the end of the check.
+        StockGraphHost::qualify()?;
         let receipt = applied.receipt();
         let plan = self
             .image
@@ -130,6 +228,19 @@ impl SmpSandbox {
             .machine
             .as_mut()
             .ok_or_else(|| new_error!("missing graph machine"))?;
+        // At Canonical c49b8f44 the signed fixture's plain OUTs (0x4273: e7 6c,
+        // 0x161ab: e7 70) use vmx.c:5655 and x86.c:9275-9307. Boot::step checks
+        // size/count. The BSP retires in the same worker arm. run_ap records that
+        // fact for the AP only if this worker saw the OUT before retirement.
+        // kvm_main.c:4408-4500: creation/postcreate finished before that OUT.
+        // The fd and run page have one worker. No competing ioctl or all-vCPU
+        // mutex operation is issued by this fresh VMX constructor. The vCPU
+        // mutex is uncontended and the worker PID does not change between runs.
+        // x86.c:11548-11648: the previous entry completed MMU post-init and
+        // ran a runnable CPU. No intervening setter, sync-reg update, or run
+        // changes RIP or MP state. Queuing INIT does not accept it remotely
+        // (lapic.c:3575-3620). Completion thus precedes the immediate-exit
+        // EINTR. EINTR alone is not a receipt on another backend or profile.
         if !receipt.matches(&m.partition.epoch, m.next_cid)
             || self.initrd.is_some()
             || m.partition.initrd.is_some()
@@ -165,6 +276,9 @@ impl SmpSandbox {
                 m.partition.scratch_gpa,
                 id,
             )?;
+        }
+        if std::time::Instant::now() >= until {
+            return Err(new_error!("structural qualification exceeded deadline"));
         }
         // SAFETY: This exact fresh partition owns the qualified mappings. The joined
         // epoch and frozen run windows exclude KVM entry, retirement and callbacks.
