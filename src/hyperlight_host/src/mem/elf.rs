@@ -846,15 +846,32 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "requires the signed Stage 2a ELF and pinned policy bytes, no VM"]
     fn stepwait_link_preflight() {
+        paired_link_preflight(
+            "1821df4f2a8b7a7db846b1a2ddbcdf4fb70ea98ae7cf2864c01f669ed22734b8",
+            [4157231, 4156880, 4084448, 4084086],
+            0x272340,
+            0x23a000,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires signed native poolcycle ELF and pinned policy bytes, no VM"]
+    fn poolcycle_link_preflight() {
+        paired_link_preflight(
+            "59f77ce87a2472a8af4d5f9b804041356715f1ede9222ed1aa3375ca125d692b",
+            [4161327, 4160976, 4088368, 4088006],
+            0x273380,
+            0x23b000,
+        );
+    }
+
+    fn paired_link_preflight(pin: &str, displacements: [i32; 4], exceptions: u64, boot: u64) {
         use sha2::{Digest, Sha256};
         let read = |name| std::fs::read(std::env::var_os(name).unwrap()).unwrap();
         let original = read("HL_PTBOOT_ELF");
         let policy = read("HL_PTBOOT_POLICY");
         assert_eq!(policy.len(), 568);
-        assert_eq!(
-            hex::encode(Sha256::digest(&policy)),
-            "1821df4f2a8b7a7db846b1a2ddbcdf4fb70ea98ae7cf2864c01f669ed22734b8"
-        );
+        assert_eq!(hex::encode(Sha256::digest(&policy)), pin);
         assert_eq!(&policy[..8], b"HLPTPOL1");
         assert_eq!(&policy[8..40], Sha256::digest(&original).as_slice());
         let word =
@@ -866,10 +883,7 @@ pub(crate) mod tests {
         assert_eq!(word(2), elf.get_va_size().next_multiple_of(4096) as u64);
         assert_eq!(elf.entrypoint_va(), base + word(5));
         let mut linked = Vec::new();
-        for (i, disp) in [4157231i32, 4156880, 4084448, 4084086]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, disp) in displacements.into_iter().enumerate() {
             let rva = word(5 + 2 * i);
             let code = elf.profile_veneer(rva, word(6 + 2 * i)).unwrap();
             let offset = (locator - u64::try_from(disp).unwrap() - 7 - (base + rva)) as usize;
@@ -880,8 +894,8 @@ pub(crate) mod tests {
         // AP1 stack, PAL exception-stack array and retired startup Halt stack from the matched link.
         assert!(elf.profile_stack_fits(word(19) - base, word(20)));
         assert_eq!(word(19) + word(20), word(21));
-        assert!(elf.profile_stack_fits(0x272340 - base, 0x180000));
-        assert!(elf.profile_stack_fits(0x23a000 - base, 4096));
+        assert!(elf.profile_stack_fits(exceptions - base, 0x180000));
+        assert!(elf.profile_stack_fits(boot - base, 4096));
         let mut staged = vec![0; elf.get_va_size()];
         elf.load_at(base, &mut staged).unwrap();
         for (off, code) in linked {

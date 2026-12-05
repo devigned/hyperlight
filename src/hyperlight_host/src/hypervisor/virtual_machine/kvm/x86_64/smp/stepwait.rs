@@ -19,6 +19,10 @@ use crate::{HostFunctions, Result, new_error};
 
 const ELF: &str = "350f8c0271f851dbf10ae52cefc200f7a33c498036486f7e7448f8403d84cbad";
 const PROPOSED: &str = "1821df4f2a8b7a7db846b1a2ddbcdf4fb70ea98ae7cf2864c01f669ed22734b8";
+const POOLCYCLE_ELF: &str = "a051a1fdcf1d1c7a9718bfc73484d0f8afd93528be227cb87d19b1672b958a79";
+const POOLCYCLE_PIN: &str = "59f77ce87a2472a8af4d5f9b804041356715f1ede9222ed1aa3375ca125d692b";
+
+mod poolcycle;
 
 fn check_linked_stacks(stacks: &[Stack]) -> Result<()> {
     // 576-byte gate, 256-byte bounded cold C chain, 64-byte fault headroom and alignment.
@@ -83,6 +87,40 @@ fn elf() -> Vec<u8> {
     std::fs::read(std::env::var_os("HL_PTBOOT_ELF").expect("HL_PTBOOT_ELF")).unwrap()
 }
 
+fn poolcycle_inputs() -> (SandboxConfiguration, Inputs) {
+    let (cfg, mut i) = inputs();
+    i.elf = hex::decode(POOLCYCLE_ELF).unwrap().try_into().unwrap();
+    i.geometry.locator_rva = 0x3f8000;
+    i.geometry.descriptor_gpa = 0x3fc000;
+    i.geometry.pool_bytes = 64 * 4096;
+    i.veneers[2].base = 0x11cfa;
+    i.veneers[3].base = 0x11e54;
+    i.stacks[2].span.base = 0x24b000;
+    i.stacks[2].rsp = 0x24f000;
+    check_linked_stacks(&i.stacks).unwrap();
+    (cfg, i)
+}
+
+#[test]
+#[ignore = "requires exact poolcycle ELF and boot policy, no VM"]
+fn poolcycle_proposal_preflight() {
+    let (cfg, inputs) = poolcycle_inputs();
+    let pin = hex::decode(POOLCYCLE_PIN).unwrap().try_into().unwrap();
+    let p = Image::load_inner(
+        elf(),
+        cfg,
+        Privatization::Eager,
+        false,
+        Some((inputs, pin, 7)),
+    )
+    .unwrap()
+    .boot_plan
+    .unwrap();
+    assert_eq!(p.root(), 7 << 30);
+    assert!(p.accepts_ap(1, 0x15cfa, 0x15e54, 0x24f000));
+    assert!(!p.accepts_ap(1, 0x15cfa, 0x15e54, 0x24e000));
+}
+
 #[test]
 fn rejects_short_linked_stacks() {
     for (i, min) in [911, 655, 655].into_iter().enumerate() {
@@ -112,7 +150,7 @@ fn proposal_preflight() {
 }
 
 enum Event {
-    Yield(u64),
+    Yield(u64, usize),
     Exit(i32),
 }
 
@@ -124,10 +162,11 @@ struct Events {
 }
 
 fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
+    let lifecycle = cmd == "poolcycle";
     // Supplied by the verifier, not derived from the proposal or a guest echo.
     let approved =
         std::env::var("HL_PTBOOT_APPROVED_POLICY_SHA256").expect("independent launch pin required");
-    assert_eq!(approved, PROPOSED);
+    assert_eq!(approved, if lifecycle { POOLCYCLE_PIN } else { PROPOSED });
     let pin = hex::decode(approved).unwrap().try_into().unwrap();
     let events = Arc::new(Mutex::new(Events::default()));
     let mut funcs = HostFunctions::empty();
@@ -163,7 +202,9 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
             if flags != 0 || status != 0 || !data.is_empty() {
                 return Err(new_error!("unexpected stepwait Yield"));
             }
-            yield_events.lock().pending.push(Event::Yield(ns));
+            let mut s = yield_events.lock();
+            let len = s.stdout.len();
+            s.pending.push(Event::Yield(ns, len));
             Ok(0i32)
         },
     )?;
@@ -179,7 +220,11 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
         s.pending.push(Event::Exit(status));
         Ok(0i32)
     })?;
-    let (cfg, inputs) = inputs();
+    let (cfg, inputs) = if lifecycle {
+        poolcycle_inputs()
+    } else {
+        inputs()
+    };
     let mut vm = SmpSandbox::private_boot_profile(elf(), cfg, funcs.into_inner(), inputs, pin)?;
     let until = Instant::now() + Duration::from_secs(15);
     if let Some(reason) = refusal {
@@ -195,6 +240,7 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
         ReturnType::VecBytes,
     );
     let mut calls = 0;
+    let mut final_step = None;
     loop {
         let mut pending = std::mem::take(&mut events.lock().pending);
         assert_eq!(pending.len(), 1, "expected one event at each halt");
@@ -202,9 +248,35 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
             Event::Exit(code) => {
                 assert_eq!(code, 0);
                 assert!(events.lock().pass_at_exit);
+                if lifecycle {
+                    assert_eq!(final_step, Some(calls));
+                    assert_eq!(
+                        poolcycle::output(&events.lock().stdout),
+                        Ok(poolcycle::Output::Passed)
+                    );
+                }
                 break;
             }
-            Event::Yield(ns) => {
+            Event::Yield(ns, len) => {
+                if lifecycle {
+                    assert!(final_step.is_none(), "extra Yield after drained Step");
+                    let s = events.lock();
+                    assert_eq!(s.stdout.len(), len, "output after Yield");
+                    let output = poolcycle::output(&s.stdout[..len]).expect("poolcycle protocol");
+                    if calls < 2 {
+                        assert_eq!((ns, output), (0, poolcycle::Output::Waiting));
+                    } else if let poolcycle::Output::Drained(n) = output {
+                        assert_eq!(ns, 0);
+                        let (parks, timed) = vm.profile_ap_parks()?;
+                        assert!(parks >= 2 && timed > 0 && vm.profile_ap_idle()?);
+                        eprintln!(
+                            "guest-reported mapped={n} rollback=1 ack=1 reused=1 pruned=1; drained after {calls} steps; AP1 parks={parks} timed={timed}"
+                        );
+                        final_step = Some(calls + 1);
+                    } else {
+                        assert_ne!(output, poolcycle::Output::Passed);
+                    }
+                }
                 eprintln!("Yield after {calls} completed steps: {ns} ns");
                 let delay = Duration::from_nanos(ns);
                 assert!(delay < until.saturating_duration_since(Instant::now()));
@@ -225,7 +297,7 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
         calls >= 2 && parks >= 2 && timed > 0,
         "steps={calls} AP1 parks={parks} timed={timed}"
     );
-    eprintln!("stepwait: steps={calls} AP1 parks={parks} timed={timed} Exited(0)");
+    eprintln!("{cmd}: steps={calls} AP1 parks={parks} timed={timed} Exited(0)");
     Ok(())
 }
 
@@ -233,6 +305,12 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
 #[ignore = "requires approved private KVM slot and independent policy pin"]
 fn native_stepwait() {
     run("stepwait", None).unwrap();
+}
+
+#[test]
+#[ignore = "same-VM native workload only; requires approved KVM slot"]
+fn native_poolcycle() {
+    run("poolcycle", None).unwrap();
 }
 
 #[test]

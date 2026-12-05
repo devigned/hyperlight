@@ -1521,14 +1521,23 @@ impl SmpSandbox {
     }
 
     #[cfg(test)]
-    pub(super) fn profile_ap_parks(&self) -> Result<(usize, usize)> {
+    fn profile_ap(&self) -> Result<&Ap> {
         self.machine
             .as_ref()
             .filter(|_| self.image.boot_plan.is_some())
             .and_then(|m| m.cpus.get(1))
             .and_then(|(_, _, ap)| ap.as_ref())
-            .map(|ap| ap.profile_parks)
             .ok_or_else(|| new_error!("missing profile AP1"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn profile_ap_parks(&self) -> Result<(usize, usize)> {
+        Ok(self.profile_ap()?.profile_parks)
+    }
+
+    #[cfg(test)]
+    pub(super) fn profile_ap_idle(&self) -> Result<bool> {
+        Ok(matches!(self.profile_ap()?.park, Some((None, true))))
     }
 
     #[cfg(test)]
