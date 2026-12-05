@@ -683,6 +683,13 @@ impl<M: MemOps + Clone, N: Notifier> VirtqConsumer<M, N> {
         Ok(self.inner.num_inflight() == 0 && !self.inner.peek_available()?)
     }
 
+    /// Local accounting remains available while the queue's memory window is suspended.
+    #[cfg(feature = "test-queue-observation")]
+    #[doc(hidden)]
+    pub fn test_no_inflight(&self) -> bool {
+        self.inner.num_inflight() == 0
+    }
+
     /// Configure event suppression for available buffer notifications.
     ///
     /// This controls when the driver (producer) signals us about new buffers:
@@ -1128,7 +1135,9 @@ mod tests {
         assert!(!consumer.test_request_lane_idle().unwrap());
         let (recv, reply) = poll_data(&mut consumer);
         assert!(!consumer.test_request_lane_idle().unwrap());
+        assert!(!consumer.test_no_inflight());
         consumer.complete(recv, reply).unwrap();
+        assert!(consumer.test_no_inflight());
         assert!(consumer.test_request_lane_idle().unwrap());
     }
 

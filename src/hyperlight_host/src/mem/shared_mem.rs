@@ -1145,6 +1145,10 @@ pub struct GuestSharedMemory {
 unsafe impl Send for GuestSharedMemory {}
 
 impl GuestSharedMemory {
+    #[cfg(all(test, kvm, target_arch = "x86_64"))]
+    pub(crate) fn sole_mapping_owner(&mut self) -> bool {
+        Arc::get_mut(&mut self.region).is_some()
+    }
     /// Hold a read guard during guest execution to exclude slice access.
     pub fn execution_lock(&self) -> &RwLock<()> {
         &self.lock
@@ -2281,6 +2285,10 @@ unsafe impl Send for PrivateFileView {}
 
 #[cfg(all(kvm, target_arch = "x86_64"))]
 impl PrivateFileView {
+    #[cfg(test)]
+    pub(crate) fn sole_mapping_owner(&mut self) -> bool {
+        Arc::get_mut(&mut self.0).is_some()
+    }
     pub(crate) fn new(file: &std::fs::File, offset: usize, len: usize) -> Result<Self> {
         let page = page_size::get();
         if len == 0 || !len.is_multiple_of(page) || !offset.is_multiple_of(page) {

@@ -254,7 +254,46 @@ impl Epoch {
         state.wakes
     }
 
+    #[cfg(all(test, kvm, target_arch = "x86_64"))]
+    pub(crate) fn finalize_native(&self, retired: impl FnOnce() -> bool) -> Result<()> {
+        let mut s = self
+            .state
+            .try_lock()
+            .ok_or_else(|| new_error!("native epoch busy"))?;
+        if !s.closed
+            || !s.finishing
+            || s.killed
+            || s.wakes != 0
+            || s.copies != 0
+            || s.workers.iter().any(|&p| p != Phase::Idle)
+            || !retired()
+        {
+            return Err(new_error!("native epoch has not retired"));
+        }
+        s.finishing = false;
+        Ok(())
+    }
+
     /// Hold admission closed without consuming a joined epoch or its scratch lease.
+    #[cfg(all(test, kvm, target_arch = "x86_64"))]
+    pub(crate) fn freeze_native(&self) -> Result<impl Drop + '_> {
+        let s = self
+            .state
+            .try_lock()
+            .ok_or_else(|| new_error!("native epoch busy"))?;
+        if !s.closed
+            || s.finishing
+            || s.killed
+            || s.wakes != 0
+            || s.copies != 0
+            || s.workers.iter().any(|&p| p != Phase::Idle)
+        {
+            return Err(new_error!("native epoch is not closed and drained"));
+        }
+        Ok(s)
+    }
+
+    /// Hold the idle state across reversible checkpoint preflight.
     #[cfg(all(kvm, target_arch = "x86_64"))]
     pub(crate) fn freeze_idle(&self) -> Result<impl Drop + '_> {
         let state = self.state.lock();
@@ -383,6 +422,37 @@ mod tests {
 
     use super::*;
     use crate::mem::shared_mem::ExclusiveSharedMemory;
+
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    #[test]
+    fn native_finalization_never_clears_work_or_cancellation() {
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let stop = Instant::now() + Duration::from_secs(1);
+        for cancel in [false, true] {
+            let e = Epoch::new(2, &host).unwrap();
+            assert!(e.finalize_native(|| true).is_err());
+            let worker = e.admit(1, ()).unwrap();
+            e.finish_runs(stop, |_| unreachable!()).unwrap();
+            assert!(e.finalize_native(|| true).is_err());
+            drop(worker);
+            assert!(e.finalize_native(|| false).is_err());
+            assert!(e.freeze_native().is_err());
+            if cancel {
+                assert!(e.kill_active());
+                assert!(e.finalize_native(|| true).is_err());
+                assert!(e.freeze_native().is_err());
+            } else {
+                e.finalize_native(|| true).unwrap();
+                let frozen = e.freeze_native().unwrap();
+                assert!(e.freeze_native().is_err());
+                drop(frozen);
+                assert!(e.freeze_native().is_ok());
+            }
+        }
+    }
 
     #[cfg(all(kvm, target_arch = "x86_64"))]
     #[test]

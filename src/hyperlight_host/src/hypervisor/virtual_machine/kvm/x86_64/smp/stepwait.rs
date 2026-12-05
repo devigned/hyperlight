@@ -161,6 +161,52 @@ struct Events {
     pass_at_exit: bool,
 }
 
+/// Only the private native driver can acknowledge a consumed nonterminal report.
+pub(super) struct AppliedYield(super::boot::StepId);
+
+impl AppliedYield {
+    pub(super) fn matches(&self, step: &super::boot::StepId) -> bool {
+        self.0.matches(step)
+    }
+}
+
+impl Events {
+    #[allow(dead_code)]
+    fn apply_drained(&mut self, step: &super::boot::StepId) -> Result<AppliedYield> {
+        self.take_drained()?;
+        Ok(AppliedYield(step.clone()))
+    }
+
+    fn take_drained(&mut self) -> Result<()> {
+        if !matches!(self.pending.as_slice(),[Event::Yield(0,len)] if *len==self.stdout.len())
+            || !matches!(
+                poolcycle::output(&self.stdout),
+                Ok(poolcycle::Output::Drained(_))
+            )
+        {
+            return Err(new_error!("missing sole drained native Yield"));
+        }
+        self.pending.clear();
+        Ok(())
+    }
+}
+
+#[test]
+fn applied_yield_consumes_only_the_matching_nonterminal_report() {
+    let mut events = Events {
+        stdout: b"poolcycle: mapped=5 rollback=1 ack=1 reused=1 pruned=1\npoolcycle: drained\n"
+            .to_vec(),
+        ..Default::default()
+    };
+    assert!(events.take_drained().is_err());
+    events.pending.push(Event::Exit(0, events.stdout.len()));
+    assert!(events.take_drained().is_err());
+    assert_eq!(events.pending.len(), 1);
+    events.pending[0] = Event::Yield(0, events.stdout.len());
+    events.take_drained().unwrap();
+    assert!(events.take_drained().is_err());
+}
+
 fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
     let lifecycle = cmd == "poolcycle";
     // Supplied by the verifier, not derived from the proposal or a guest echo.

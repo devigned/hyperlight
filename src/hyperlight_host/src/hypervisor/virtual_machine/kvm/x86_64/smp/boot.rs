@@ -36,6 +36,11 @@ enum Action {
     Park(Option<Instant>),
 }
 
+#[cfg(test)]
+mod frozen_native;
+#[cfg(test)]
+pub(super) use frozen_native::StepId;
+
 fn pending_events(events: &kvm_bindings::kvm_vcpu_events) -> bool {
     [
         events.exception.injected,

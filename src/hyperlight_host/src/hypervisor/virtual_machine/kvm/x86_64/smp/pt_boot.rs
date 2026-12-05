@@ -123,7 +123,90 @@ pub(super) struct Backing {
     tables: GuestSharedMemory,
 }
 
+impl Backing {
+    pub(super) fn qualify(
+        &mut self,
+        graph: &crate::mem::pt_graph::Policy<'_>,
+        descriptor: &[u8; PAGE_SIZE],
+    ) -> Result<()> {
+        if self.descriptor.as_slice() != descriptor
+            || self.tables.mem_size()
+                != (crate::mem::pt_graph::reservations::BOOT
+                    + crate::mem::pt_graph::reservations::POOL)
+                    * PAGE_SIZE
+            || self.data.mem_size() != 64 << 20
+            || self.tables.mem_size() as u64 != graph.pool.end - graph.bootstrap.start
+            || self.data.mem_size() as u64 != graph.data.end - graph.data.start
+            || !self.tables.sole_mapping_owner()
+            || !self.data.sole_mapping_owner()
+        {
+            return Err(new_error!("missing exclusive native table/data backing"));
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// The exclusive partition owner must have qualified these mappings and suspended all
+    /// KVM entry, including I/O retirement, for the entire copy.
+    pub(super) unsafe fn copy_native_metadata(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use crate::mem::pt_graph::reservations::{BOOT, CAPACITY, POOL, ROLE_BYTES, STRIDE};
+        let mut tables = vec![0; (BOOT + POOL) * PAGE_SIZE];
+        let mut roles = vec![0; ROLE_BYTES];
+        let mut records = vec![0; CAPACITY * STRIDE];
+        // SAFETY: Qualification fixes both extents and excludes host twins. The caller
+        // excludes guest writes. All destinations are separate owned allocations.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.tables.base_ptr(),
+                tables.as_mut_ptr(),
+                tables.len(),
+            );
+            std::ptr::copy_nonoverlapping(self.data.base_ptr(), roles.as_mut_ptr(), roles.len());
+            std::ptr::copy_nonoverlapping(
+                self.data
+                    .base_ptr()
+                    .add(ROLE_BYTES.next_multiple_of(PAGE_SIZE)),
+                records.as_mut_ptr(),
+                records.len(),
+            );
+        }
+        (tables, roles, records)
+    }
+}
+
 impl Plan {
+    pub(super) fn qualify_backing(
+        &self,
+        backing: &mut Backing,
+        graph: &crate::mem::pt_graph::Policy<'_>,
+    ) -> Result<()> {
+        backing.qualify(graph, &self.descriptor)
+    }
+    pub(super) fn reservation_graph(
+        &self,
+        binding: &crate::mem::pt_graph::reservations::Admitted,
+    ) -> Result<crate::mem::pt_graph::Policy<'_>> {
+        let l = &self.launch.layout;
+        if !binding.matches(
+            self.launch.bytes[8..40].try_into()?,
+            &self.descriptor[112..144],
+        ) || l.bootstrap.end - l.bootstrap.start != 128 * PAGE
+            || l.pool.end - l.pool.start != 64 * PAGE
+            || l.data.end - l.data.start != 64 << 20
+            || l.data.start != 6 << 30
+            || l.cpus != 2
+        {
+            return Err(new_error!("reservation policy does not bind this machine"));
+        }
+        Ok(crate::mem::pt_graph::Policy {
+            bootstrap: l.bootstrap.clone(),
+            pool: l.pool.clone(),
+            data: l.data.clone(),
+            cpus: 2,
+            template: &self.tables,
+            windows: &[],
+        })
+    }
     pub(super) fn root(&self) -> u64 {
         self.launch.layout.bootstrap.start
     }
@@ -685,6 +768,36 @@ mod tests {
             },
             pool_bytes: 3 * PAGE,
         }
+    }
+
+    #[test]
+    fn native_partial_backing_acquisition_is_reversible() {
+        use crate::mem::pt_graph::Policy;
+        use crate::mem::pt_graph::reservations::{BOOT, POOL};
+        let root = PAGE;
+        let pool = root + BOOT as u64 * PAGE;
+        let g = Policy {
+            bootstrap: root..pool,
+            pool: pool..pool + POOL as u64 * PAGE,
+            data: 6 << 30..(6 << 30) + (64 << 20),
+            cpus: 2,
+            template: &[],
+            windows: &[],
+        };
+        let bytes = [0; PAGE_SIZE];
+        let (other, data) = ExclusiveSharedMemory::new(64 << 20).unwrap().build();
+        let mut backing = Backing {
+            descriptor: ReadonlySharedMemory::sealed(&bytes).unwrap().0,
+            data,
+            tables: ExclusiveSharedMemory::new((BOOT + POOL) * PAGE_SIZE)
+                .unwrap()
+                .build()
+                .1,
+        };
+        assert!(backing.qualify(&g, &bytes).is_err());
+        drop(other);
+        assert!(backing.qualify(&g, &[1; PAGE_SIZE]).is_err());
+        assert!(backing.qualify(&g, &bytes).is_ok());
     }
 
     #[test]
