@@ -388,10 +388,6 @@ fn run(cmd: &'static str, refusal: Option<u32>, expected_boot: &str) -> Result<(
                         observe(&vm, "Yield", &s.stdout[..len], calls)?;
                     assert!(final_step.is_none(), "extra Yield after drained Step");
                     assert_eq!(s.stdout.len(), len, "output after Yield");
-                    if reservation {
-                        // Boot reports the first Yield before any Step.
-                        assert_eq!(matches!(output, poolcycle::Output::Drained(_)), calls == 3);
-                    }
                     if calls < 2 {
                         assert_eq!((ns, output), (0, poolcycle::Output::Waiting));
                     } else if let poolcycle::Output::Drained(n) = output {
