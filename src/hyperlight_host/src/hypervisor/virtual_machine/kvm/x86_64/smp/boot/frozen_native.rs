@@ -1,267 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-use hyperlight_common::virtq::{DescFlags, Descriptor};
-use kvm_bindings::{
-    KVM_VCPUEVENT_VALID_NMI_PENDING, KVM_VCPUEVENT_VALID_PAYLOAD, KVM_VCPUEVENT_VALID_SHADOW,
-    KVM_VCPUEVENT_VALID_SMM, KVM_VCPUEVENT_VALID_TRIPLE_FAULT, Msrs, kvm_msr_entry,
-    kvm_vcpu_events,
-};
+use std::convert::Infallible;
 
-use super::{FrozenScratch, Slot, SmpSandbox, pending_events, pending_lapic};
-use crate::hypervisor::regs::MSR_TSC_DEADLINE;
-use crate::mem::pt_graph::reservations::{Admitted, Evidence};
+use hyperlight_common::virtq::{DescFlags, Descriptor};
+
+use super::{FrozenScratch, SmpSandbox};
 use crate::{Result, new_error};
 
-fn idle_events(e: &kvm_vcpu_events) -> bool {
-    let required = KVM_VCPUEVENT_VALID_NMI_PENDING
-        | KVM_VCPUEVENT_VALID_PAYLOAD
-        | KVM_VCPUEVENT_VALID_SHADOW
-        | KVM_VCPUEVENT_VALID_SMM
-        | KVM_VCPUEVENT_VALID_TRIPLE_FAULT;
-    e.flags & required == required && e.exception_has_payload == 0 && !pending_events(e)
-}
-
-fn check_live_events(cpu: usize, events: &kvm_vcpu_events) -> Result<()> {
-    if !idle_events(events) {
-        return Err(new_error!(
-            "pending or unavailable native events on CPU {cpu}, validity {:#x}",
-            events.flags
-        ));
+impl SmpSandbox {
+    /// Stock KVM has no non-consuming stopped-event query. Admission needs no VM handle.
+    pub(in super::super) fn admit_native_graph() -> Result<Infallible> {
+        Err(new_error!(
+            "stock KVM cannot inspect native graph events without side effects"
+        ))
     }
-    // GET_VCPU_EVENTS cannot report SIPI state. The profile maps writable xAPIC.
-    Err(new_error!(
-        "no independent startup-event exclusion for native CPU {cpu}"
-    ))
 }
 
-// There is no paired graph driver until the reservation-enabled link is pinned.
-#[allow(dead_code)]
-pub(in super::super) struct CompletedStep<'a> {
-    vm: &'a mut SmpSandbox,
-    pub(in super::super) id: StepId,
+#[test]
+fn stock_graph_refuses_before_accessing_the_source() {
+    let mut entered = false;
+    let result = SmpSandbox::admit_native_graph().map(|_| entered = true);
+    assert!(result.unwrap_err().to_string().contains("stock KVM"));
+    assert!(!entered);
 }
 
-#[derive(Clone)]
-pub(in super::super) struct StepId {
+struct StepId {
     epoch: std::sync::Arc<super::super::Epoch>,
     cid: u32,
 }
 
 impl StepId {
-    pub(in super::super) fn matches(&self, other: &Self) -> bool {
+    fn matches(&self, other: &Self) -> bool {
         self.cid == other.cid && std::sync::Arc::ptr_eq(&self.epoch, &other.epoch)
-    }
-}
-
-impl SmpSandbox {
-    #[allow(dead_code)]
-    pub(in super::super) fn native_graph_step(
-        &mut self,
-        until: std::time::Instant,
-    ) -> Result<CompletedStep<'_>> {
-        use hyperlight_common::flatbuffer_wrappers::function_call::{
-            FunctionCall, FunctionCallType,
-        };
-        use hyperlight_common::flatbuffer_wrappers::function_types::{ReturnType, ReturnValue};
-        let cid = self
-            .machine
-            .as_ref()
-            .ok_or_else(|| new_error!("missing native machine"))?
-            .next_cid;
-        let step = FunctionCall::new(
-            "step".into(),
-            None,
-            FunctionCallType::Guest,
-            ReturnType::VecBytes,
-        );
-        let outcome = self.call(&step, until)?.into_inner();
-        if !matches!(outcome,Ok(ReturnValue::VecBytes(v)) if v.is_empty()) {
-            return Err(new_error!("native Step did not return an empty result"));
-        }
-        let epoch = self
-            .machine
-            .as_ref()
-            .ok_or_else(|| new_error!("missing completed machine"))?
-            .partition
-            .epoch
-            .clone();
-        Ok(CompletedStep {
-            vm: self,
-            id: StepId { epoch, cid },
-        })
-    }
-
-    fn check_native_graph(
-        &mut self,
-        receipt: &std::sync::Arc<super::super::Epoch>,
-        cid: u32,
-        binding: &Admitted,
-    ) -> Result<()> {
-        let machine = self
-            .machine
-            .as_mut()
-            .ok_or_else(|| new_error!("missing native machine"))?;
-        let plan = self
-            .image
-            .boot_plan
-            .as_ref()
-            .ok_or_else(|| new_error!("not native boot"))?;
-        let graph = plan.reservation_graph(binding)?;
-        if !binding.has_continuations() {
-            return Err(new_error!(
-                "missing independent native continuation extents"
-            ));
-        }
-        let _routing = self
-            .interrupt
-            .slot
-            .try_lock()
-            .filter(|s| matches!(**s, Slot::Idle))
-            .ok_or_else(|| new_error!("native routing not idle"))?;
-        let epoch = machine.partition.epoch.clone();
-        if !std::sync::Arc::ptr_eq(receipt, &epoch)
-            || machine.next_cid != cid.wrapping_add(1).max(1)
-        {
-            return Err(new_error!("wrong native call receipt"));
-        }
-        let _closed = epoch.freeze_native()?;
-        if self.initrd.is_some()
-            || machine.fixed_windows.is_some()
-            || machine.partition.runtime.is_some()
-            || machine.wakes != 0
-            || machine.dispatch != Some(plan.bsp(true))
-            || machine.h2g.avail_cursor() != machine.h2g.used_cursor()
-            || !machine.h2g.test_no_inflight()
-            || !matches!(&machine.cpus[..], [(_,_,None),(_,_,Some(ap))] if ap.park==Some((None,true)))
-        {
-            return Err(new_error!("ineligible native stop"));
-        }
-        let suspended = machine.freeze_scratch()?;
-        let backing = machine
-            .partition
-            .profile
-            .as_mut()
-            .ok_or_else(|| new_error!("missing native backing"))?;
-        plan.qualify_backing(backing, &graph)?;
-        let scalars = machine
-            .partition
-            .image
-            .as_mut()
-            .ok_or_else(|| new_error!("missing native image"))?
-            .native_scalars(&self.image, binding)?;
-        let mut roots = [0; 2];
-        for (i, (fd, _, _)) in machine.cpus.iter().enumerate() {
-            plan.check_mode(fd)?;
-            let sregs = fd
-                .get_sregs()
-                .map_err(|e| new_error!("read native CR3: {e}"))?;
-            if sregs.interrupt_bitmap != [0; 4] {
-                return Err(new_error!("native external interrupt pending"));
-            }
-            roots[i] = sregs.cr3;
-            let e = fd
-                .get_vcpu_events()
-                .map_err(|e| new_error!("read native events: {e}"))?;
-            check_live_events(i, &e)?;
-            let apic = fd
-                .get_lapic()
-                .map_err(|e| new_error!("read native LAPIC: {e}"))?;
-            if pending_lapic(&apic)
-                || apic.regs[0x390..0x394] != [0; 4]
-                || (apic.regs[0x322] as u8 >> 1) & 3 == 3
-            {
-                return Err(new_error!("pending native LAPIC state"));
-            }
-            let mut msr = Msrs::from_entries(&[kvm_msr_entry {
-                index: MSR_TSC_DEADLINE,
-                ..Default::default()
-            }])
-            .map_err(|e| new_error!("build deadline read: {e}"))?;
-            if fd
-                .get_msrs(&mut msr)
-                .map_err(|e| new_error!("read native deadline: {e}"))?
-                != 1
-                || msr.as_slice()[0].data != 0
-            {
-                return Err(new_error!("unavailable or active native deadline"));
-            }
-        }
-        for (i, (_, q, _)) in machine.cpus.iter().enumerate() {
-            idle_lane(
-                &suspended,
-                q,
-                &self.image.layout,
-                machine.partition.scratch_gpa,
-                i,
-            )?;
-        }
-        let cut = FrozenNative {
-            _scratch: &suspended,
-            backing,
-            scalars,
-        };
-        let (tables, ledger, records, values) = cut.copy();
-        binding
-            .check(
-                &graph,
-                Evidence {
-                    roots: &roots,
-                    tables: &tables,
-                    ledger: &ledger,
-                    records: &records,
-                    scalars: values,
-                },
-            )
-            .map_err(|e| new_error!("native reservation graph: {e}"))
-    }
-}
-
-impl CompletedStep<'_> {
-    /// The driver has consumed the sole drained Yield belonging to `completed_cid`.
-    #[allow(dead_code)]
-    pub(in super::super) fn applied_yield(
-        self,
-        yielded: super::super::stepwait::AppliedYield,
-        binding: &Admitted,
-    ) -> Result<()> {
-        {
-            let _route = self
-                .vm
-                .interrupt
-                .slot
-                .try_lock()
-                .filter(|s| matches!(**s, Slot::Idle))
-                .ok_or_else(|| new_error!("native operation still active"))?;
-            let m = self
-                .vm
-                .machine
-                .as_ref()
-                .ok_or_else(|| new_error!("missing completed machine"))?;
-            self.vm
-                .image
-                .boot_plan
-                .as_ref()
-                .ok_or_else(|| new_error!("missing boot plan"))?
-                .reservation_graph(binding)?;
-            if !yielded.matches(&self.id)
-                || !std::sync::Arc::ptr_eq(&m.partition.epoch, &self.id.epoch)
-                || m.next_cid != self.id.cid.wrapping_add(1).max(1)
-                || m.wakes != 0
-            {
-                return Err(new_error!("unmatched completed native call"));
-            }
-            self.id.epoch.finalize_native(|| {
-                matches!(&m.cpus[..],[(_,_,None),(_,_,Some(ap))] if ap.park==Some((None,true)))
-                    && m.partition
-                        .kicks
-                        .targets
-                        .iter()
-                        .all(|t| t.try_lock().is_some_and(|g| g.is_none()))
-            })?;
-        }
-        self.vm
-            .check_native_graph(&self.id.epoch, self.id.cid, binding)
     }
 }
 
@@ -298,22 +69,6 @@ fn idle_lane(
         return Err(new_error!("native G2H lane not drained"));
     }
     Ok(())
-}
-
-struct FrozenNative<'a> {
-    _scratch: &'a FrozenScratch,
-    backing: &'a super::super::pt_boot::Backing,
-    scalars: super::super::image::NativeScalars<'a>,
-}
-
-impl FrozenNative<'_> {
-    fn copy(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>, [u64; 8]) {
-        // SAFETY: The private constructor requires the exclusive machine borrow and
-        // qualified mappings. Its scratch gate blocks every run and I/O retirement.
-        let (tables, ledger, records) = unsafe { self.backing.copy_native_metadata() };
-        // SAFETY: The same exclusion covers these checked private ELF view extents.
-        (tables, ledger, records, unsafe { self.scalars.copy() })
-    }
 }
 
 #[test]
@@ -356,7 +111,7 @@ fn native_receipt_rejects_wrong_call_and_reused_cid() {
         epoch: epoch(),
         cid: 1,
     };
-    assert!(call.matches(&call.clone()));
+    assert!(call.matches(&call));
     assert!(!call.matches(&StepId {
         epoch: call.epoch.clone(),
         cid: 2
@@ -365,28 +120,4 @@ fn native_receipt_rejects_wrong_call_and_reused_cid() {
         epoch: epoch(),
         cid: 1
     }));
-}
-
-#[test]
-fn unavailable_event_state_is_not_zero() {
-    let mut e = kvm_vcpu_events::default();
-    assert!(!idle_events(&e));
-    e.flags = KVM_VCPUEVENT_VALID_NMI_PENDING
-        | KVM_VCPUEVENT_VALID_PAYLOAD
-        | KVM_VCPUEVENT_VALID_SHADOW
-        | KVM_VCPUEVENT_VALID_SMM
-        | KVM_VCPUEVENT_VALID_TRIPLE_FAULT;
-    assert!(idle_events(&e));
-    assert!(check_live_events(0, &e).is_err());
-    for mask in [
-        KVM_VCPUEVENT_VALID_PAYLOAD,
-        KVM_VCPUEVENT_VALID_TRIPLE_FAULT,
-    ] {
-        assert!(!idle_events(&kvm_vcpu_events {
-            flags: e.flags & !mask,
-            ..e
-        }));
-    }
-    e.triple_fault.pending = 1;
-    assert!(!idle_events(&e));
 }

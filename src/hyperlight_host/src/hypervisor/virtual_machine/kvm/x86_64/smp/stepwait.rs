@@ -223,22 +223,7 @@ struct Events {
     pass_at_exit: bool,
 }
 
-/// Only the private native driver can acknowledge a consumed nonterminal report.
-pub(super) struct AppliedYield(super::boot::StepId);
-
-impl AppliedYield {
-    pub(super) fn matches(&self, step: &super::boot::StepId) -> bool {
-        self.0.matches(step)
-    }
-}
-
 impl Events {
-    #[allow(dead_code)]
-    fn apply_drained(&mut self, step: &super::boot::StepId) -> Result<AppliedYield> {
-        self.take_drained()?;
-        Ok(AppliedYield(step.clone()))
-    }
-
     fn take_drained(&mut self) -> Result<()> {
         if !matches!(self.pending.as_slice(),[Event::Yield(0,len)] if *len==self.stdout.len())
             || !matches!(

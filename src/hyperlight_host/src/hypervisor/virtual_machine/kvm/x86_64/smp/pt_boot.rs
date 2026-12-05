@@ -144,44 +144,9 @@ impl Backing {
         }
         Ok(())
     }
-
-    /// # Safety
-    /// The exclusive partition owner must have qualified these mappings and suspended all
-    /// KVM entry, including I/O retirement, for the entire copy.
-    pub(super) unsafe fn copy_native_metadata(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        use crate::mem::pt_graph::reservations::{BOOT, CAPACITY, POOL, ROLE_BYTES, STRIDE};
-        let mut tables = vec![0; (BOOT + POOL) * PAGE_SIZE];
-        let mut roles = vec![0; ROLE_BYTES];
-        let mut records = vec![0; CAPACITY * STRIDE];
-        // SAFETY: Qualification fixes both extents and excludes host twins. The caller
-        // excludes guest writes. All destinations are separate owned allocations.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.tables.base_ptr(),
-                tables.as_mut_ptr(),
-                tables.len(),
-            );
-            std::ptr::copy_nonoverlapping(self.data.base_ptr(), roles.as_mut_ptr(), roles.len());
-            std::ptr::copy_nonoverlapping(
-                self.data
-                    .base_ptr()
-                    .add(ROLE_BYTES.next_multiple_of(PAGE_SIZE)),
-                records.as_mut_ptr(),
-                records.len(),
-            );
-        }
-        (tables, roles, records)
-    }
 }
 
 impl Plan {
-    pub(super) fn qualify_backing(
-        &self,
-        backing: &mut Backing,
-        graph: &crate::mem::pt_graph::Policy<'_>,
-    ) -> Result<()> {
-        backing.qualify(graph, &self.descriptor)
-    }
     pub(super) fn reservation_graph(
         &self,
         binding: &crate::mem::pt_graph::reservations::Admitted,

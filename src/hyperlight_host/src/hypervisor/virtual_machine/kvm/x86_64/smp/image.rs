@@ -1130,41 +1130,6 @@ enum Writable {
 }
 
 impl Backing {
-    #[cfg(test)]
-    pub(super) fn native_scalars<'a>(
-        &'a mut self,
-        image: &Image,
-        policy: &crate::mem::pt_graph::reservations::Admitted,
-    ) -> Result<NativeScalars<'a>> {
-        let Writable::HostCow { views, .. } = &mut self.writable else {
-            return Err(new_error!("native scalars require private image views"));
-        };
-        if self.template.base_addr() != image.template.base_addr()
-            || !policy.check_loaded(self.template.as_slice())
-            || views.len() != image.writable_slots().count()
-            || !views.iter_mut().all(PrivateFileView::sole_mapping_owner)
-        {
-            return Err(new_error!("stale or shared native image backing"));
-        }
-        let mut fields = Vec::with_capacity(8);
-        for (i, rva) in policy.scalars().iter().enumerate() {
-            let w = crate::mem::pt_graph::reservations::width(i);
-            let start = usize::try_from(*rva)?;
-            let end = start
-                .checked_add(w)
-                .ok_or_else(|| new_error!("scalar overflows"))?;
-            let ((_, range), view) = image
-                .writable_slots()
-                .zip(views.iter())
-                .find(|((_, r), _)| r.start <= start && end <= r.end)
-                .ok_or_else(|| new_error!("scalar exceeds writable slot"))?;
-            if view.mem_size() != range.len() {
-                return Err(new_error!("scalar differs from registered view extent"));
-            }
-            fields.push((view, start - range.start, w));
-        }
-        Ok(NativeScalars(fields))
-    }
     /// Return every writable page to baseline bytes. The caller must hold
     /// the only reference to the backing, so no vCPU or callback can touch it.
     fn reset(&mut self) -> Result<()> {
@@ -1194,32 +1159,6 @@ impl Backing {
             // SAFETY: The caller keeps vCPUs out.
             .map(|((_, r), view)| (r.start, unsafe { view.as_slice() }))
             .collect()
-    }
-}
-
-#[cfg(test)]
-pub(super) struct NativeScalars<'a>(Vec<(&'a PrivateFileView, usize, usize)>);
-
-#[cfg(test)]
-impl NativeScalars<'_> {
-    /// # Safety
-    /// KVM run and retirement must be suspended until all eight copies finish.
-    pub(super) unsafe fn copy(&self) -> [u64; 8] {
-        let mut values = [0; 8];
-        for (dst, &(view, off, len)) in values.iter_mut().zip(&self.0) {
-            let mut word = [0; 8];
-            // SAFETY: The whole linked field was checked against this private view.
-            // The exclusive owner and caller's run gate prevent reset and writes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    (view.base_addr() as *const u8).add(off),
-                    word.as_mut_ptr(),
-                    len,
-                )
-            };
-            *dst = u64::from_le_bytes(word);
-        }
-        values
     }
 }
 
