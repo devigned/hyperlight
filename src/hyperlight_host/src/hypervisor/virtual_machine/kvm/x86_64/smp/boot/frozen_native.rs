@@ -108,6 +108,11 @@ impl SmpSandbox {
             .as_ref()
             .ok_or_else(|| new_error!("not native boot"))?;
         let graph = plan.reservation_graph(binding)?;
+        if !binding.has_continuations() {
+            return Err(new_error!(
+                "missing independent native continuation extents"
+            ));
+        }
         let _routing = self
             .interrupt
             .slot
@@ -148,14 +153,6 @@ impl SmpSandbox {
         let mut roots = [0; 2];
         for (i, (fd, _, _)) in machine.cpus.iter().enumerate() {
             plan.check_mode(fd)?;
-            if fd
-                .get_mp_state()
-                .map_err(|e| new_error!("read native MP state: {e}"))?
-                .mp_state
-                != kvm_bindings::KVM_MP_STATE_RUNNABLE
-            {
-                return Err(new_error!("native CPU is not runnable"));
-            }
             let sregs = fd
                 .get_sregs()
                 .map_err(|e| new_error!("read native CR3: {e}"))?;

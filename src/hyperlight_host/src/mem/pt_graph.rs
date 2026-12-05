@@ -54,6 +54,14 @@ struct Walk<'a> {
     aliases: BTreeSet<u64>,
     mapped: BTreeSet<u64>,
     boot_roles: Option<&'a [u8]>,
+    fixed: Option<FixedLeaves>,
+}
+
+struct FixedLeaves {
+    envelope_pa: u64,
+    envelope_va: u64,
+    envelope_seen: usize,
+    data_pages: u64,
 }
 
 fn entry(bytes: &[u8], offset: usize) -> u64 {
@@ -105,15 +113,36 @@ impl Walk<'_> {
             if actual == 0 {
                 continue;
             }
+            if self.fixed.is_some() && actual & 4 != 0 {
+                return Err("user permission in native template");
+            }
             occupied = true;
             let pa = actual & ADDRESS;
             let va = prefix | ((slot as u64) << (12 + 9 * level));
             let write = writable && actual & RW != 0;
             let exec = executable && actual & NX == 0;
+            if leaf && let Some(check) = &mut self.fixed {
+                if pa == check.envelope_pa {
+                    if va != check.envelope_va || write || exec {
+                        return Err("reservation envelope alias or permissions");
+                    }
+                    check.envelope_seen += 1;
+                }
+                if policy.data.contains(&pa) {
+                    if va != pa || !write || exec {
+                        return Err("incorrect native data identity mapping");
+                    }
+                    check.data_pages += 1;
+                }
+            }
             if actual & PRESENT == 0 || actual & (1 << 7) != 0 {
                 return Err("unsupported nonpresent or large entry");
             }
-            if leaf && expected != 0 && self.boot_roles.is_some() && reservations::in_arena(va) {
+            if leaf
+                && expected != 0
+                && (self.boot_roles.is_some() || self.fixed.is_some())
+                && reservations::in_arena(va)
+            {
                 return Err("fixed leaf occupies native reservation arena");
             }
             if !leaf {
@@ -174,7 +203,35 @@ impl Policy<'_> {
         tables: &[u8],
         roles: &[Role],
     ) -> Result<(), &'static str> {
-        self.walk(roots, tables, roles, None).map(drop)
+        self.walk(roots, tables, roles, None, None).map(drop)
+    }
+
+    /// Check the sealed host template, not live table backing.
+    pub(crate) fn check_native_template(
+        &self,
+        envelope_pa: u64,
+        envelope_va: u64,
+    ) -> Result<(), &'static str> {
+        let mut tables = self.template.to_vec();
+        if self.bootstrap.end.checked_sub(self.bootstrap.start) != Some(128 * PAGE as u64)
+            || self.pool.end.checked_sub(self.pool.start) != Some(64 * PAGE as u64)
+        {
+            return Err("unexpected template geometry");
+        }
+        tables.resize(192 * PAGE, 0);
+        self.walk(
+            &[self.bootstrap.start; 2],
+            &tables,
+            &[Role::Free; 64],
+            None,
+            Some(FixedLeaves {
+                envelope_pa,
+                envelope_va,
+                envelope_seen: 0,
+                data_pages: 0,
+            }),
+        )
+        .map(drop)
     }
 
     fn walk(
@@ -183,6 +240,7 @@ impl Policy<'_> {
         tables: &[u8],
         roles: &[Role],
         boot_roles: Option<&[u8]>,
+        fixed: Option<FixedLeaves>,
     ) -> Result<BTreeSet<u64>, &'static str> {
         let page = PAGE as u64;
         if !pages(&self.bootstrap, 1 << 36)
@@ -227,8 +285,14 @@ impl Policy<'_> {
             aliases: BTreeSet::new(),
             mapped: BTreeSet::new(),
             boot_roles,
+            fixed,
         };
         walk.table(self.bootstrap.start, 3, 0, true, true)?;
+        if walk.fixed.is_some_and(|f| {
+            f.envelope_seen != 1 || f.data_pages != (self.data.end - self.data.start) / page
+        }) {
+            return Err("incomplete immutable envelope or data identity mapping");
+        }
         for (i, seen) in walk.visited.into_iter().enumerate() {
             if !seen
                 && (i * PAGE < self.template.len()
@@ -260,6 +324,43 @@ mod tests {
     const ROOT: u64 = 0x10000;
     const POOL: u64 = ROOT + 5 * 4096;
     const DATA: u64 = 0x8000;
+
+    #[test]
+    fn sealed_template_requires_unique_ro_envelope_and_full_data_identity() {
+        let root = 1 << 20;
+        let pool = root + 128 * 4096;
+        let mut base = vec![0; 4 * PAGE];
+        for i in 0..3 {
+            base[i * PAGE..i * PAGE + 8]
+                .copy_from_slice(&((root + (i as u64 + 1) * 4096) | PRESENT | RW).to_le_bytes());
+        }
+        for (slot, pte) in [(2, 0x9000 | PRESENT | NX), (8, DATA | PRESENT | RW | NX)] {
+            let i = 3 * PAGE + slot * 8;
+            base[i..i + 8].copy_from_slice(&pte.to_le_bytes());
+        }
+        for mutation in 0..5 {
+            let mut bytes = base.clone();
+            match mutation {
+                1 => bytes[3 * PAGE + 16] |= 2,
+                2 => bytes[3 * PAGE + 64..3 * PAGE + 72].fill(0),
+                3 => bytes.copy_within(3 * PAGE + 16..3 * PAGE + 24, 3 * PAGE + 32),
+                4 => bytes[3 * PAGE + 16] |= 4,
+                _ => {}
+            }
+            let policy = Policy {
+                bootstrap: root..pool,
+                pool: pool..pool + 64 * 4096,
+                data: DATA..DATA + 4096,
+                cpus: 2,
+                windows: &[],
+                template: &bytes,
+            };
+            assert_eq!(
+                policy.check_native_template(0x9000, 0x2000).is_ok(),
+                mutation == 0
+            );
+        }
+    }
 
     fn put(bytes: &mut [u8], frame: u64, slot: usize, value: u64) {
         let i = (frame - ROOT) as usize + slot * 8;

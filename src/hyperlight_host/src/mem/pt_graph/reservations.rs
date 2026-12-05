@@ -43,8 +43,8 @@ pub(crate) struct Link {
     pub(crate) envelope_rva: u64,
     pub(crate) scalar_symbols: [u64; 8],
     pub(crate) buddy: BuddyLayout,
-    /// Independent dynamic extents for the heap invariant and each CPU's continuation.
-    pub(crate) dynamic_required: [Vec<Range<u64>>; 3],
+    /// Link preflight alone supplies no evidence of either CPU's live continuation.
+    pub(crate) continuations: Option<[Vec<Range<u64>>; 2]>,
 }
 
 pub(crate) struct Admitted {
@@ -63,7 +63,7 @@ pub(crate) struct BuddyLayout {
 }
 
 impl BuddyLayout {
-    fn budget(&self) -> Check<(u64, u64)> {
+    pub(crate) fn budget(&self) -> Check<(u64, u64)> {
         if !(1..=P).contains(&self.header)
             || !(1..=P).contains(&self.zone_header)
             || !(1..=32).contains(&self.levels)
@@ -144,7 +144,7 @@ impl Link {
     ) -> Check<Admitted> {
         let (first_managed, heap_pages) = self.buddy.budget()?;
         if Sha256::digest(&original)[..] != self.original
-            || self.dynamic_required.iter().any(|set| {
+            || self.continuations.iter().flatten().any(|set| {
                 set.is_empty()
                     || set.len() > 32
                     || set
@@ -162,6 +162,9 @@ impl Link {
         let end = start
             .checked_add(env.len())
             .ok_or("envelope end overflow")?;
+        if start / PAGE != (end - 1) / PAGE {
+            return Err("native envelope crosses its immutable page");
+        }
         if elf
             .profile_file_span(self.envelope_rva, env.len() as u64, false)
             .ok()
@@ -222,6 +225,12 @@ pub(crate) struct Evidence<'a> {
 }
 
 impl Admitted {
+    pub(crate) fn envelope_page(&self) -> u64 {
+        self.link.envelope_rva & !(P - 1)
+    }
+    pub(crate) fn has_continuations(&self) -> bool {
+        self.link.continuations.is_some()
+    }
     pub(crate) fn matches(&self, elf: &[u8; 32], boot: &[u8]) -> bool {
         self.link.original == *elf && self.boot_pin == boot
     }
@@ -246,7 +255,12 @@ impl Admitted {
             .start
             .checked_add(self.first_managed)
             .ok_or("managed range wraps")?..policy.data.end;
-        let (windows, aux) = cut_records(e.records, self.heap_pages, managed)?;
+        let continuations = self
+            .link
+            .continuations
+            .as_ref()
+            .ok_or("missing independently identified CPU continuations")?;
+        let (windows, mandatory) = cut_records(e.records, self.heap_pages, managed)?;
         let mut roles = Vec::with_capacity(POOL);
         for r in e.ledger[BOOT * 72..].as_chunks::<16>().0 {
             roles.push(match r[11] {
@@ -267,11 +281,14 @@ impl Admitted {
             cpus: policy.cpus,
             template: policy.template,
         };
-        let mapped = p.walk(e.roots, e.tables, &roles, Some(&e.ledger[..BOOT * 72]))?;
-        for r in aux
-            .iter()
-            .chain(self.link.dynamic_required.iter().flatten())
-        {
+        let mapped = p.walk(
+            e.roots,
+            e.tables,
+            &roles,
+            Some(&e.ledger[..BOOT * 72]),
+            None,
+        )?;
+        for r in mandatory.iter().chain(continuations.iter().flatten()) {
             if r.is_empty()
                 || !windows
                     .iter()
@@ -304,7 +321,7 @@ fn cut_records(
     }
     let mut windows = Vec::new();
     let mut reservations: Vec<Range<u64>> = Vec::new();
-    let mut aux = Vec::new();
+    let mut mandatory = Vec::new();
     let mut heap = false;
     for (i, r) in bytes.as_chunks::<STRIDE>().0.iter().enumerate() {
         let generation = u64_at(r, 8);
@@ -349,15 +366,19 @@ fn cut_records(
                 return Err("incorrect heap reservation");
             }
             heap = true;
+            mandatory.push(base..base + 2 * P);
+            mandatory.push(base + 16 * P..base + 19 * P);
             whole
         } else {
             if pages != 21 {
                 return Err("invalid guarded stack shape");
             }
             let body = whole.start + P..whole.end - 4 * P;
-            if r[5] == 4 {
-                aux.push(body.clone());
-            }
+            mandatory.push(if r[5] == 4 {
+                body.clone()
+            } else {
+                body.end - 2 * P..body.end
+            });
             body
         };
         windows.push(Window {
@@ -369,7 +390,7 @@ fn cut_records(
     if !heap {
         return Err("missing named heap reservation");
     }
-    Ok((windows, aux))
+    Ok((windows, mandatory))
 }
 
 #[cfg(test)]
@@ -395,7 +416,7 @@ mod tests {
             envelope_rva: P,
             scalar_symbols: [8192, 8200, 8204, 8208, 8212, 8216, 8220, 8224].map(|v| v + P),
             buddy: buddy(),
-            dynamic_required: std::array::from_fn(|_| vec![required.clone()]),
+            continuations: Some(std::array::from_fn(|_| vec![required.clone()])),
         };
         let mut policy = b"HLRSVPL1".to_vec();
         policy.extend([7; 32]);
@@ -429,6 +450,8 @@ mod tests {
             assert_eq!(admitted.is_ok(), mutation == 0);
             if let Ok(a) = admitted {
                 assert!(a.matches(&original, &[7; 32]));
+                assert!(a.has_continuations());
+                assert_eq!(a.envelope_page(), P);
                 assert!(!a.matches(&original, &[0; 32]));
                 assert_eq!(a.scalars()[0], 8192);
                 assert!(a.check_loaded(&loaded));
@@ -488,10 +511,14 @@ mod tests {
             parent = child;
         }
         let i = (parent - root) as usize;
-        tables[i..i + 8].copy_from_slice(
-            &((data + admitted.first_managed) | super::super::NX | 3).to_le_bytes(),
-        );
-        for mutation in 0..10 {
+        for page in [0, 1, 16, 17, 18] {
+            let slot = i + page * 8;
+            tables[slot..slot + 8].copy_from_slice(
+                &((data + admitted.first_managed + page as u64 * P) | super::super::NX | 3)
+                    .to_le_bytes(),
+            );
+        }
+        for mutation in 0..13 {
             let (mut rec, mut led, mut scal, mut tab) =
                 (records.clone(), ledger.clone(), [0; 8], tables.clone());
             let mut a = Admitted {
@@ -512,8 +539,14 @@ mod tests {
                 5 => led[0] = 1,
                 6 => scal[1] = 1,
                 7 => tab[i..i + 8].copy_from_slice(&(data | super::super::NX | 3).to_le_bytes()),
-                8 => a.link.dynamic_required[2][0] = heap + P - 1..heap + P + 1,
+                8 => {
+                    a.link.continuations.as_mut().unwrap()[1][0] =
+                        heap + 2 * P - 1..heap + 2 * P + 1
+                }
                 9 => rec[5] = 5,
+                10 => tab[i + 17 * 8..i + 18 * 8].fill(0),
+                11 => live(&mut rec, 1, 3, 68 * GIB / P, 21),
+                12 => a.link.continuations = None,
                 _ => {}
             }
             assert_eq!(

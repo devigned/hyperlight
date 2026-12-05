@@ -122,6 +122,68 @@ fn poolcycle_proposal_preflight() {
 }
 
 #[test]
+#[ignore = "requires exact signed reservation ELF, no VM"]
+fn reservation_pair_preflight() {
+    use crate::mem::pt_graph::reservations::{BuddyLayout, Link};
+
+    let digest = |s: &str| -> [u8; 32] { hex::decode(s).unwrap().try_into().unwrap() };
+    let original = digest("876a483944399d352e5277c843d93922a9c312a98a7a14a32e07276c9be8bd07");
+    let boot = digest("83adc354a7a01483063e66f769ad03ccb2cc9e9eea0512cd289cc249150b66f8");
+    let outer = digest("5785b5eea10a5d335ee8be9488fa5f92ad8b8c3e4c7a2276c56ba23f4c2d17d5");
+    let (cfg, mut i) = inputs();
+    i.elf = original;
+    i.geometry.pool_bytes = 64 * 4096;
+    i.veneers[2].base = 0x1251a;
+    i.veneers[3].base = 0x12674;
+    check_linked_stacks(&i.stacks).unwrap();
+    let bytes = elf();
+    assert_eq!(bytes.len(), 1_264_728);
+    let image = Image::load_inner(
+        bytes.clone(),
+        cfg,
+        Privatization::HostCow,
+        false,
+        Some((i, boot, 7)),
+    )
+    .unwrap();
+    assert!(image.baseline().is_some());
+    let loaded = image.checkpoint_bytes();
+    for off in [0xca, 0x229, 0x125e9, 0x12753] {
+        assert_eq!(loaded[off..off + 3], [0x48, 0x8d, 0x3d]);
+        let disp = i32::from_le_bytes(loaded[off + 3..off + 7].try_into().unwrap());
+        assert_eq!((off + 7).checked_add_signed(disp as isize), Some(0x3f7000));
+    }
+    let buddy = BuddyLayout {
+        header: 368,
+        zone_header: 192,
+        levels: 19,
+    };
+    assert_eq!(buddy.budget().unwrap(), (0x8000, 65316));
+    let admitted = Link {
+        original,
+        envelope_rva: 0xd9020,
+        scalar_symbols: [
+            0x135048, 0x237078, 0x23707c, 0x237080, 0x237090, 0x237094, 0x135064, 0x135060,
+        ]
+        .map(|r| r + 0x4000),
+        buddy,
+        continuations: None,
+    }
+    .admit(bytes, loaded, boot, outer)
+    .unwrap();
+    assert!(!admitted.has_continuations());
+    let p = image.boot_plan.as_ref().unwrap();
+    assert!(p.accepts_ap(1, 0x1651a, 0x16674, 0x24e000));
+    assert_eq!(p.root(), 7 << 30);
+    let graph = p.reservation_graph(&admitted).unwrap();
+    // The sparse trial needs two different absent 1 GiB entries in the same bootstrap table.
+    let root_entry = u64::from_le_bytes(graph.template[..8].try_into().unwrap());
+    assert_ne!(root_entry & 1, 0);
+    let pdpt = ((root_entry & 0x000f_ffff_ffff_f000) - p.root()) as usize;
+    assert_eq!(&graph.template[pdpt + 64 * 8..pdpt + 66 * 8], &[0; 16]);
+}
+
+#[test]
 fn rejects_short_linked_stacks() {
     for (i, min) in [911, 655, 655].into_iter().enumerate() {
         let (_, mut input) = inputs();

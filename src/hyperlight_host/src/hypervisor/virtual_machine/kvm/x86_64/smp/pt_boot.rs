@@ -198,14 +198,26 @@ impl Plan {
         {
             return Err(new_error!("reservation policy does not bind this machine"));
         }
-        Ok(crate::mem::pt_graph::Policy {
+        let graph = crate::mem::pt_graph::Policy {
             bootstrap: l.bootstrap.clone(),
             pool: l.pool.clone(),
             data: l.data.clone(),
             cpus: 2,
             template: &self.tables,
             windows: &[],
-        })
+        };
+        let page = binding.envelope_page();
+        graph
+            .check_native_template(
+                l.elf_gpa
+                    .checked_add(page)
+                    .ok_or_else(|| new_error!("native envelope GPA overflow"))?,
+                l.elf_gva
+                    .checked_add(page)
+                    .ok_or_else(|| new_error!("native envelope GVA overflow"))?,
+            )
+            .map_err(|e| new_error!("native bootstrap: {e}"))?;
+        Ok(graph)
     }
     pub(super) fn root(&self) -> u64 {
         self.launch.layout.bootstrap.start
