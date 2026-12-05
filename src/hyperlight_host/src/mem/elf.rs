@@ -853,7 +853,7 @@ pub(crate) mod tests {
         assert_eq!(policy.len(), 568);
         assert_eq!(
             hex::encode(Sha256::digest(&policy)),
-            "70c8361da49bc15ae840cfda267233ae5fa0f1b30385dce46e137b6c50f947c0"
+            "1821df4f2a8b7a7db846b1a2ddbcdf4fb70ea98ae7cf2864c01f669ed22734b8"
         );
         assert_eq!(&policy[..8], b"HLPTPOL1");
         assert_eq!(&policy[8..40], Sha256::digest(&original).as_slice());
@@ -866,7 +866,7 @@ pub(crate) mod tests {
         assert_eq!(word(2), elf.get_va_size().next_multiple_of(4096) as u64);
         assert_eq!(elf.entrypoint_va(), base + word(5));
         let mut linked = Vec::new();
-        for (i, disp) in [4157231i32, 4156880, 4084576, 4084214]
+        for (i, disp) in [4157231i32, 4156880, 4084448, 4084086]
             .into_iter()
             .enumerate()
         {

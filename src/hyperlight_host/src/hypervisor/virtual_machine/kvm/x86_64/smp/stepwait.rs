@@ -17,8 +17,8 @@ use super::pt_boot::{Extent, Geometry, Inputs, Stack};
 use crate::sandbox::SandboxConfiguration;
 use crate::{HostFunctions, Result, new_error};
 
-const ELF: &str = "9158838d3f99331e767e155a7edeb9af50870ea5e4e105e9b56a54e90339eccd";
-const PROPOSED: &str = "70c8361da49bc15ae840cfda267233ae5fa0f1b30385dce46e137b6c50f947c0";
+const ELF: &str = "350f8c0271f851dbf10ae52cefc200f7a33c498036486f7e7448f8403d84cbad";
+const PROPOSED: &str = "1821df4f2a8b7a7db846b1a2ddbcdf4fb70ea98ae7cf2864c01f669ed22734b8";
 
 fn check_linked_stacks(stacks: &[Stack]) -> Result<()> {
     // 576-byte gate, 256-byte bounded cold C chain, 64-byte fault headroom and alignment.
@@ -70,8 +70,8 @@ fn inputs() -> (SandboxConfiguration, Inputs) {
             veneers: [
                 extent(0, 0x130),
                 extent(0x14a, 0x137),
-                extent(0x11bca, 0x15a),
-                extent(0x11d24, 0x181),
+                extent(0x11c4a, 0x15a),
+                extent(0x11da4, 0x181),
             ],
             stacks,
             slot_cap: 7,
@@ -107,8 +107,8 @@ fn proposal_preflight() {
     .unwrap();
     let p = image.boot_plan.unwrap();
     assert_eq!(p.root(), 7 << 30);
-    assert!(p.accepts_ap(1, 0x15bca, 0x15d24, 0x24e000));
-    assert!(!p.accepts_ap(1, 0x15bca, 0x15d24, 0x24a000));
+    assert!(p.accepts_ap(1, 0x15c4a, 0x15da4, 0x24e000));
+    assert!(!p.accepts_ap(1, 0x15c4a, 0x15da4, 0x24a000));
 }
 
 enum Event {
@@ -173,7 +173,9 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
         s.pass_at_exit = s
             .stdout
             .split(|&b| b == b'\n')
-            .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == b"smptest: PASS");
+            .filter(|line| line.strip_suffix(b"\r").unwrap_or(line) == b"smptest: PASS")
+            .count()
+            == 1;
         s.pending.push(Event::Exit(status));
         Ok(0i32)
     })?;
@@ -203,6 +205,7 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
                 break;
             }
             Event::Yield(ns) => {
+                eprintln!("Yield after {calls} completed steps: {ns} ns");
                 let delay = Duration::from_nanos(ns);
                 assert!(delay < until.saturating_duration_since(Instant::now()));
                 std::thread::sleep(delay);
