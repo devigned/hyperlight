@@ -32,9 +32,11 @@ pub(in super::super) struct StepId {
 
 pub(in super::super) struct StockGraphHost(());
 
-// Populate only after independent verification of the Canonical image, modules
-// and matching config. The two inventoried module IDs alone cannot identify the kernel.
-const REVIEWED_KERNEL_AND_CONFIG: Option<(&str, &str)> = None;
+// Canonical noble-updates amd64, 7.0.0-1020.21~24.04.2, snapshot 20261120T000000Z.
+const REVIEWED_KERNEL_AND_CONFIG: Option<(&str, &str)> = Some((
+    "b530e15eb61dde5acc8a282f36d9a3359b802742",
+    "1ba7253f4ef2639b691b42ac40e38b40346d133c9bb2f7fa8d96b4b6410ca840",
+));
 const KVM_ID: &str = "ba93096676b62f6b4c61fa5d0473553f6092983f";
 const VMX_ID: &str = "e03d2101e6fdc3e62c6f3ab49c79776f0ae75f58";
 
