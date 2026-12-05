@@ -267,8 +267,19 @@ impl ElfInfo {
 
     #[cfg(test)]
     pub(crate) fn profile_veneer(&self, rva: u64, bytes: u64) -> Result<&[u8]> {
+        self.profile_file_span(rva, bytes, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn profile_file_span(
+        &self,
+        rva: u64,
+        bytes: u64,
+        executable: bool,
+    ) -> Result<&[u8]> {
         use goblin::elf64::program_header::{PF_R, PF_W};
-        let invalid = || new_error!("profile veneer is not wholly in file-backed RX code");
+        let invalid =
+            || new_error!("profile span exceeds file-backed segment with expected permissions");
         let va = self.base_va.checked_add(rva).ok_or_else(invalid)?;
         let end = va
             .checked_add(bytes)
@@ -276,7 +287,7 @@ impl ElfInfo {
             .ok_or_else(invalid)?;
         for ph in &self.phdrs {
             if ph.p_type == PT_LOAD
-                && ph.p_flags & (PF_R | PF_W | PF_X) == (PF_R | PF_X)
+                && ph.p_flags & (PF_R | PF_W | PF_X) == (PF_R | if executable { PF_X } else { 0 })
                 && ph.p_vaddr <= va
                 && ph
                     .p_vaddr
@@ -910,6 +921,20 @@ pub(crate) mod tests {
     fn set_program_header_flags(elf: &mut [u8], index: usize, flags: u32) {
         let offset = EHDR_SIZE + index * PHDR_SIZE + PH_FLAGS_OFFSET;
         elf[offset..offset + size_of::<u32>()].copy_from_slice(&flags.to_le_bytes());
+    }
+
+    pub(crate) fn reservation_elf(envelope: &[u8]) -> Vec<u8> {
+        let pages = [0u64, 4096, 8192].map(|off| TestPh {
+            p_offset: off,
+            p_vaddr: 4096 + off,
+            p_filesz: 4096,
+            p_memsz: 4096,
+        });
+        let mut elf = build_test_elf(&pages, 12288);
+        set_program_header_flags(&mut elf, 1, 4);
+        set_program_header_flags(&mut elf, 2, 6);
+        elf[4096..4096 + envelope.len()].copy_from_slice(envelope);
+        elf
     }
 
     #[test]

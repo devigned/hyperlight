@@ -6,6 +6,8 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+pub(crate) mod reservations;
+
 const PAGE: usize = 4096;
 const ADDRESS: u64 = (1 << 36) - PAGE as u64;
 const PRESENT: u64 = 1;
@@ -50,6 +52,8 @@ struct Walk<'a> {
     visited: Vec<bool>,
     derived: Vec<Role>,
     aliases: BTreeSet<u64>,
+    mapped: BTreeSet<u64>,
+    boot_roles: Option<&'a [u8]>,
 }
 
 fn entry(bytes: &[u8], offset: usize) -> u64 {
@@ -71,6 +75,13 @@ impl Walk<'_> {
         if std::mem::replace(&mut self.visited[offset / PAGE], true) {
             return Err("repeated table frame");
         }
+        let record = self
+            .boot_roles
+            .filter(|_| offset < policy.template.len())
+            .map(|roles| &roles[offset / PAGE * 72..][..72]);
+        if record.is_some_and(|r| r[64] != level + 1 || r[65] != 0) {
+            return Err("bootstrap level or sharing differs from template");
+        }
         let mut occupied = false;
         for slot in 0..512 {
             let i = offset + 8 * slot;
@@ -80,6 +91,9 @@ impl Walk<'_> {
                 0
             };
             let actual = entry(self.bytes, i);
+            if record.is_some_and(|r| (r[slot / 8] & (1 << (slot % 8)) != 0) != (expected != 0)) {
+                return Err("bootstrap occupancy differs from template");
+            }
             let leaf = level == 0;
             if expected != 0 {
                 // Hardware may set A and leaf D, but cannot clear a bit set by the builder.
@@ -98,6 +112,9 @@ impl Walk<'_> {
             let exec = executable && actual & NX == 0;
             if actual & PRESENT == 0 || actual & (1 << 7) != 0 {
                 return Err("unsupported nonpresent or large entry");
+            }
+            if leaf && expected != 0 && self.boot_roles.is_some() && reservations::in_arena(va) {
+                return Err("fixed leaf occupies native reservation arena");
             }
             if !leaf {
                 if expected != 0 {
@@ -138,6 +155,7 @@ impl Walk<'_> {
                 if !self.aliases.insert(pa) {
                     return Err("extra dynamic data alias");
                 }
+                self.mapped.insert(va);
             }
         }
         if !occupied && frame >= policy.pool.start {
@@ -156,6 +174,16 @@ impl Policy<'_> {
         tables: &[u8],
         roles: &[Role],
     ) -> Result<(), &'static str> {
+        self.walk(roots, tables, roles, None).map(drop)
+    }
+
+    fn walk(
+        &self,
+        roots: &[u64],
+        tables: &[u8],
+        roles: &[Role],
+        boot_roles: Option<&[u8]>,
+    ) -> Result<BTreeSet<u64>, &'static str> {
         let page = PAGE as u64;
         if !pages(&self.bootstrap, 1 << 36)
             || !pages(&self.pool, 1 << 36)
@@ -167,6 +195,9 @@ impl Policy<'_> {
             || !self.template.len().is_multiple_of(PAGE)
             || self.template.len() as u64 > self.bootstrap.end - self.bootstrap.start
             || roles.len() as u64 != (self.pool.end - self.pool.start) / page
+            || boot_roles.is_some_and(|b| {
+                b.len() as u64 != (self.bootstrap.end - self.bootstrap.start) / page * 72
+            })
         {
             return Err("incompatible host geometry or frozen extent");
         }
@@ -194,6 +225,8 @@ impl Policy<'_> {
             visited: vec![false; tables.len() / PAGE],
             derived: vec![Role::Free; roles.len()],
             aliases: BTreeSet::new(),
+            mapped: BTreeSet::new(),
+            boot_roles,
         };
         walk.table(self.bootstrap.start, 3, 0, true, true)?;
         for (i, seen) in walk.visited.into_iter().enumerate() {
@@ -207,7 +240,16 @@ impl Policy<'_> {
         if roles != walk.derived {
             return Err("pool evidence disagrees with frozen graph");
         }
-        Ok(())
+        if boot_roles.is_some_and(|r| {
+            r[self.template.len() / PAGE * 72..]
+                .as_chunks::<72>()
+                .0
+                .iter()
+                .any(|b| b[..66].iter().any(|v| *v != 0))
+        }) {
+            return Err("unused bootstrap frame has role evidence");
+        }
+        Ok(walk.mapped)
     }
 }
 
