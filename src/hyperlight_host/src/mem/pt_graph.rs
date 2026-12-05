@@ -203,7 +203,15 @@ impl Policy<'_> {
         tables: &[u8],
         roles: &[Role],
     ) -> Result<(), &'static str> {
-        self.walk(roots, tables, roles, None, None).map(drop)
+        self.check_cpu_roots(roots)?;
+        self.walk(tables, roles, None, None).map(drop)
+    }
+
+    fn check_cpu_roots(&self, roots: &[u64]) -> Result<(), &'static str> {
+        if roots.len() != self.cpus || roots.iter().any(|r| *r != self.bootstrap.start) {
+            return Err("missing or unexpected CPU root");
+        }
+        Ok(())
     }
 
     /// Check the sealed host template, not live table backing.
@@ -213,14 +221,14 @@ impl Policy<'_> {
         envelope_va: u64,
     ) -> Result<(), &'static str> {
         let mut tables = self.template.to_vec();
-        if self.bootstrap.end.checked_sub(self.bootstrap.start) != Some(128 * PAGE as u64)
+        if self.cpus != 2
+            || self.bootstrap.end.checked_sub(self.bootstrap.start) != Some(128 * PAGE as u64)
             || self.pool.end.checked_sub(self.pool.start) != Some(64 * PAGE as u64)
         {
             return Err("unexpected template geometry");
         }
         tables.resize(192 * PAGE, 0);
         self.walk(
-            &[self.bootstrap.start; 2],
             &tables,
             &[Role::Free; 64],
             None,
@@ -236,7 +244,6 @@ impl Policy<'_> {
 
     fn walk(
         &self,
-        roots: &[u64],
         tables: &[u8],
         roles: &[Role],
         boot_roles: Option<&[u8]>,
@@ -260,11 +267,8 @@ impl Policy<'_> {
             return Err("incompatible host geometry or frozen extent");
         }
 
-        if !(2..=8).contains(&self.cpus)
-            || roots.len() != self.cpus
-            || roots.iter().any(|r| *r != self.bootstrap.start)
-        {
-            return Err("missing or unexpected CPU root");
+        if !(2..=8).contains(&self.cpus) {
+            return Err("invalid host CPU count");
         }
         for (i, w) in self.windows.iter().enumerate() {
             if !pages(&w.va, 1 << 47)

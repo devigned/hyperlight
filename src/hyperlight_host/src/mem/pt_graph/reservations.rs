@@ -216,8 +216,8 @@ pub(crate) fn width(i: usize) -> usize {
     if i == 0 { 8 } else { 4 }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Evidence<'a> {
-    pub(crate) roots: &'a [u64],
     pub(crate) tables: &'a [u8],
     pub(crate) ledger: &'a [u8],
     pub(crate) records: &'a [u8],
@@ -238,7 +238,27 @@ impl Admitted {
         &self.scalar_rvas
     }
 
-    pub(crate) fn check(&self, policy: &Policy<'_>, e: Evidence<'_>) -> Check<()> {
+    /// Structure reachable from the admitted root, without observing either CPU.
+    pub(crate) fn check_admitted_root(&self, policy: &Policy<'_>, e: Evidence<'_>) -> Check<()> {
+        self.check_extents(policy, e, &[])
+    }
+
+    fn check(&self, policy: &Policy<'_>, roots: &[u64], e: Evidence<'_>) -> Check<()> {
+        policy.check_cpu_roots(roots)?;
+        let continuations = self
+            .link
+            .continuations
+            .as_ref()
+            .ok_or("missing independently identified CPU continuations")?;
+        self.check_extents(policy, e, continuations)
+    }
+
+    fn check_extents(
+        &self,
+        policy: &Policy<'_>,
+        e: Evidence<'_>,
+        continuations: &[Vec<Range<u64>>],
+    ) -> Check<()> {
         if policy.bootstrap.end.checked_sub(policy.bootstrap.start) != Some(BOOT as u64 * P)
             || policy.pool.end.checked_sub(policy.pool.start) != Some(POOL as u64 * P)
             || policy.data.end.checked_sub(policy.data.start) != Some(64 << 20)
@@ -255,11 +275,6 @@ impl Admitted {
             .start
             .checked_add(self.first_managed)
             .ok_or("managed range wraps")?..policy.data.end;
-        let continuations = self
-            .link
-            .continuations
-            .as_ref()
-            .ok_or("missing independently identified CPU continuations")?;
         let (windows, mandatory) = cut_records(e.records, self.heap_pages, managed)?;
         let mut roles = Vec::with_capacity(POOL);
         for r in e.ledger[BOOT * 72..].as_chunks::<16>().0 {
@@ -281,13 +296,7 @@ impl Admitted {
             cpus: policy.cpus,
             template: policy.template,
         };
-        let mapped = p.walk(
-            e.roots,
-            e.tables,
-            &roles,
-            Some(&e.ledger[..BOOT * 72]),
-            None,
-        )?;
+        let mapped = p.walk(e.tables, &roles, Some(&e.ledger[..BOOT * 72]), None)?;
         for r in mandatory.iter().chain(continuations.iter().flatten()) {
             if r.is_empty()
                 || !windows
@@ -551,21 +560,25 @@ mod tests {
                 12 => a.link.continuations = None,
                 _ => {}
             }
+            let e = Evidence {
+                tables: &tab,
+                ledger: &led,
+                records: &rec,
+                scalars: scal,
+            };
             assert_eq!(
-                a.check(
-                    &policy,
-                    Evidence {
-                        roots: &[root, root],
-                        tables: &tab,
-                        ledger: &led,
-                        records: &rec,
-                        scalars: scal
-                    }
-                )
-                .is_ok(),
+                a.check_admitted_root(&policy, e).is_ok(),
+                matches!(mutation, 0 | 8 | 12),
+                "admitted root, mutation {mutation}"
+            );
+            assert_eq!(
+                a.check(&policy, &[root, root], e).is_ok(),
                 mutation == 0,
                 "mutation {mutation}"
             );
+            if mutation == 0 {
+                assert!(a.check(&policy, &[root, pool], e).is_err());
+            }
         }
     }
 }

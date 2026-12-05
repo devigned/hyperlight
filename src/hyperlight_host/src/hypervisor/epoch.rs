@@ -254,6 +254,26 @@ impl Epoch {
         state.wakes
     }
 
+    /// Hold a normally finished epoch without revoking its existing wake or copy semantics.
+    /// The caller must separately own the settled operation, receipt and backings.
+    #[cfg(all(test, kvm, target_arch = "x86_64"))]
+    pub(crate) fn hold_joined(&self) -> Result<impl Drop + '_> {
+        let state = self
+            .state
+            .try_lock()
+            .ok_or_else(|| new_error!("joined epoch busy"))?;
+        if !state.closed
+            || !state.finishing
+            || state.killed
+            || state.wakes != 0
+            || state.copies != 0
+            || state.workers.iter().any(|&p| p != Phase::Idle)
+        {
+            return Err(new_error!("epoch not joined after ordinary halt"));
+        }
+        Ok(state)
+    }
+
     #[cfg(all(test, kvm, target_arch = "x86_64"))]
     pub(crate) fn finalize_native(&self, retired: impl FnOnce() -> bool) -> Result<()> {
         let mut s = self
@@ -422,6 +442,48 @@ mod tests {
 
     use super::*;
     use crate::mem::shared_mem::ExclusiveSharedMemory;
+
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    #[test]
+    fn joined_hold_preserves_epoch_after_late_refusal() {
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let other = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let stop = Instant::now() + Duration::from_secs(1);
+        let epoch = Epoch::new(2, &host).unwrap();
+        assert!(epoch.hold_joined().is_err());
+        let worker = epoch.admit(1, ()).unwrap();
+        epoch.finish_runs(stop, |_| unreachable!()).unwrap();
+        assert!(epoch.hold_joined().is_err());
+        drop(worker);
+        let copy = epoch.pause_for_copy(stop, |_| unreachable!()).unwrap();
+        assert!(epoch.hold_joined().is_err());
+        drop(copy);
+        let windows = host
+            .partition(
+                host.acquire_scratch_lease().unwrap(),
+                std::slice::from_ref(&(0..page_size::get())),
+            )
+            .unwrap();
+        let try_hold = |owner: &HostSharedMemory| -> Result<()> {
+            let _epoch = epoch.hold_joined()?;
+            let _frozen = owner.freeze_partition(&windows[0])?;
+            assert!(epoch.hold_joined().is_err());
+            assert!(windows[0].with_partition_run(|| ()).is_err());
+            Ok(())
+        };
+        assert!(try_hold(&other).is_err());
+        try_hold(&host).unwrap();
+        assert!(windows[0].with_partition_run(|| ()).is_ok());
+        epoch.wake(1).unwrap();
+        assert!(epoch.hold_joined().is_err());
+        assert_eq!(epoch.wait_idle(), 2);
+    }
 
     #[cfg(all(kvm, target_arch = "x86_64"))]
     #[test]
