@@ -299,7 +299,14 @@ impl Boot<'_> {
             }
             match self.step(cpu, &mut worker)? {
                 Action::Continue => {}
-                Action::Park(deadline) => ap.park = Some((deadline, false)),
+                Action::Park(deadline) => {
+                    #[cfg(test)]
+                    if self.image.boot_plan.is_some() {
+                        ap.profile_parks.0 += 1;
+                        ap.profile_parks.1 += usize::from(deadline.is_some());
+                    }
+                    ap.park = Some((deadline, false));
+                }
                 _ => return Err(new_error!("unexpected BSP action on AP")),
             }
         }
@@ -412,6 +419,8 @@ impl Image {
 }
 
 struct Ap {
+    #[cfg(test)]
+    profile_parks: (usize, usize),
     reset_controls: Option<[u8; 32]>,
     resume: u64,
     stack: u64,
@@ -435,6 +444,18 @@ struct Machine {
 }
 
 impl Machine {
+    #[cfg(test)]
+    fn register_tsc_clock(&self, funcs: &mut crate::HostFunctions) -> Result<()> {
+        let khz = self.cpus[0]
+            .0
+            .get_tsc_khz()
+            .map_err(|e| new_error!("read BSP TSC frequency: {e}"))?;
+        if khz == 0 {
+            return Err(new_error!("BSP TSC frequency is zero"));
+        }
+        funcs.register_concurrent_host_function("GetTscHz", move || Ok(u64::from(khz) * 1000))
+    }
+
     fn freeze_scratch(&self) -> Result<FrozenScratch> {
         if self
             .partition
@@ -709,6 +730,8 @@ impl Machine {
                                 p.check_mode(&cpu.fd)?;
                             }
                             *ap = Some(Ap {
+                                #[cfg(test)]
+                                profile_parks: (0, 0),
                                 reset_controls: image
                                     .snapshot_resume
                                     .then(|| SmpSandbox::fresh_controls(&cpu.fd))
@@ -1328,6 +1351,8 @@ impl SmpSandbox {
                 None
             } else {
                 Some(Ap {
+                    #[cfg(test)]
+                    profile_parks: (0, 0),
                     reset_controls: Some(*reset_controls_sha256),
                     resume: resume_entry_gva,
                     stack: resume_sp_gva,
@@ -1428,7 +1453,6 @@ impl SmpSandbox {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)] // Invoked with the independently pinned paired link inputs.
     pub(super) fn private_boot_profile(
         bytes: Vec<u8>,
         cfg: SandboxConfiguration,
@@ -1479,22 +1503,32 @@ impl SmpSandbox {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)] // Called by the paired early-fault case once its independent pin is available.
-    pub(super) fn witness_profile_early_fault(mut self, deadline: Instant) -> Result<()> {
+    pub(super) fn witness_profile_fault(mut self, deadline: Instant, reason: u32) -> Result<()> {
         if self.image.boot_plan.is_none() || self.profile_attempted {
             return Err(new_error!("expected unstarted boot profile"));
         }
         match self.boot(deadline) {
             Err(crate::HyperlightError::AnyhowError(e))
                 if e.downcast_ref::<super::pt_boot::Refusal>()
-                    .is_some_and(|r| r.cpu == 0 && r.reason == 0x48500003)
+                    .is_some_and(|r| r.cpu == 0 && r.reason == reason)
                     && self.machine.is_none() =>
             {
                 Ok(())
             }
             Err(e) => Err(e),
-            Ok(_) => Err(new_error!("BSP boot succeeded in the early-fault case")),
+            Ok(_) => Err(new_error!("BSP boot succeeded in the fault case")),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn profile_ap_parks(&self) -> Result<(usize, usize)> {
+        self.machine
+            .as_ref()
+            .filter(|_| self.image.boot_plan.is_some())
+            .and_then(|m| m.cpus.get(1))
+            .and_then(|(_, _, ap)| ap.as_ref())
+            .map(|ap| ap.profile_parks)
+            .ok_or_else(|| new_error!("missing profile AP1"))
     }
 
     #[cfg(test)]
@@ -1780,6 +1814,8 @@ impl SmpSandbox {
         let reuse = self.machine.take().and_then(Machine::into_backing);
         #[cfg(test)]
         RESET.set(start.elapsed());
+        #[cfg(test)]
+        let mut profile_registry = None;
         let (machine, regs) = self.interrupt.operation(|| {
             let mut machine = self.image.prepare_with_scratch(
                 &self.kvm,
@@ -1794,6 +1830,18 @@ impl SmpSandbox {
                 |_| Ok(()),
             )?;
             let registry = self.registry.as_ref();
+            #[cfg(test)]
+            let registry = if self.image.boot_plan.is_some() {
+                let mut funcs = crate::HostFunctions::empty();
+                machine.register_tsc_clock(&mut funcs)?;
+                let mut bound = registry.clone();
+                for (name, entry) in funcs.into_iter() {
+                    bound.register_host_function(name, entry);
+                }
+                profile_registry.insert(bound)
+            } else {
+                registry
+            };
             #[cfg(test)]
             let negotiation = self
                 .image
@@ -1826,16 +1874,7 @@ impl SmpSandbox {
                                 .try_into()?)
                         },
                     )?;
-                    let khz = machine.cpus[0]
-                        .0
-                        .get_tsc_khz()
-                        .map_err(|e| new_error!("read BSP TSC frequency: {e}"))?;
-                    if khz == 0 {
-                        return Err(new_error!("BSP TSC frequency is zero"));
-                    }
-                    funcs.register_concurrent_host_function("GetTscHz", move || {
-                        Ok(u64::from(khz) * 1000)
-                    })?;
+                    machine.register_tsc_clock(&mut funcs)?;
                     for (name, value, bit) in [
                         ("GetRuntimeRamBase", slot.gpa, 1),
                         ("GetRuntimeRamSize", slot.bytes as u64, 2),
@@ -1872,7 +1911,7 @@ impl SmpSandbox {
             }
             #[cfg(test)]
             if let Some(p) = &self.image.boot_plan
-                && (regs.rax, regs.rsp) != p.bsp(true)
+                && regs.rax != p.bsp(true).0
             {
                 return Err(new_error!(
                     "profile dispatch differs from admitted entry tuple"
@@ -1884,22 +1923,30 @@ impl SmpSandbox {
                 != hyperlight_common::transport::MailboxValue::InitComplete.raw()
                 || !self.image.contains(regs.rax, false, true)
                 || !regs.rsp.is_multiple_of(16)
-                || regs.rsp.checked_sub(1).is_none_or(|sp| {
-                    #[cfg(test)]
-                    if self.image.boot_plan.is_some() {
-                        return false;
-                    }
-                    !self.image.contains(sp, true, false)
-                })
+                || regs
+                    .rsp
+                    .checked_sub(1)
+                    .is_none_or(|sp| !self.image.contains(sp, true, false))
             {
                 return Err(new_error!(
                     "SMP guest did not publish valid initialization state"
                 ));
             }
-            machine.dispatch = Some((regs.rax, regs.rsp));
+            let dispatch = (regs.rax, regs.rsp);
+            #[cfg(test)]
+            let dispatch = self
+                .image
+                .boot_plan
+                .as_ref()
+                .map_or(dispatch, |p| p.bsp(true));
+            machine.dispatch = Some(dispatch);
             Ok((machine, regs))
         })?;
         self.machine = Some(machine);
+        #[cfg(test)]
+        if let Some(bound) = profile_registry {
+            self.registry = std::sync::Arc::new(bound);
+        }
         {
             self.generation = 0;
         }

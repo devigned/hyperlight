@@ -20,6 +20,8 @@ mod boot;
 mod image;
 #[cfg(test)]
 mod pt_boot;
+#[cfg(test)]
+mod stepwait;
 pub(crate) use boot::SmpSandbox;
 
 pub(super) struct Partition {

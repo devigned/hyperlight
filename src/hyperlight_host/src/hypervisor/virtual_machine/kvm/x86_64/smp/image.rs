@@ -840,7 +840,7 @@ impl Image {
         let [entry, resume, stack, gs, arg, ..] = block;
         #[cfg(test)]
         if let Some(p) = &self.boot_plan
-            && !p.accepts_ap(id, entry, resume, stack)
+            && (!p.accepts_ap(id, entry, resume, stack) || gs != 0 || arg != 0)
         {
             return Err(new_error!(
                 "AP start block differs from admitted boot tuple"

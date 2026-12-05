@@ -154,7 +154,7 @@ impl Plan {
         if s.cr3 != self.root()
             || s.cr0 & cr0 != cr0
             || s.efer & efer != efer
-            || s.cr4 & ((1 << 12) | (1 << 5)) != 1 << 5
+            || s.cr4 & ((1 << 17) | (1 << 12) | (1 << 5)) != 1 << 5
             || s.cs.l != 1
             || s.cs.dpl != 0
         {

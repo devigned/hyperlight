@@ -843,6 +843,52 @@ pub(crate) mod tests {
         assert_eq!(ElfInfo::new(plain).unwrap().guest_features(), None);
     }
 
+    #[test]
+    #[ignore = "requires the signed Stage 2a ELF and pinned policy bytes, no VM"]
+    fn stepwait_link_preflight() {
+        use sha2::{Digest, Sha256};
+        let read = |name| std::fs::read(std::env::var_os(name).unwrap()).unwrap();
+        let original = read("HL_PTBOOT_ELF");
+        let policy = read("HL_PTBOOT_POLICY");
+        assert_eq!(policy.len(), 568);
+        assert_eq!(
+            hex::encode(Sha256::digest(&policy)),
+            "70c8361da49bc15ae840cfda267233ae5fa0f1b30385dce46e137b6c50f947c0"
+        );
+        assert_eq!(&policy[..8], b"HLPTPOL1");
+        assert_eq!(&policy[8..40], Sha256::digest(&original).as_slice());
+        let word =
+            |i: usize| u64::from_le_bytes(policy[40 + 8 * i..48 + 8 * i].try_into().unwrap());
+        let elf = ElfInfo::new(original).unwrap();
+        let base = elf.get_base_va();
+        assert_eq!(base, word(1));
+        let locator = base + word(2);
+        assert_eq!(word(2), elf.get_va_size().next_multiple_of(4096) as u64);
+        assert_eq!(elf.entrypoint_va(), base + word(5));
+        let mut linked = Vec::new();
+        for (i, disp) in [4157231i32, 4156880, 4084576, 4084214]
+            .into_iter()
+            .enumerate()
+        {
+            let rva = word(5 + 2 * i);
+            let code = elf.profile_veneer(rva, word(6 + 2 * i)).unwrap();
+            let offset = (locator - u64::try_from(disp).unwrap() - 7 - (base + rva)) as usize;
+            assert_eq!(&code[offset..offset + 3], b"\x48\x8d\x3d");
+            assert_eq!(&code[offset + 3..offset + 7], &disp.to_le_bytes());
+            linked.push((rva as usize, code.to_vec()));
+        }
+        // AP1 stack, PAL exception-stack array and retired startup Halt stack from the matched link.
+        assert!(elf.profile_stack_fits(word(19) - base, word(20)));
+        assert_eq!(word(19) + word(20), word(21));
+        assert!(elf.profile_stack_fits(0x272340 - base, 0x180000));
+        assert!(elf.profile_stack_fits(0x23a000 - base, 4096));
+        let mut staged = vec![0; elf.get_va_size()];
+        elf.load_at(base, &mut staged).unwrap();
+        for (off, code) in linked {
+            assert_eq!(&staged[off..off + code.len()], code);
+        }
+    }
+
     fn set_entry(elf: &mut [u8], entry: u64) {
         elf[ENTRY_OFFSET..ENTRY_OFFSET + size_of::<u64>()].copy_from_slice(&entry.to_le_bytes());
     }
