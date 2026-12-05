@@ -30,6 +30,8 @@ pub(super) enum Privatization {
 
 pub(super) struct Image {
     #[cfg(test)]
+    pub(super) boot_plan: Option<super::pt_boot::Plan>,
+    #[cfg(test)]
     pub(super) runtime_slot: Option<RuntimeSlot>,
     #[cfg(test)]
     fixed: Option<crate::sandbox::snapshot::smp_file::FixedBinding>,
@@ -230,7 +232,8 @@ impl Image {
 
     #[cfg(test)]
     pub(super) fn bind_native_allocator(&mut self, slots: usize) -> Result<()> {
-        if self.fixed.is_some()
+        if self.boot_plan.is_some()
+            || self.fixed.is_some()
             || self.runtime_slot.is_some()
             || self.cpl0_syscall_entry.is_some()
             || self.snapshot_resume
@@ -486,6 +489,23 @@ impl Image {
         mode: Privatization,
         cpl0_syscalls: bool,
     ) -> Result<Self> {
+        Self::load_inner(
+            bytes,
+            config,
+            mode,
+            cpl0_syscalls,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    pub(super) fn load_inner(
+        bytes: Vec<u8>,
+        config: crate::sandbox::SandboxConfiguration,
+        mode: Privatization,
+        cpl0_syscalls: bool,
+        #[cfg(test)] profile: Option<(super::pt_boot::Inputs, [u8; 32], usize)>,
+    ) -> Result<Self> {
         use goblin::elf::header::{
             EI_CLASS, EI_DATA, ELFCLASS64, ELFDATA2LSB, EM_X86_64, ET_DYN, ET_EXEC,
         };
@@ -500,6 +520,13 @@ impl Image {
             ));
         }
         let elf_sha256 = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+        #[cfg(test)]
+        if profile
+            .as_ref()
+            .is_some_and(|(input, _, _)| input.elf != elf_sha256)
+        {
+            return Err(new_error!("profile original ELF digest mismatch"));
+        }
         let mut elf = ElfInfo::new(bytes)?;
         let count = config.get_num_vcpus();
         if !(2..=8).contains(&count) {
@@ -554,12 +581,45 @@ impl Image {
             })
             .ok_or_else(|| new_error!("SMP ELF entry is outside executable pages"))?;
         let entry = base + entry_offset as u64;
+        #[cfg(test)]
+        let mut veneer_hashes = Vec::new();
+        #[cfg(test)]
+        let boot_plan = profile
+            .map(|(input, pin, slots)| {
+                for stack in &input.stacks {
+                    if stack.span.base < 1 << 47
+                        && !stack
+                            .span
+                            .base
+                            .checked_sub(base)
+                            .is_some_and(|rva| elf.profile_stack_fits(rva, stack.span.bytes))
+                    {
+                        return Err(new_error!("profile stack exceeds writable ELF memory"));
+                    }
+                }
+                for v in &input.veneers {
+                    let expected = <sha2::Sha256 as sha2::Digest>::digest(
+                        elf.profile_veneer(v.base, v.bytes)?,
+                    );
+                    veneer_hashes.push((v.base as usize..(v.base + v.bytes) as usize, expected));
+                }
+                input
+                    .propose(&layout, &segments, entry, elf_sha256, slots)?
+                    .pin(&pin)
+            })
+            .transpose()?;
         let cpl0_syscall_entry = cpl0_syscalls
             .then(|| elf.smp_cpl0_syscall_entry(base))
             .transpose()?;
         let snapshot_resume = elf
             .guest_features()
             .is_some_and(|f| f.smp_snapshot_resume());
+        #[cfg(test)]
+        if boot_plan.is_some() && (snapshot_resume || cpl0_syscall_entry.is_some()) {
+            return Err(new_error!(
+                "profile admits only fresh native SMP without CPL0 syscalls"
+            ));
+        }
         let resume_symbols = elf.take_resume_symbols().and_then(|mut symbols| {
             for value in symbols
                 .entries
@@ -572,6 +632,16 @@ impl Image {
         });
         let mut staged = ExclusiveSharedMemory::new(len)?;
         elf.load_at(base, staged.as_mut_slice())?;
+        #[cfg(test)]
+        for (r, expected) in veneer_hashes {
+            if staged
+                .as_slice()
+                .get(r)
+                .is_none_or(|actual| <sha2::Sha256 as sha2::Digest>::digest(actual) != expected)
+            {
+                return Err(new_error!("profile relocation changed linked veneer bytes"));
+            }
+        }
         let sealed = match mode {
             Privatization::Eager => None,
             Privatization::HostCow => match ReadonlySharedMemory::sealed(staged.as_slice()) {
@@ -586,8 +656,17 @@ impl Image {
             Some((template, file)) => (template, Some(file)),
             None => (staged.freeze(len)?, None),
         };
+        #[cfg(test)]
+        let tables = if boot_plan.is_some() {
+            Box::default()
+        } else {
+            Self::build_tables(&layout, &segments, base)?
+        };
+        #[cfg(not(test))]
         let tables = Self::build_tables(&layout, &segments, base)?;
         Ok(Self {
+            #[cfg(test)]
+            boot_plan,
             #[cfg(test)]
             fixed: None,
             #[cfg(test)]
@@ -706,7 +785,20 @@ impl Image {
                 self.layout.get_pt_base_gpa(),
             ),
         ] {
+            #[cfg(test)]
+            if self.boot_plan.is_some()
+                && matches!(
+                    offset,
+                    SCRATCH_TOP_ALLOCATOR_OFFSET | SCRATCH_TOP_SNAPSHOT_PT_GPA_BASE_OFFSET
+                )
+            {
+                continue;
+            }
             scratch.copy_from_slice(&value.to_le_bytes(), size - offset as usize)?;
+        }
+        #[cfg(test)]
+        if self.boot_plan.is_some() {
+            return Ok(());
         }
         Ok(scratch.copy_from_slice(&self.tables, self.layout.get_pt_base_scratch_offset())?)
     }
@@ -746,6 +838,14 @@ impl Image {
         block: [u64; 8],
     ) -> Result<(kvm_bindings::kvm_regs, u64, u64)> {
         let [entry, resume, stack, gs, arg, ..] = block;
+        #[cfg(test)]
+        if let Some(p) = &self.boot_plan
+            && !p.accepts_ap(id, entry, resume, stack)
+        {
+            return Err(new_error!(
+                "AP start block differs from admitted boot tuple"
+            ));
+        }
         if id == 0
             || usize::from(id) >= self.layout.get_transport_arena().num_vcpus()
             || entry == 0
@@ -791,6 +891,15 @@ impl Image {
                 != hyperlight_common::layout::scratch_base_gpa(partition.scratch.mem_size())
         {
             return Err(new_error!("incompatible SMP partition for ELF image"));
+        }
+        #[cfg(test)]
+        if let Some(p) = &self.boot_plan {
+            if initrd.is_some() || self.runtime_slot.is_some() || reuse.is_some() {
+                return Err(new_error!(
+                    "profile accepts only fresh private backing without an archive"
+                ));
+            }
+            p.attach(&mut partition)?;
         }
         let writable = || self.segments.iter().filter(|(_, perms)| perms.writable);
         let backing = match (&self.baseline, reuse) {
@@ -841,6 +950,18 @@ impl Image {
                 memory_size: r.len() as u64,
                 userspace_addr: addr as u64,
             };
+            #[cfg(test)]
+            if let Some(p) = &self.boot_plan {
+                let planned = p.slot(i + 1);
+                if (
+                    slot.guest_phys_addr,
+                    slot.memory_size,
+                    slot.flags & KVM_MEM_READONLY != 0,
+                ) != (planned.gpa, planned.bytes, planned.readonly)
+                {
+                    return Err(new_error!("ELF backing differs from pinned profile slot"));
+                }
+            }
             // SAFETY: The VM drops before its owned backings, including after a registration error.
             unsafe { partition.vm.set_user_memory_region(slot) }
                 .map_err(|e| new_error!("map SMP image slot {}: {e}", slot.slot))?;
@@ -936,6 +1057,10 @@ impl Image {
         size: usize,
         roots: u32,
     ) -> Result<Self> {
+        #[cfg(test)]
+        if self.boot_plan.is_some() {
+            return Err(new_error!("profile does not admit checkpoint bytes"));
+        }
         let (layout, tables) = self.checkpoint_tables(size)?;
         Self::checked_table_len(&layout, tables.len(), roots)?;
         let source = self.template.as_slice();
@@ -965,6 +1090,8 @@ impl Image {
             (ReadonlySharedMemory::from_bytes(bytes, bytes.len())?, None)
         };
         Ok(Self {
+            #[cfg(test)]
+            boot_plan: None,
             #[cfg(test)]
             fixed: self.fixed,
             #[cfg(test)]
@@ -1081,6 +1208,10 @@ impl Partition {
         tables: Box<[u8]>,
         roots: u32,
     ) -> Result<Image> {
+        #[cfg(test)]
+        if image.boot_plan.is_some() {
+            return Err(new_error!("profile does not admit capture"));
+        }
         Image::checked_table_len(&layout, tables.len(), roots)?;
         let mut bytes = ExclusiveSharedMemory::new(image.template.mem_size())?;
         bytes.copy_from_slice(image.template.as_slice(), 0)?;
@@ -1106,6 +1237,8 @@ impl Partition {
             }
         };
         Ok(Image {
+            #[cfg(test)]
+            boot_plan: None,
             #[cfg(test)]
             fixed: image.fixed,
             #[cfg(test)]

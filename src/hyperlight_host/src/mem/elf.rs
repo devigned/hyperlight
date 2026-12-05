@@ -252,6 +252,51 @@ impl ElfInfo {
             .ok_or_else(invalid)
     }
 
+    #[cfg(test)]
+    pub(crate) fn profile_stack_fits(&self, rva: u64, bytes: u64) -> bool {
+        use goblin::elf64::program_header::{PF_R, PF_W};
+        self.phdrs.iter().any(|ph| {
+            ph.p_type == PT_LOAD
+                && ph.p_flags & (PF_R | PF_W | PF_X) == (PF_R | PF_W)
+                && rva
+                    .checked_sub(ph.p_vaddr - self.base_va)
+                    .and_then(|offset| offset.checked_add(bytes))
+                    .is_some_and(|end| bytes != 0 && end <= ph.p_memsz)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn profile_veneer(&self, rva: u64, bytes: u64) -> Result<&[u8]> {
+        use goblin::elf64::program_header::{PF_R, PF_W};
+        let invalid = || new_error!("profile veneer is not wholly in file-backed RX code");
+        let va = self.base_va.checked_add(rva).ok_or_else(invalid)?;
+        let end = va
+            .checked_add(bytes)
+            .filter(|_| bytes > 0)
+            .ok_or_else(invalid)?;
+        for ph in &self.phdrs {
+            if ph.p_type == PT_LOAD
+                && ph.p_flags & (PF_R | PF_W | PF_X) == (PF_R | PF_X)
+                && ph.p_vaddr <= va
+                && ph
+                    .p_vaddr
+                    .checked_add(ph.p_filesz)
+                    .is_some_and(|limit| end <= limit)
+            {
+                let offset = usize::try_from(
+                    ph.p_offset
+                        .checked_add(va - ph.p_vaddr)
+                        .ok_or_else(invalid)?,
+                )?;
+                return self
+                    .payload
+                    .get(offset..offset.checked_add(bytes.try_into()?).ok_or_else(invalid)?)
+                    .ok_or_else(invalid);
+            }
+        }
+        Err(invalid())
+    }
+
     /// Page ranges relative to the loaded image. SMP memslots cannot give
     /// two segments different permissions on the same physical page.
     #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
@@ -805,6 +850,37 @@ pub(crate) mod tests {
     fn set_program_header_flags(elf: &mut [u8], index: usize, flags: u32) {
         let offset = EHDR_SIZE + index * PHDR_SIZE + PH_FLAGS_OFFSET;
         elf[offset..offset + size_of::<u32>()].copy_from_slice(&flags.to_le_bytes());
+    }
+
+    #[test]
+    fn profile_entries_exclude_page_padding_but_stacks_allow_bss() {
+        use goblin::elf64::program_header::PF_W;
+
+        let mut bytes = build_test_elf(
+            &[
+                TestPh {
+                    p_offset: 0,
+                    p_vaddr: 0x1000,
+                    p_filesz: 64,
+                    p_memsz: 96,
+                },
+                TestPh {
+                    p_offset: 256,
+                    p_vaddr: 0x3000,
+                    p_filesz: 0,
+                    p_memsz: 512,
+                },
+            ],
+            256,
+        );
+        set_program_header_flags(&mut bytes, 1, PF_R | PF_W);
+        let elf = ElfInfo::new(bytes).unwrap();
+        assert_eq!(elf.profile_veneer(0, 4).unwrap(), b"\x7fELF");
+        assert!(elf.profile_veneer(63, 2).is_err());
+        assert!(elf.profile_veneer(0x2000, 1).is_err());
+        assert!(elf.profile_stack_fits(0x2000, 512));
+        assert!(!elf.profile_stack_fits(0x2001, 512));
+        assert!(!elf.profile_stack_fits(0, 64));
     }
 
     #[test]

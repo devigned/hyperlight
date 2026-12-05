@@ -132,6 +132,18 @@ impl Boot<'_> {
                     let _registered = super::Registered(cpu.target);
                     let (port, value) =
                         match cpu.fd.run().map_err(crate::HyperlightError::VmmSysError)? {
+                            #[cfg(test)]
+                            VcpuExit::IoOut(port, bytes)
+                                if port == OutBAction::Abort as u16
+                                    && self.image.boot_plan.is_some() =>
+                            {
+                                (
+                                    port,
+                                    u32::from_le_bytes(bytes.try_into().map_err(|_| {
+                                        new_error!("profile Abort requires a single dword")
+                                    })?),
+                                )
+                            }
                             VcpuExit::IoOut(port, bytes) => (port, port_value(port, bytes)?),
                             exit => return Err(new_error!("unexpected SMP exit: {exit:?}")),
                         };
@@ -139,6 +151,10 @@ impl Boot<'_> {
                     let io = unsafe { cpu.fd.get_kvm_run().__bindgen_anon_1.io };
                     if io.size != 4 || io.count != 1 {
                         return Err(new_error!("SMP port {port} requires a single dword"));
+                    }
+                    #[cfg(test)]
+                    if port == OutBAction::Abort as u16 {
+                        return Err(super::pt_boot::abort(id, value));
                     }
                     Ok((port, value))
                 })?
@@ -271,6 +287,11 @@ impl Boot<'_> {
                 current.rsp = ap.stack;
                 current.rdi = u64::from(cpu.id);
                 current.rsi = ap.argument;
+                #[cfg(test)]
+                if let Some(p) = &self.image.boot_plan {
+                    p.check_mode(&cpu.fd)?;
+                    current.rflags &= !(1 << 9);
+                }
                 cpu.fd
                     .set_regs(&current)
                     .map_err(|e| new_error!("set resume registers: {e}"))?;
@@ -334,7 +355,17 @@ impl Image {
             (bind_smp_queues(&self.layout, &host, token)?, None)
         };
         let (queues, h2g, control, mailbox) = queues;
-        let partition = Partition::new(kvm, count, control, scratch_base_gpa(size), cfg)?;
+        let gpa = scratch_base_gpa(size);
+        #[cfg(test)]
+        if let Some(p) = &self.boot_plan {
+            let s = p.slot(0);
+            if s.gpa != gpa || s.bytes != size as u64 || s.readonly {
+                return Err(new_error!(
+                    "scratch backing differs from pinned profile slot"
+                ));
+            }
+        }
+        let partition = Partition::new(kvm, count, control, gpa, cfg)?;
         #[cfg(test)]
         let start = Instant::now();
         let partition = self.attach(partition, reuse, initrd)?;
@@ -603,6 +634,8 @@ impl Machine {
         };
         let boot = &boot;
         let root = image.layout.get_pt_base_gpa();
+        #[cfg(test)]
+        let root = image.boot_plan.as_ref().map_or(root, |p| p.root());
         let mut cpus = std::mem::take(&mut self.cpus)
             .into_iter()
             .enumerate()
@@ -612,6 +645,13 @@ impl Machine {
             .split_first_mut()
             .ok_or_else(|| new_error!("missing BSP"))?;
         if let Some((rip, rsp)) = self.dispatch {
+            #[cfg(test)]
+            if let Some(p) = &image.boot_plan {
+                p.check_mode(&bsp.fd)?;
+                if (rip, rsp) != p.bsp(true) {
+                    return Err(new_error!("profile dispatch tuple mismatch"));
+                }
+            }
             bsp.fd
                 .set_regs(&kvm_regs {
                     rip,
@@ -621,12 +661,18 @@ impl Machine {
                 })
                 .map_err(|e| new_error!("set BSP dispatch registers: {e}"))?;
         } else {
+            let entry = (
+                image.entry,
+                SCRATCH_TOP_GVA as u64 + 1 - SCRATCH_TOP_EXN_STACK_OFFSET - 8,
+            );
+            #[cfg(test)]
+            let entry = image.boot_plan.as_ref().map_or(entry, |p| p.bsp(false));
             bsp.boot_long_mode(
                 kvm,
                 root,
                 kvm_regs {
-                    rip: image.entry,
-                    rsp: SCRATCH_TOP_GVA as u64 + 1 - SCRATCH_TOP_EXN_STACK_OFFSET - 8,
+                    rip: entry.0,
+                    rsp: entry.1,
                     rdi: rand::random(),
                     rsi: page_size::get() as u64,
                     rflags: 2,
@@ -635,6 +681,10 @@ impl Machine {
                 0,
                 image.cpl0_syscall_entry,
             )?;
+            #[cfg(test)]
+            if let Some(p) = &image.boot_plan {
+                p.check_mode(&bsp.fd)?;
+            }
             if image.snapshot_resume {
                 self.bsp_controls = Some(SmpSandbox::fresh_controls(&bsp.fd)?);
             }
@@ -654,6 +704,10 @@ impl Machine {
                         if let Some(block) = start {
                             let (regs, gs, resume) = image.ap_registers(id as u8, block)?;
                             cpu.boot_long_mode(kvm, root, regs, gs, image.cpl0_syscall_entry)?;
+                            #[cfg(test)]
+                            if let Some(p) = &image.boot_plan {
+                                p.check_mode(&cpu.fd)?;
+                            }
                             *ap = Some(Ap {
                                 reset_controls: image
                                     .snapshot_resume
@@ -745,6 +799,8 @@ pub(crate) struct SmpSandbox {
     registry: std::sync::Arc<FunctionRegistry>,
     #[cfg(test)]
     pub(super) wait_for_park: bool,
+    #[cfg(test)]
+    profile_attempted: bool,
     generation: u64,
     fresh: Option<(std::sync::Arc<Image>, SandboxConfiguration)>,
     machine: Option<Machine>,
@@ -1359,6 +1415,8 @@ impl SmpSandbox {
             registry: std::sync::Arc::new(registry),
             #[cfg(test)]
             wait_for_park: false,
+            #[cfg(test)]
+            profile_attempted: false,
             generation: 0,
             fresh: None,
             machine: None,
@@ -1370,8 +1428,73 @@ impl SmpSandbox {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)] // Invoked with the independently pinned paired link inputs.
+    pub(super) fn private_boot_profile(
+        bytes: Vec<u8>,
+        cfg: SandboxConfiguration,
+        registry: FunctionRegistry,
+        inputs: super::pt_boot::Inputs,
+        pin: [u8; 32],
+    ) -> Result<Self> {
+        let kvm = Kvm::new().map_err(|e| new_error!("open KVM: {e}"))?;
+        let supported = kvm
+            .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+            .map_err(|e| new_error!("read supported profile CPUID: {e}"))?;
+        if !supported.as_slice().iter().any(|e| {
+            e.function == 0x8000_0008 && (e.eax & 0xff) >= 36 && ((e.eax >> 8) & 0xff) >= 48
+        }) || !supported
+            .as_slice()
+            .iter()
+            .any(|e| e.function == 0x8000_0001 && e.edx & (1 << 20) != 0)
+        {
+            return Err(new_error!(
+                "profile requires 36 physical bits, four-level long mode and NX"
+            ));
+        }
+        let image = Image::load_inner(
+            bytes,
+            cfg,
+            Privatization::HostCow,
+            false,
+            Some((inputs, pin, kvm.get_nr_memslots())),
+        )?;
+        Ok(Self {
+            image: std::sync::Arc::new(image),
+            kvm,
+            cfg,
+            registry: std::sync::Arc::new(registry),
+            wait_for_park: false,
+            profile_attempted: false,
+            generation: 0,
+            machine: None,
+            fresh: None,
+            initrd: None,
+            interrupt: std::sync::Arc::new(Interrupt::new()),
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn bind_fixed_reference(&mut self) -> Result<()> {
         self.bind_fixed_fixture(None)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)] // Called by the paired early-fault case once its independent pin is available.
+    pub(super) fn witness_profile_early_fault(mut self, deadline: Instant) -> Result<()> {
+        if self.image.boot_plan.is_none() || self.profile_attempted {
+            return Err(new_error!("expected unstarted boot profile"));
+        }
+        match self.boot(deadline) {
+            Err(crate::HyperlightError::AnyhowError(e))
+                if e.downcast_ref::<super::pt_boot::Refusal>()
+                    .is_some_and(|r| r.cpu == 0 && r.reason == 0x48500003)
+                    && self.machine.is_none() =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+            Ok(_) => Err(new_error!("BSP boot succeeded in the early-fault case")),
+        }
     }
 
     #[cfg(test)]
@@ -1572,10 +1695,14 @@ impl SmpSandbox {
     /// A second sandbox sharing this one's image and baseline.
     #[cfg(test)]
     pub(super) fn sibling(&self) -> Result<Self> {
+        if self.image.boot_plan.is_some() {
+            return Err(new_error!("profile is private to one fresh boot"));
+        }
         Ok(Self {
             initrd: self.initrd.clone(),
             registry: self.registry.clone(),
             wait_for_park: self.wait_for_park,
+            profile_attempted: false,
             generation: 0,
             fresh: None,
             machine: None,
@@ -1641,6 +1768,10 @@ impl SmpSandbox {
 
     /// Begin a fresh instance. Calls never enter this path.
     pub(crate) fn boot(&mut self, deadline: Instant) -> Result<kvm_regs> {
+        #[cfg(test)]
+        if self.image.boot_plan.is_some() && std::mem::replace(&mut self.profile_attempted, true) {
+            return Err(new_error!("profile boot is single-use"));
+        }
         if let Some((image, cfg)) = self.fresh.take() {
             (self.image, self.cfg) = (image, cfg);
         }
@@ -1739,16 +1870,27 @@ impl SmpSandbox {
                     "native guest did not query both runtime RAM values at boot"
                 ));
             }
+            #[cfg(test)]
+            if let Some(p) = &self.image.boot_plan
+                && (regs.rax, regs.rsp) != p.bsp(true)
+            {
+                return Err(new_error!(
+                    "profile dispatch differs from admitted entry tuple"
+                ));
+            }
             if machine
                 .mailbox
                 .read::<u64>(self.image.layout.mbx_scratch_offset())?
                 != hyperlight_common::transport::MailboxValue::InitComplete.raw()
                 || !self.image.contains(regs.rax, false, true)
                 || !regs.rsp.is_multiple_of(16)
-                || regs
-                    .rsp
-                    .checked_sub(1)
-                    .is_none_or(|sp| !self.image.contains(sp, true, false))
+                || regs.rsp.checked_sub(1).is_none_or(|sp| {
+                    #[cfg(test)]
+                    if self.image.boot_plan.is_some() {
+                        return false;
+                    }
+                    !self.image.contains(sp, true, false)
+                })
             {
                 return Err(new_error!(
                     "SMP guest did not publish valid initialization state"
@@ -1814,6 +1956,10 @@ impl SmpSandbox {
     }
 
     pub(crate) fn check_guest_resume(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.image.boot_plan.is_some() {
+            return Err(new_error!("boot profile does not support snapshots"));
+        }
         if self.image.cpl0_syscall_entry.is_some() {
             return Err(new_error!(
                 "SMP checkpoints do not support CPL0 syscall entry"
@@ -1973,6 +2119,11 @@ impl SmpSandbox {
     /// Exercise guest queue re-entry without changing the VM, memory or CPU state.
     #[cfg(test)]
     pub(super) fn publish_test_generation(&mut self, generation: u64) -> Result<()> {
+        if self.image.boot_plan.is_some() {
+            return Err(new_error!(
+                "boot profile does not support generation re-entry"
+            ));
+        }
         use hyperlight_common::layout::SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET;
 
         use crate::mem::virtq::VirtqSnapshot;

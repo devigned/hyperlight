@@ -18,10 +18,14 @@ use crate::{Result, new_error};
 
 mod boot;
 mod image;
+#[cfg(test)]
+mod pt_boot;
 pub(crate) use boot::SmpSandbox;
 
 pub(super) struct Partition {
     vm: VmFd,
+    #[cfg(test)]
+    profile: Option<pt_boot::Backing>,
     #[cfg(test)]
     runtime: Option<crate::mem::shared_mem::GuestSharedMemory>,
     image: Option<image::Backing>,
@@ -184,6 +188,8 @@ impl Partition {
         Ok(Self {
             epoch,
             vm,
+            #[cfg(test)]
+            profile: None,
             #[cfg(test)]
             runtime: None,
             image: None,
