@@ -21,6 +21,9 @@ const ELF: &str = "350f8c0271f851dbf10ae52cefc200f7a33c498036486f7e7448f8403d84c
 const PROPOSED: &str = "1821df4f2a8b7a7db846b1a2ddbcdf4fb70ea98ae7cf2864c01f669ed22734b8";
 const POOLCYCLE_ELF: &str = "96bc74948504e444d37aa23af01740c746ac0b26225a9debc517659ec0ccf05d";
 const POOLCYCLE_PIN: &str = "1ee91f64fe1fe04d3b7425e151f9a1521219ea2931bcea13ab6253631bf35cab";
+const RESERVATION_ELF: &str = "876a483944399d352e5277c843d93922a9c312a98a7a14a32e07276c9be8bd07";
+const RESERVATION_BOOT: &str = "83adc354a7a01483063e66f769ad03ccb2cc9e9eea0512cd289cc249150b66f8";
+const RESERVATION_PIN: &str = "5785b5eea10a5d335ee8be9488fa5f92ad8b8c3e4c7a2276c56ba23f4c2d17d5";
 
 mod poolcycle;
 
@@ -121,25 +124,26 @@ fn poolcycle_proposal_preflight() {
     assert!(!p.accepts_ap(1, 0x15cfa, 0x15e54, 0x24e000));
 }
 
-#[test]
-#[ignore = "requires exact signed reservation ELF, no VM"]
-fn reservation_pair_preflight() {
-    use crate::mem::pt_graph::reservations::{BuddyLayout, Link};
-
-    let digest = |s: &str| -> [u8; 32] { hex::decode(s).unwrap().try_into().unwrap() };
-    let original = digest("876a483944399d352e5277c843d93922a9c312a98a7a14a32e07276c9be8bd07");
-    let boot = digest("83adc354a7a01483063e66f769ad03ccb2cc9e9eea0512cd289cc249150b66f8");
-    let outer = digest("5785b5eea10a5d335ee8be9488fa5f92ad8b8c3e4c7a2276c56ba23f4c2d17d5");
+fn reservation_inputs() -> (SandboxConfiguration, Inputs) {
     let (cfg, mut i) = inputs();
-    i.elf = original;
+    i.elf = hex::decode(RESERVATION_ELF).unwrap().try_into().unwrap();
     i.geometry.pool_bytes = 64 * 4096;
     i.veneers[2].base = 0x1251a;
     i.veneers[3].base = 0x12674;
     check_linked_stacks(&i.stacks).unwrap();
-    let bytes = elf();
+    (cfg, i)
+}
+
+fn check_reservation_pair(bytes: &[u8]) {
+    use crate::mem::pt_graph::reservations::{BuddyLayout, Link};
+
+    let (cfg, i) = reservation_inputs();
+    let original = i.elf;
+    let boot = hex::decode(RESERVATION_BOOT).unwrap().try_into().unwrap();
+    let outer = hex::decode(RESERVATION_PIN).unwrap().try_into().unwrap();
     assert_eq!(bytes.len(), 1_264_728);
     let image = Image::load_inner(
-        bytes.clone(),
+        bytes.to_vec(),
         cfg,
         Privatization::HostCow,
         false,
@@ -169,7 +173,7 @@ fn reservation_pair_preflight() {
         buddy,
         continuations: None,
     }
-    .admit(bytes, loaded, boot, outer)
+    .admit(bytes.to_vec(), loaded, boot, outer)
     .unwrap();
     assert!(!admitted.has_continuations());
     let p = image.boot_plan.as_ref().unwrap();
@@ -181,6 +185,12 @@ fn reservation_pair_preflight() {
     assert_ne!(root_entry & 1, 0);
     let pdpt = ((root_entry & 0x000f_ffff_ffff_f000) - p.root()) as usize;
     assert_eq!(&graph.template[pdpt + 64 * 8..pdpt + 66 * 8], &[0; 16]);
+}
+
+#[test]
+#[ignore = "requires exact signed reservation ELF, no VM"]
+fn reservation_pair_preflight() {
+    check_reservation_pair(&elf());
 }
 
 #[test]
@@ -254,12 +264,13 @@ fn applied_yield_consumes_only_the_matching_nonterminal_report() {
     assert!(events.take_drained().is_err());
 }
 
-fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
+fn run(cmd: &'static str, refusal: Option<u32>, expected_boot: &str) -> Result<()> {
     let lifecycle = cmd == "poolcycle";
+    let reservation = expected_boot == RESERVATION_BOOT;
     // Supplied by the verifier, not derived from the proposal or a guest echo.
     let approved =
         std::env::var("HL_PTBOOT_APPROVED_POLICY_SHA256").expect("independent launch pin required");
-    assert_eq!(approved, if lifecycle { POOLCYCLE_PIN } else { PROPOSED });
+    assert_eq!(approved, expected_boot);
     let pin = hex::decode(approved).unwrap().try_into().unwrap();
     let events = Arc::new(Mutex::new(Events::default()));
     let mut funcs = HostFunctions::empty();
@@ -314,12 +325,21 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
         s.pending.push(Event::Exit(status, len));
         Ok(0i32)
     })?;
-    let (cfg, inputs) = if lifecycle {
+    let bytes = elf();
+    let (cfg, inputs) = if reservation {
+        assert_eq!(
+            std::env::var("HL_RSV_APPROVED_POLICY_SHA256")
+                .expect("independent reservation pin required"),
+            RESERVATION_PIN
+        );
+        check_reservation_pair(&bytes);
+        reservation_inputs()
+    } else if lifecycle {
         poolcycle_inputs()
     } else {
         inputs()
     };
-    let mut vm = SmpSandbox::private_boot_profile(elf(), cfg, funcs.into_inner(), inputs, pin)?;
+    let mut vm = SmpSandbox::private_boot_profile(bytes, cfg, funcs.into_inner(), inputs, pin)?;
     let until = Instant::now() + Duration::from_secs(15);
     if let Some(reason) = refusal {
         vm.witness_profile_fault(until, reason)?;
@@ -368,6 +388,10 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
                         observe(&vm, "Yield", &s.stdout[..len], calls)?;
                     assert!(final_step.is_none(), "extra Yield after drained Step");
                     assert_eq!(s.stdout.len(), len, "output after Yield");
+                    if reservation {
+                        // Boot reports the first Yield before any Step.
+                        assert_eq!(matches!(output, poolcycle::Output::Drained(_)), calls == 3);
+                    }
                     if calls < 2 {
                         assert_eq!((ns, output), (0, poolcycle::Output::Waiting));
                     } else if let poolcycle::Output::Drained(n) = output {
@@ -408,23 +432,29 @@ fn run(cmd: &'static str, refusal: Option<u32>) -> Result<()> {
 #[test]
 #[ignore = "requires approved private KVM slot and independent policy pin"]
 fn native_stepwait() {
-    run("stepwait", None).unwrap();
+    run("stepwait", None, PROPOSED).unwrap();
 }
 
 #[test]
 #[ignore = "same-VM native workload only; requires approved KVM slot"]
 fn native_poolcycle() {
-    run("poolcycle", None).unwrap();
+    run("poolcycle", None, POOLCYCLE_PIN).unwrap();
+}
+
+#[test]
+#[ignore = "exact reservation pair without inspection; requires approved KVM slot"]
+fn native_reservation_no_inspection() {
+    run("poolcycle", None, RESERVATION_BOOT).unwrap();
 }
 
 #[test]
 #[ignore = "requires approved private KVM slot and independent policy pin"]
 fn early_ro() {
-    run("ptboot.test=early-ro", Some(0x48500003)).unwrap();
+    run("ptboot.test=early-ro", Some(0x48500003), PROPOSED).unwrap();
 }
 
 #[test]
 #[ignore = "requires approved private KVM slot and independent policy pin"]
 fn normal_ro() {
-    run("ptboot.test=normal-ro", Some(0x48500004)).unwrap();
+    run("ptboot.test=normal-ro", Some(0x48500004), PROPOSED).unwrap();
 }
