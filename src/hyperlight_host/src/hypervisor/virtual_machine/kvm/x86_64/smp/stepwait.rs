@@ -19,8 +19,8 @@ use crate::{HostFunctions, Result, new_error};
 
 const ELF: &str = "350f8c0271f851dbf10ae52cefc200f7a33c498036486f7e7448f8403d84cbad";
 const PROPOSED: &str = "1821df4f2a8b7a7db846b1a2ddbcdf4fb70ea98ae7cf2864c01f669ed22734b8";
-const POOLCYCLE_ELF: &str = "a051a1fdcf1d1c7a9718bfc73484d0f8afd93528be227cb87d19b1672b958a79";
-const POOLCYCLE_PIN: &str = "59f77ce87a2472a8af4d5f9b804041356715f1ede9222ed1aa3375ca125d692b";
+const POOLCYCLE_ELF: &str = "96bc74948504e444d37aa23af01740c746ac0b26225a9debc517659ec0ccf05d";
+const POOLCYCLE_PIN: &str = "1ee91f64fe1fe04d3b7425e151f9a1521219ea2931bcea13ab6253631bf35cab";
 
 mod poolcycle;
 

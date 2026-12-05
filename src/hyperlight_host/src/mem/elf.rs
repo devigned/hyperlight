@@ -858,7 +858,7 @@ pub(crate) mod tests {
     #[ignore = "requires signed native poolcycle ELF and pinned policy bytes, no VM"]
     fn poolcycle_link_preflight() {
         paired_link_preflight(
-            "59f77ce87a2472a8af4d5f9b804041356715f1ede9222ed1aa3375ca125d692b",
+            "1ee91f64fe1fe04d3b7425e151f9a1521219ea2931bcea13ab6253631bf35cab",
             [4161327, 4160976, 4088368, 4088006],
             0x273380,
             0x23b000,
