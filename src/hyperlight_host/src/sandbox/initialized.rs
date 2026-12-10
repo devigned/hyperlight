@@ -198,6 +198,18 @@ fn normalize_page_table_roots(roots: Vec<u64>, active_root: u64) -> Vec<u64> {
 }
 
 impl Sandbox {
+    /// Consume the complete owner. A mismatch or incomplete invocation produces no receipt.
+    #[cfg(all(feature = "private-smp-receipt", kvm, target_arch = "x86_64"))]
+    pub fn close_private_smp_receipt(
+        self,
+        admission: &crate::private_receipt::Admission,
+    ) -> Option<crate::private_receipt::Closed> {
+        let facts = match &self.backend {
+            Backend::Smp(cpu, _) if self.status.is_ready() => cpu.private_close(admission),
+            _ => None,
+        };
+        crate::private_receipt::after_drop(self, facts)
+    }
     /// Capture a Linux x86-64 KVM SMP checkpoint in a new OCI directory.
     /// The sandbox continues from the rebuilt state. Retain the returned
     /// manifest digest separately from the directory, in trusted storage.
@@ -1125,10 +1137,15 @@ impl Sandbox {
         func_name: &str,
         args: impl ParameterTuple,
     ) -> Result<Output> {
+        #[cfg(all(feature = "private-smp-receipt", kvm, target_arch = "x86_64"))]
+        let armed = match &mut self.backend {
+            Backend::Smp(cpu, _) => cpu.receipt_mut().is_some_and(|r| r.start_call()),
+            _ => false,
+        };
         self.check_ready()?;
         // Reset snapshot since we are mutating the sandbox state
         self.snapshot = None;
-        maybe_time_and_emit_guest_call(func_name, || {
+        let result = maybe_time_and_emit_guest_call(func_name, || {
             let ret = self.call_guest_function_by_name_no_reset(
                 func_name,
                 Output::TYPE,
@@ -1138,7 +1155,16 @@ impl Sandbox {
             // returned by from_value into a HyperlightError
             let ret = Output::from_value(ret?)?;
             Ok(ret)
-        })
+        });
+        #[cfg(all(feature = "private-smp-receipt", kvm, target_arch = "x86_64"))]
+        if armed
+            && result.is_ok()
+            && let Backend::Smp(cpu, _) = &mut self.backend
+            && let Some(r) = cpu.receipt_mut()
+        {
+            r.finish_call();
+        }
+        result
     }
 
     /// Maps a region of host memory into the sandbox address space.
@@ -1260,6 +1286,12 @@ impl Sandbox {
         ret_type: ReturnType,
         args: Vec<ParameterValue>,
     ) -> Result<ReturnValue> {
+        #[cfg(all(feature = "private-smp-receipt", kvm, target_arch = "x86_64"))]
+        if let Backend::Smp(cpu, _) = &mut self.backend
+            && let Some(r) = cpu.receipt_mut()
+        {
+            r.start_call();
+        }
         self.check_ready()?;
         // Reset snapshot since we are mutating the sandbox state
         self.snapshot = None;

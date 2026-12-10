@@ -332,12 +332,20 @@ impl Boot<'_> {
 impl Image {
     /// Boot one fresh private partition. All worker threads join before the
     /// scratch reservation or any writable ELF backing is released.
+    #[cfg_attr(
+        all(test, feature = "private-smp-receipt"),
+        expect(
+            clippy::too_many_arguments,
+            reason = "only tests also pass a fixed runtime backing"
+        )
+    )]
     fn prepare_with_scratch(
         &self,
         kvm: &Kvm,
         cfg: &SandboxConfiguration,
         reuse: Option<super::image::Backing>,
         initrd: Option<&Initrd>,
+        #[cfg(feature = "private-smp-receipt")] armed: bool,
         #[cfg(test)] runtime: Option<GuestSharedMemory>,
         initialize: impl FnOnce(&mut ExclusiveSharedMemory) -> Result<()>,
     ) -> Result<Machine> {
@@ -413,12 +421,31 @@ impl Image {
         };
         #[cfg(test)]
         RESET.set(RESET.get() + start.elapsed());
+        #[cfg(feature = "private-smp-receipt")]
+        let mut created = armed.then(crate::private_receipt::Created::default);
         let cpus = queues
             .into_iter()
             .enumerate()
-            .map(|(i, queue)| Ok((partition.cpu(i as u8)?.fd, queue, None)))
+            .map(|(i, queue)| {
+                let cpu = partition.cpu(i as u8)?;
+                #[cfg(feature = "private-smp-receipt")]
+                if let Some(created) = &mut created {
+                    created.record(cpu.id)?;
+                }
+                Ok((cpu.fd, queue, None))
+            })
             .collect::<Result<_>>()?;
         Ok(Machine {
+            #[cfg(feature = "private-smp-receipt")]
+            receipt: created
+                .map(|ids| {
+                    ids.commit(
+                        self.elf_sha256,
+                        self.elf_len,
+                        initrd.and_then(|i| i.mapped_len(partition.initrd.as_ref())),
+                    )
+                })
+                .transpose()?,
             #[cfg(test)]
             fixed_windows,
             cpus,
@@ -447,6 +474,8 @@ struct Ap {
 }
 
 struct Machine {
+    #[cfg(feature = "private-smp-receipt")]
+    receipt: Option<crate::private_receipt::Ledger>,
     #[cfg(test)]
     fixed_windows: Option<[HostSharedMemory; 2]>,
     // Close vCPU fds before releasing the VM and its memory slots.
@@ -647,6 +676,10 @@ impl Machine {
     ) -> Result<kvm_regs> {
         let partition = &mut self.partition;
         partition.epoch = std::sync::Arc::new(super::Epoch::new(partition.count, &self.host)?);
+        #[cfg(feature = "private-smp-receipt")]
+        if let Some(r) = &mut self.receipt {
+            r.begin();
+        }
         interrupt.activate(partition)?;
         let epoch = partition.epoch.clone();
         let mut online = 1u8;
@@ -822,6 +855,10 @@ impl Machine {
             result?
         });
         self.wakes = epoch.wait_idle();
+        #[cfg(feature = "private-smp-receipt")]
+        if let Some(r) = &mut self.receipt {
+            r.joined_idle();
+        }
         self.cpus = cpus
             .into_iter()
             .map(|(cpu, queue, ap)| (cpu.fd, queue, ap))
@@ -1277,6 +1314,8 @@ impl SmpSandbox {
             &self.cfg,
             None,
             self.initrd.as_ref(),
+            #[cfg(feature = "private-smp-receipt")]
+            false,
             #[cfg(test)]
             runtime,
             |scratch| {
@@ -1833,6 +1872,43 @@ impl SmpSandbox {
 
     /// Begin a fresh instance. Calls never enter this path.
     pub(crate) fn boot(&mut self, deadline: Instant) -> Result<kvm_regs> {
+        self.boot_inner(
+            deadline,
+            #[cfg(feature = "private-smp-receipt")]
+            false,
+        )
+    }
+
+    #[cfg(feature = "private-smp-receipt")]
+    pub(crate) fn boot_private(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<crate::private_receipt::Admission> {
+        self.boot_inner(deadline, true)?;
+        self.machine
+            .as_ref()
+            .and_then(|m| m.receipt.as_ref()?.admission())
+            .ok_or_else(|| new_error!("private boot evidence incomplete"))
+    }
+
+    #[cfg(feature = "private-smp-receipt")]
+    pub(crate) fn private_close(
+        &self,
+        boot: &crate::private_receipt::Admission,
+    ) -> Option<crate::private_receipt::Closed> {
+        self.machine.as_ref()?.receipt.as_ref()?.close(boot)
+    }
+
+    #[cfg(feature = "private-smp-receipt")]
+    pub(crate) fn receipt_mut(&mut self) -> Option<&mut crate::private_receipt::Ledger> {
+        self.machine.as_mut()?.receipt.as_mut()
+    }
+
+    fn boot_inner(
+        &mut self,
+        deadline: Instant,
+        #[cfg(feature = "private-smp-receipt")] armed: bool,
+    ) -> Result<kvm_regs> {
         #[cfg(test)]
         if self.image.boot_plan.is_some() && std::mem::replace(&mut self.profile_attempted, true) {
             return Err(new_error!("profile boot is single-use"));
@@ -1853,6 +1929,8 @@ impl SmpSandbox {
                 &self.cfg,
                 reuse,
                 self.initrd.as_ref(),
+                #[cfg(feature = "private-smp-receipt")]
+                armed,
                 #[cfg(test)]
                 self.image
                     .runtime_slot
@@ -2209,6 +2287,8 @@ impl SmpSandbox {
         self.check_guest_resume()?;
         let Machine {
             fixed_windows,
+            #[cfg(feature = "private-smp-receipt")]
+                receipt: _,
             mut partition,
             host,
             cpus,
@@ -2237,6 +2317,8 @@ impl SmpSandbox {
         partition.scratch = control;
         self.machine = Some(Machine {
             fixed_windows: None,
+            #[cfg(feature = "private-smp-receipt")]
+            receipt: None,
             cpus: cpus
                 .into_iter()
                 .zip(queues)

@@ -350,6 +350,17 @@ impl ElfInfo {
         Ok(segments)
     }
 
+    #[cfg(any(
+        all(kvm, target_arch = "x86_64"),
+        all(test, feature = "private-smp-receipt")
+    ))]
+    pub(crate) fn original_identity(bytes: &[u8]) -> ([u8; 32], u64) {
+        (
+            <sha2::Sha256 as sha2::Digest>::digest(bytes).into(),
+            bytes.len() as u64,
+        )
+    }
+
     pub(crate) fn new(bytes: impl Into<Vec<u8>>) -> Result<Self> {
         let bytes = bytes.into();
         let mut elf = Elf::parse(&bytes)?;

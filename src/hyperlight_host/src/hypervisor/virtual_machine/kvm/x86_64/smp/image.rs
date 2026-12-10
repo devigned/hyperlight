@@ -28,6 +28,37 @@ pub(super) enum Privatization {
     HostCow,
 }
 
+#[cfg(all(test, feature = "private-smp-receipt"))]
+#[test]
+fn private_receipt_image_and_archive_preserve_raw_identity() {
+    let mut cfg = crate::sandbox::SandboxConfiguration::default();
+    cfg.set_num_vcpus(2).unwrap();
+    let image = Image::load(
+        crate::private_receipt::tests::inert_elf(),
+        cfg,
+        Privatization::Eager,
+        false,
+    )
+    .unwrap();
+    assert_eq!(image.elf_len, 4368);
+    assert_eq!(
+        hex::encode(image.elf_sha256),
+        "07bfd7ba3374a642e76e5f4040433d3c6d2897b36f03c92101ab00e8a0416ca1"
+    );
+    let seal = || {
+        image
+            .seal_initrd(crate::mem::layout::KVM_SMP_INITRD_GPA, b"raw".to_vec(), 32)
+            .unwrap()
+    };
+    let archive = seal();
+    let backing = archive.memory.clone();
+    assert_eq!(archive.mapped_len(Some(&backing)), Some(3));
+    assert_eq!(archive.mapped_len(Some(&seal().memory)), None);
+    assert_eq!(archive.mapped_len(None), None);
+    assert_eq!(&backing.as_slice()[..4], b"raw\0");
+    assert_eq!(backing.mem_size(), PAGE_SIZE);
+}
+
 pub(super) struct Image {
     #[cfg(test)]
     pub(super) boot_plan: Option<super::pt_boot::Plan>,
@@ -36,6 +67,8 @@ pub(super) struct Image {
     #[cfg(test)]
     fixed: Option<crate::sandbox::snapshot::smp_file::FixedBinding>,
     pub(super) elf_sha256: [u8; 32],
+    #[cfg(feature = "private-smp-receipt")]
+    pub(super) elf_len: u64,
     roots: u32,
     template: ReadonlySharedMemory,
     /// Sealed baseline behind `template` under [`Privatization::HostCow`].
@@ -53,9 +86,20 @@ pub(super) struct Image {
 #[derive(Clone)]
 pub(super) struct Initrd {
     gpa: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "private-smp-receipt"))]
     raw_len: usize,
     memory: ReadonlySharedMemory,
+}
+
+#[cfg(feature = "private-smp-receipt")]
+impl Initrd {
+    pub(super) fn mapped_len(&self, backing: Option<&ReadonlySharedMemory>) -> Option<u64> {
+        // attach() returns this partition only after registering its sealed slot read-only.
+        let mapped = backing?;
+        (mapped.base_addr() == self.memory.base_addr()
+            && mapped.mem_size() == self.memory.mem_size())
+        .then_some(self.raw_len as u64)
+    }
 }
 
 #[cfg(test)]
@@ -138,12 +182,12 @@ impl Image {
                 "no KVM memory slot available for the SMP initrd"
             ));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "private-smp-receipt"))]
         let raw_len = bytes.len();
         bytes.resize(len, 0);
         Ok(Initrd {
             gpa,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "private-smp-receipt"))]
             raw_len,
             memory: ReadonlySharedMemory::sealed(&bytes)?.0,
         })
@@ -519,7 +563,7 @@ impl Image {
                 "SMP boot requires a little-endian x86-64 ELF executable"
             ));
         }
-        let elf_sha256 = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+        let (elf_sha256, _elf_len) = ElfInfo::original_identity(&bytes);
         #[cfg(test)]
         if profile
             .as_ref()
@@ -672,6 +716,8 @@ impl Image {
             #[cfg(test)]
             runtime_slot: None,
             elf_sha256,
+            #[cfg(feature = "private-smp-receipt")]
+            elf_len: _elf_len,
             roots: 1,
             template,
             baseline,
@@ -1097,6 +1143,8 @@ impl Image {
             #[cfg(test)]
             runtime_slot: self.runtime_slot,
             elf_sha256: self.elf_sha256,
+            #[cfg(feature = "private-smp-receipt")]
+            elf_len: self.elf_len,
             roots,
             template,
             baseline,
@@ -1305,6 +1353,8 @@ impl Partition {
             #[cfg(test)]
             runtime_slot: image.runtime_slot,
             elf_sha256: image.elf_sha256,
+            #[cfg(feature = "private-smp-receipt")]
+            elf_len: image.elf_len,
             roots,
             template,
             baseline,

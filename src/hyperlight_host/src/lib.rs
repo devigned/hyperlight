@@ -75,6 +75,12 @@ pub mod hypervisor;
 pub mod mem;
 /// Metric definitions and helpers
 pub mod metrics;
+#[cfg(all(
+    feature = "private-smp-receipt",
+    any(test, all(kvm, target_arch = "x86_64"))
+))]
+#[doc(hidden)]
+pub mod private_receipt;
 /// The main sandbox implementations. Do not use this module directly in code
 /// outside this file. Types from this module needed for public consumption are
 /// re-exported below.

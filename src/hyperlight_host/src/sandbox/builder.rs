@@ -212,6 +212,30 @@ impl SandboxBuilder {
         self.build_smp_boot(timeout, initrd, true)
     }
 
+    /// Boot a two-vCPU in-memory CPL0 ELF with a read-only archive for the private pilot.
+    #[cfg(all(feature = "private-smp-receipt", kvm, target_arch = "x86_64"))]
+    pub fn build_private_smp_receipt(
+        self,
+        timeout: std::time::Duration,
+        initrd: (u64, Vec<u8>),
+    ) -> Result<(Sandbox, crate::private_receipt::Admission)> {
+        if self.cfg.get_num_vcpus() != 2
+            || timeout.is_zero()
+            || !matches!(self.source, Source::GuestBinary(GuestBinary::Buffer(_)))
+        {
+            return Err(crate::new_error!(
+                "private receipt requires a fresh two-vCPU buffer boot and positive timeout"
+            ));
+        }
+        let config = self.cfg;
+        let mut cpu = self.prepare_smp_reference(Some(initrd), true)?;
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| crate::new_error!("SMP boot deadline overflows"))?;
+        let boot = cpu.boot_private(deadline)?;
+        Ok((Sandbox::from_smp(cpu, config, timeout), boot))
+    }
+
     #[cfg(all(kvm, target_arch = "x86_64"))]
     fn build_smp_boot(
         self,

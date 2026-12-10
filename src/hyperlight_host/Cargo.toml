@@ -127,6 +127,7 @@ bindgen = { version = "0.73", features = ["prettyplease"] }
 cc = "1.2"
 
 [features]
+private-smp-receipt = ["kvm"]
 default = ["kvm", "mshv3", "hvf", "build-metadata"]
 function_call_metrics = []
 # Dumps the VM state to a file on unexpected errors or crashes. The path of the file will be printed on stdout and logged.
