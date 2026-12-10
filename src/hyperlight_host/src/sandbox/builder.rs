@@ -212,19 +212,19 @@ impl SandboxBuilder {
         self.build_smp_boot(timeout, initrd, true)
     }
 
-    /// Boot a two-vCPU in-memory CPL0 ELF with a read-only archive for the private pilot.
+    /// Boot a 2, 4 or 8-vCPU in-memory CPL0 ELF with a read-only archive for the private pilot.
     #[cfg(all(feature = "private-smp-receipt", kvm, target_arch = "x86_64"))]
     pub fn build_private_smp_receipt(
         self,
         timeout: std::time::Duration,
         initrd: (u64, Vec<u8>),
     ) -> Result<(Sandbox, crate::private_receipt::Admission)> {
-        if self.cfg.get_num_vcpus() != 2
+        if !matches!(self.cfg.get_num_vcpus(), 2 | 4 | 8)
             || timeout.is_zero()
             || !matches!(self.source, Source::GuestBinary(GuestBinary::Buffer(_)))
         {
             return Err(crate::new_error!(
-                "private receipt requires a fresh two-vCPU buffer boot and positive timeout"
+                "private receipt requires a fresh 2, 4 or 8-vCPU buffer boot and positive timeout"
             ));
         }
         let config = self.cfg;

@@ -422,7 +422,13 @@ impl Image {
         #[cfg(test)]
         RESET.set(RESET.get() + start.elapsed());
         #[cfg(feature = "private-smp-receipt")]
-        let mut created = armed.then(crate::private_receipt::Created::default);
+        let mut created = armed
+            .then(|| {
+                crate::private_receipt::Created::new(
+                    u8::try_from(count).map_err(|_| new_error!("unsupported private KVM count"))?,
+                )
+            })
+            .transpose()?;
         let cpus = queues
             .into_iter()
             .enumerate()

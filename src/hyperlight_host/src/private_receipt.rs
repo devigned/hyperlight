@@ -49,15 +49,44 @@ impl Closed {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Created(u8);
+pub(crate) struct Created {
+    count: u8,
+    ids: u8,
+}
 
 impl Created {
+    pub(crate) fn new(count: u8) -> crate::Result<Self> {
+        if !matches!(count, 2 | 4 | 8) {
+            return Err(crate::new_error!(
+                "private receipt supports only 2, 4 or 8 vCPUs"
+            ));
+        }
+        Ok(Self { count, ids: 0 })
+    }
+
+    fn bit(id: u8) -> crate::Result<u8> {
+        1u8.checked_shl(u32::from(id))
+            .ok_or_else(|| crate::new_error!("unexpected private KVM vCPU ID"))
+    }
+
+    fn expected_mask(count: u8) -> crate::Result<u8> {
+        if count == 8 {
+            return Ok(u8::MAX);
+        }
+        1u8.checked_shl(u32::from(count))
+            .map(|mask| mask - 1)
+            .ok_or_else(|| crate::new_error!("unsupported private KVM vCPU count"))
+    }
+
     pub(crate) fn record(&mut self, id: u8) -> crate::Result<()> {
-        if id > 1 || self.0 & (1 << id) != 0 {
+        if id >= self.count {
             return Err(crate::new_error!("unexpected private KVM vCPU ID"));
         }
-        self.0 |= 1 << id;
+        let bit = Self::bit(id)?;
+        if self.ids & bit != 0 {
+            return Err(crate::new_error!("unexpected private KVM vCPU ID"));
+        }
+        self.ids |= bit;
         Ok(())
     }
 
@@ -70,7 +99,7 @@ impl Created {
         let archive_len = mapped_len
             .filter(|&n| n != 0)
             .ok_or_else(|| crate::new_error!("missing private read-only archive"))?;
-        if self.0 != 3 || elf_len == 0 {
+        if self.ids != Self::expected_mask(self.count)? || elf_len == 0 {
             return Err(crate::new_error!("incomplete private admission"));
         }
         Ok(Ledger {
@@ -79,7 +108,7 @@ impl Created {
                 elf,
                 elf_len,
                 archive_len,
-                ids: self.0,
+                ids: self.ids,
             },
             begun: 0,
             joined: 0,
@@ -201,7 +230,11 @@ pub(crate) mod tests {
     }
 
     fn topology(ids: &[u8], mapped: Option<u64>) -> crate::Result<Ledger> {
-        let mut created = Created::default();
+        topology_for_count(2, ids, mapped)
+    }
+
+    fn topology_for_count(count: u8, ids: &[u8], mapped: Option<u64>) -> crate::Result<Ledger> {
+        let mut created = Created::new(count)?;
         for &id in ids {
             created.record(id)?;
         }
@@ -236,6 +269,35 @@ pub(crate) mod tests {
             ),
             (3, [42; 32], 123, 19)
         );
+    }
+
+    #[test]
+    fn topology_accepts_complete_exact_sets_for_supported_counts() {
+        for (count, ids, expected_mask) in [
+            (2, &[0, 1][..], 0b0000_0011),
+            (4, &[0, 1, 2, 3], 0b0000_1111),
+            (8, &[0, 1, 2, 3, 4, 5, 6, 7], 0b1111_1111),
+        ] {
+            let mut ledger = topology_for_count(count, ids, Some(19)).unwrap();
+            ledger.begin();
+            ledger.joined_idle();
+            assert_eq!(ledger.admission().unwrap().vcpu_mask(), expected_mask);
+        }
+    }
+
+    #[test]
+    fn topology_rejects_holes_duplicates_range_and_overflow() {
+        assert!(topology_for_count(4, &[0, 1, 3], Some(19)).is_err());
+        assert!(topology_for_count(8, &[0, 1, 2, 3, 4, 5, 6], Some(19)).is_err());
+        assert!(topology_for_count(8, &[0, 1, 2, 3, 4, 5, 6, 8], Some(19)).is_err());
+        assert!(topology_for_count(8, &[0, 1, 2, 3, 4, 5, 6, 6], Some(19)).is_err());
+    }
+
+    #[test]
+    fn topology_rejects_unsupported_counts() {
+        for count in [0, 1, 3, 5, 6, 7, 9] {
+            assert!(topology_for_count(count, &[0, 1], Some(19)).is_err());
+        }
     }
 
     #[test]
