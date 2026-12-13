@@ -178,6 +178,108 @@ fn normalize_page_table_roots(roots: Vec<u64>, active_root: u64) -> Vec<u64> {
 }
 
 impl Sandbox {
+    /// Approve a verified guest ELF SHA-256 profile for 1-to-1 stopped-machine
+    /// live moves (including `CPL0` syscall guests).
+    pub fn approve_stopped_move_profile(
+        &mut self,
+        profile: Option<super::snapshot::StoppedMoveGuestProfile>,
+    ) -> Result<()> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        if let Backend::Smp(cpu, _) = &mut self.backend {
+            cpu.set_approved_stopped_move_profile(profile);
+            return Ok(());
+        }
+        let _ = profile;
+        Err(HyperlightError::NotSupported {
+            reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+        })
+    }
+
+    /// Register a predicate reporting whether external `hostfs`/`hostnet` handles
+    /// and host timers are empty (`true` = zero open handles/timers).
+    pub fn set_external_resources_quiesced_guard(
+        &mut self,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<()> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        if let Backend::Smp(cpu, _) = &mut self.backend {
+            cpu.set_external_resources_clean_guard(guard);
+            return Ok(());
+        }
+        let _ = guard;
+        Err(HyperlightError::NotSupported {
+            reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+        })
+    }
+
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    fn with_smp_move<T>(
+        &mut self,
+        require_ready: bool,
+        op: impl FnOnce(&mut crate::hypervisor::virtual_machine::kvm::SmpSandbox) -> Result<T>,
+    ) -> Result<T> {
+        if let Backend::Smp(cpu, _) = &mut self.backend {
+            if require_ready && !self.status.is_ready() {
+                return Err(HyperlightError::UnrecoverableSandbox);
+            }
+            self.status = SandboxStatus::Unrecoverable;
+            let result = op(cpu);
+            if !matches!(result, Err(HyperlightError::ExecutionCanceledByHost())) && cpu.ready() {
+                self.status = SandboxStatus::Ready;
+            }
+            return result;
+        }
+        Err(HyperlightError::NotSupported {
+            reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+        })
+    }
+
+    /// Capture a linear, single-use 1-to-1 [`PausedMachine`](super::snapshot::PausedMachine)
+    /// and revoke this source VM instance without bumping `snapshot_generation`.
+    pub fn pause_kvm_smp(&mut self) -> Result<super::snapshot::PausedMachine> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        {
+            self.with_smp_move(true, |cpu| cpu.pause_to_token())
+        }
+        #[cfg(not(all(kvm, target_arch = "x86_64")))]
+        {
+            Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            })
+        }
+    }
+
+    /// Consume a linear [`PausedMachine`](super::snapshot::PausedMachine) into this
+    /// sandbox, preserving its persistent [`InterruptHandle`] and `snapshot_generation`.
+    pub fn resume_paused_kvm_smp(&mut self, paused: super::snapshot::PausedMachine) -> Result<()> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        {
+            self.with_smp_move(false, move |cpu| cpu.resume_from_token(paused))
+        }
+        #[cfg(not(all(kvm, target_arch = "x86_64")))]
+        {
+            let _ = paused;
+            Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            })
+        }
+    }
+
+    /// Atomically move this stopped x86-64 KVM SMP sandbox to an independent KVM VM
+    /// under its persistent [`InterruptHandle`] without bumping `snapshot_generation`.
+    pub fn move_kvm_smp(&mut self) -> Result<()> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        {
+            self.with_smp_move(true, |cpu| cpu.live_move())
+        }
+        #[cfg(not(all(kvm, target_arch = "x86_64")))]
+        {
+            Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            })
+        }
+    }
+
     #[cfg(all(kvm, target_arch = "x86_64"))]
     pub(crate) fn from_smp(
         cpu: crate::hypervisor::virtual_machine::kvm::SmpSandbox,

@@ -5,6 +5,7 @@ mod compact;
 mod file;
 mod file_tests;
 pub(crate) mod memory;
+pub(crate) mod paused;
 mod tripwires;
 
 use std::cell::{Cell, RefCell};
@@ -22,6 +23,9 @@ use hyperlight_common::layout::{
 use hyperlight_common::vmem;
 use hyperlight_common::vmem::{
     BasicMapping, CowMapping, Mapping, MappingKind, PAGE_SIZE, SpaceAwareMapping, SpaceId, TableOps,
+};
+pub use paused::{
+    FrozenContinuation, MT_PAUSED_MACHINE_CONFIG_V1, PausedMachine, StoppedMoveGuestProfile,
 };
 use tracing::{Span, instrument};
 

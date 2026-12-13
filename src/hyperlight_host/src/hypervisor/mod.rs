@@ -26,7 +26,7 @@ pub(crate) mod crashdump;
 pub(crate) mod hyperlight_vm;
 
 #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
-#[cfg_attr(any(loom, not(test)), allow(dead_code))]
+#[cfg_attr(loom, allow(dead_code))]
 pub(crate) mod epoch;
 
 use std::fmt::Debug;
