@@ -525,7 +525,7 @@ fn snapshot_mapping_kind(kind: MappingKind) -> Option<MappingKind> {
     }
 }
 
-fn map_specials(pt_buf: &GuestPageTableBuffer, scratch_size: usize) {
+pub(crate) fn map_specials(pt_buf: &GuestPageTableBuffer, scratch_size: usize) {
     if let Some((phys_base, virt_base)) = io_page() {
         // Map the IO page
         let mapping = Mapping {

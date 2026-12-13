@@ -1563,7 +1563,7 @@ impl HostSharedMemory {
     }
 
     /// Authorize VM entry on the mapping reserved by this window.
-    #[cfg(test)]
+    #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
     pub(crate) fn with_partition_run<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
         let window = self
             .window
@@ -2253,6 +2253,117 @@ impl SharedMemory for ReadonlySharedMemory {
 impl<S: SharedMemory> PartialEq<S> for ReadonlySharedMemory {
     fn eq(&self, other: &S) -> bool {
         self.raw_ptr() == other.raw_ptr()
+    }
+}
+
+#[cfg(all(kvm, target_arch = "x86_64"))]
+impl ReadonlySharedMemory {
+    /// Store `contents` in a sealed memfd and map it read-only. The seals
+    /// forbid writes, resizing and further sealing, so every private view
+    /// of the returned file faults in exactly these bytes.
+    pub(crate) fn sealed(contents: &[u8]) -> crate::Result<(Self, std::fs::File)> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::FileExt;
+
+        let page = page_size::get();
+        let len = contents.len();
+        if len == 0 || !len.is_multiple_of(page) {
+            return Err(SharedMemoryError::MemoryRequest(len, 0, usize::MAX, page).into());
+        }
+        // SAFETY: The name is NUL-terminated and the flags are valid.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"hyperlight-baseline".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error().into());
+        }
+        // SAFETY: memfd_create returned a fresh descriptor that nothing else owns.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        file.set_len(len as u64)?;
+        // Zero pages stay holes and read back as zero.
+        for (i, chunk) in contents.chunks(page).enumerate() {
+            if chunk.iter().any(|b| *b != 0) {
+                file.write_all_at(chunk, (i * page) as u64)?;
+            }
+        }
+        let seals =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        // SAFETY: The descriptor is a live memfd created with sealing allowed.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+            return Err(Error::last_os_error().into());
+        }
+        // Hosts may add seals such as F_SEAL_EXEC.
+        // SAFETY: The descriptor is a live memfd.
+        let got = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+        if got < 0 {
+            return Err(Error::last_os_error().into());
+        }
+        if got & seals != seals {
+            return Err(Error::other("memfd lacks required seals").into());
+        }
+        // Read-only even when mshv3 is compiled in. Siblings share this mapping.
+        let memory = Self {
+            region: map_file_range(&file, 0, len, libc::PROT_READ)?,
+            guest_mapped_size: len,
+        };
+        sync_instr_cache(&memory, len)?;
+        Ok((memory, file))
+    }
+}
+
+/// Writable copy-on-write view of a file range. The first write to a page
+/// gives this view a private copy. The file never changes.
+#[cfg(all(kvm, target_arch = "x86_64"))]
+#[derive(Debug)]
+pub(crate) struct PrivateFileView(Arc<HostMapping>);
+
+// SAFETY: The view lends no references to its bytes. Only its addresses
+// leave it, and dereferencing them requires `unsafe` code that upholds
+// its own synchronization.
+#[cfg(all(kvm, target_arch = "x86_64"))]
+unsafe impl Send for PrivateFileView {}
+
+#[cfg(all(kvm, target_arch = "x86_64"))]
+impl PrivateFileView {
+    pub(crate) fn new(file: &std::fs::File, offset: usize, len: usize) -> Result<Self> {
+        let page = page_size::get();
+        if len == 0 || !len.is_multiple_of(page) || !offset.is_multiple_of(page) {
+            return Err(SharedMemoryError::MemoryRequest(len, 0, usize::MAX, page));
+        }
+        Ok(Self(map_file_range(
+            file,
+            offset,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+        )?))
+    }
+
+    pub(crate) fn base_addr(&self) -> usize {
+        self.0.ptr() as usize + page_size::get()
+    }
+
+    pub(crate) fn mem_size(&self) -> usize {
+        self.0.size() - 2 * page_size::get()
+    }
+
+    /// Drop private pages so the next access faults in file bytes.
+    /// KVM MMU notifiers zap stage-2 entries for the dropped pages.
+    pub(crate) fn discard(&mut self) -> Result<()> {
+        // SAFETY: The range is this view's own private file mapping.
+        let ret = unsafe {
+            libc::madvise(
+                self.base_addr() as *mut c_void,
+                self.mem_size(),
+                libc::MADV_DONTNEED,
+            )
+        };
+        if ret != 0 {
+            return Err(SharedMemoryError::MadviseFailed(Error::last_os_error()));
+        }
+        Ok(())
     }
 }
 
