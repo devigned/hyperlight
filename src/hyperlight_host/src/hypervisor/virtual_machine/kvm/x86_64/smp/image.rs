@@ -707,6 +707,7 @@ impl Partition {
 
     pub(super) fn into_backing(self) -> Option<Backing> {
         let Self { vm, image, .. } = self;
+        debug_assert_eq!(std::sync::Arc::strong_count(&vm), 1);
         drop(vm);
         image
     }

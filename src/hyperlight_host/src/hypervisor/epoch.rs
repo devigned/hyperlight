@@ -39,6 +39,11 @@ mod sync {
             Self(parking_lot::Condvar::new())
         }
 
+        #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+        pub(super) fn notify_one(&self) {
+            self.0.notify_one();
+        }
+
         pub(super) fn notify_all(&self) {
             self.0.notify_all();
         }
@@ -66,6 +71,20 @@ mod sync {
         ) -> bool {
             self.0.wait_until(guard, deadline).timed_out()
         }
+    }
+
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    pub(super) type JoinHandle<T> = std::thread::JoinHandle<T>;
+
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    pub(super) fn spawn_worker(
+        name: &str,
+        f: impl FnOnce() + Send + 'static,
+    ) -> crate::Result<JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(f)
+            .map_err(|e| crate::new_error!("spawn SMP worker {name}: {e}"))
     }
 }
 
@@ -114,6 +133,10 @@ mod sync {
             Self(loom::sync::Condvar::new())
         }
 
+        pub(super) fn notify_one(&self) {
+            self.0.notify_one();
+        }
+
         pub(super) fn notify_all(&self) {
             self.0.notify_all();
         }
@@ -149,6 +172,16 @@ mod sync {
             false
         }
     }
+
+    pub(super) type JoinHandle<T> = loom::thread::JoinHandle<T>;
+
+    pub(super) fn spawn_worker(
+        name: &str,
+        f: impl FnOnce() + Send + 'static,
+    ) -> crate::Result<JoinHandle<()>> {
+        let _ = name;
+        Ok(loom::thread::spawn(f))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,9 +208,18 @@ pub(crate) struct StoppedCpu {
     pub(crate) used_completion_permit: bool,
 }
 
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+pub(crate) enum IpiPrep {
+    Coalesced(Option<Worker<'static, ()>>),
+    Send { pre_gen: Option<u64> },
+}
+
+const MAX_EPOCH_VCPUS: usize = 8;
+
 struct State {
     #[cfg(test)]
     indefinitely_parked: u8,
+    count: u8,
     closed: bool,
     finishing: bool,
     killed: bool,
@@ -186,16 +228,23 @@ struct State {
     all_settled: bool,
     finished_frozen: bool,
     admitted_mask: u8,
+    dormant_mask: u8,
     completion_issued: u8,
     stopped_mask: u8,
     wakes: u8,
     copies: usize,
-    workers: Box<[Phase]>,
+    workers: [Phase; MAX_EPOCH_VCPUS],
+    run_gen: [u64; MAX_EPOCH_VCPUS],
+    latched_irr: [[u64; 4]; MAX_EPOCH_VCPUS],
 }
 
 impl State {
+    fn workers(&self) -> &[Phase] {
+        &self.workers[..usize::from(self.count)]
+    }
+
     fn running(&self) -> u8 {
-        self.workers
+        self.workers()
             .iter()
             .enumerate()
             .fold(0, |mask, (id, phase)| {
@@ -210,7 +259,7 @@ impl State {
     fn all_admitted_at_effects_settled(&self) -> bool {
         self.admitted_mask != 0
             && self
-                .workers
+                .workers()
                 .iter()
                 .enumerate()
                 .filter(|&(id, _)| self.admitted_mask & (1 << id) != 0)
@@ -227,7 +276,7 @@ pub(crate) struct Epoch {
 
 impl Epoch {
     pub(crate) fn new(count: usize, scratch: &HostSharedMemory) -> Result<Self> {
-        if !(2..=8).contains(&count) {
+        if !(2..=MAX_EPOCH_VCPUS).contains(&count) {
             return Err(new_error!("SMP epoch requires two through eight vCPUs"));
         }
         #[cfg(not(test))]
@@ -238,6 +287,7 @@ impl Epoch {
             state: Mutex::new(State {
                 #[cfg(test)]
                 indefinitely_parked: 0,
+                count: count as u8,
                 closed: false,
                 finishing: false,
                 killed: false,
@@ -246,11 +296,14 @@ impl Epoch {
                 all_settled: false,
                 finished_frozen: false,
                 admitted_mask: 0,
+                dormant_mask: 0,
                 completion_issued: 0,
                 stopped_mask: 0,
                 wakes: 0,
                 copies: 0,
-                workers: vec![Phase::Idle; count].into_boxed_slice(),
+                workers: [Phase::Idle; MAX_EPOCH_VCPUS],
+                run_gen: [0; MAX_EPOCH_VCPUS],
+                latched_irr: [[0; 4]; MAX_EPOCH_VCPUS],
             }),
             changed: Condvar::new(),
         })
@@ -262,7 +315,8 @@ impl Epoch {
         if state.closed
             || state.tombstoned
             || state.aborted
-            || state.workers.get(id) != Some(&Phase::Idle)
+            || (state.dormant_mask & (1 << id)) != 0
+            || state.workers().get(id) != Some(&Phase::Idle)
         {
             return Err(new_error!("vCPU {id} cannot enter this epoch"));
         }
@@ -270,8 +324,173 @@ impl Epoch {
         state.admitted_mask |= 1 << id;
         Ok(Worker {
             lease,
-            admission: Admission { epoch: self, id },
+            admission: Admission {
+                epoch: EpochRef::Borrowed(self),
+                id,
+            },
         })
+    }
+
+    /// Admit an owned `'static` worker handle backed by an `Arc<Epoch>`.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    pub(crate) fn admit_arc<L>(
+        self: &std::sync::Arc<Self>,
+        id: usize,
+        lease: L,
+    ) -> Result<Worker<'static, L>> {
+        let mut state = self.state.lock();
+        if state.closed
+            || state.tombstoned
+            || state.aborted
+            || (state.dormant_mask & (1 << id)) != 0
+            || state.workers().get(id) != Some(&Phase::Idle)
+        {
+            return Err(new_error!("vCPU {id} cannot enter this epoch"));
+        }
+        state.workers[id] = Phase::Admitted;
+        state.admitted_mask |= 1 << id;
+        Ok(Worker {
+            lease,
+            admission: Admission {
+                epoch: EpochRef::Shared(self.clone()),
+                id,
+            },
+        })
+    }
+
+    /// Register an online untimed-parked AP (`wakes == 0`) as dormant at epoch start
+    /// without waking its resident OS thread unless `wake_or_activate(id)` occurs.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    pub(crate) fn register_dormant(&self, id: usize) -> Result<()> {
+        let mut state = self.state.lock();
+        if state.closed
+            || state.tombstoned
+            || state.aborted
+            || id == 0
+            || state.workers().get(id) != Some(&Phase::Idle)
+            || (state.admitted_mask & (1 << id)) != 0
+            || (state.dormant_mask & (1 << id)) != 0
+            || (state.wakes & (1 << id)) != 0
+        {
+            return Err(new_error!("vCPU {id} cannot enter dormant park state"));
+        }
+        state.dormant_mask |= 1 << id;
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Prepare an edge-triggered `vector` IPI to AP `id`. Returns [`IpiPrep::Coalesced`]
+    /// only when a prior `KVM_SIGNAL_MSI` for `vector` is provably still latched in
+    /// kernel LAPIC `IRR` with zero intervening `KVM_RUN` entries. Otherwise records
+    /// `run_gen[id]` prior to `KVM_SIGNAL_MSI` so [`Self::wake_or_activate`] never
+    /// latches `latched_irr` across a concurrent `InRun` cycle.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    pub(crate) fn prepare_ipi(
+        self: &std::sync::Arc<Self>,
+        id: usize,
+        vector: u8,
+    ) -> Result<IpiPrep> {
+        let mut state = self.state.lock();
+        if state.tombstoned
+            || state.killed
+            || state.aborted
+            || (state.closed && !state.finishing)
+            || id == 0
+            || state.workers().get(id).is_none()
+        {
+            return Err(new_error!("cannot wake vCPU {id}"));
+        }
+        let not_running = !matches!(state.workers[id], Phase::InRun | Phase::Completing);
+        let irr_latched =
+            (state.latched_irr[id][usize::from(vector >> 6)] & (1u64 << (vector & 63))) != 0;
+        if not_running && irr_latched {
+            state.wakes |= 1 << id;
+            let activated = if !state.closed && (state.dormant_mask & (1 << id)) != 0 {
+                state.dormant_mask &= !(1 << id);
+                state.workers[id] = Phase::Admitted;
+                state.admitted_mask |= 1 << id;
+                Some(Worker {
+                    lease: (),
+                    admission: Admission {
+                        epoch: EpochRef::Shared(self.clone()),
+                        id,
+                    },
+                })
+            } else {
+                None
+            };
+            self.changed.notify_all();
+            return Ok(IpiPrep::Coalesced(activated));
+        }
+        Ok(IpiPrep::Send {
+            pre_gen: not_running.then_some(state.run_gen[id]),
+        })
+    }
+
+    /// Record a wake (and optional `(vector, pre_gen)` after `KVM_SIGNAL_MSI`),
+    /// atomically promoting a dormant AP into `Admitted` if the epoch is still open.
+    /// Sets `latched_irr[id][vector]` if and only if `pre_gen == Some(state.run_gen[id])`
+    /// and `workers[id]` is neither `InRun` nor `Completing`.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    pub(crate) fn wake_or_activate(
+        self: &std::sync::Arc<Self>,
+        id: usize,
+        injected: Option<(u8, Option<u64>)>,
+    ) -> Result<Option<Worker<'static, ()>>> {
+        let mut state = self.state.lock();
+        if state.tombstoned
+            || state.killed
+            || state.aborted
+            || (state.closed && !state.finishing)
+            || id == 0
+            || state.workers().get(id).is_none()
+        {
+            return Err(new_error!("cannot wake vCPU {id}"));
+        }
+        if let Some((vec, Some(g))) = injected
+            && state.run_gen[id] == g
+            && !matches!(state.workers[id], Phase::InRun | Phase::Completing)
+        {
+            state.latched_irr[id][usize::from(vec >> 6)] |= 1u64 << (vec & 63);
+        }
+        state.wakes |= 1 << id;
+        if !state.closed && (state.dormant_mask & (1 << id)) != 0 {
+            state.dormant_mask &= !(1 << id);
+            state.workers[id] = Phase::Admitted;
+            state.admitted_mask |= 1 << id;
+            self.changed.notify_all();
+            return Ok(Some(Worker {
+                lease: (),
+                admission: Admission {
+                    epoch: EpochRef::Shared(self.clone()),
+                    id,
+                },
+            }));
+        }
+        self.changed.notify_all();
+        Ok(None)
+    }
+
+    /// Sleep until `due` when the per-target IPI burst budget is exhausted,
+    /// waking early if the epoch is killed, cancelled, aborted, or tombstoned.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    pub(crate) fn pace_until(&self, due: Instant) -> Result<()> {
+        if Instant::now() >= due {
+            return Ok(());
+        }
+        let mut state = self.state.lock();
+        while Instant::now() < due {
+            if state.killed {
+                return Err(crate::HyperlightError::ExecutionCanceledByHost());
+            }
+            if state.tombstoned || state.aborted || (state.closed && !state.finishing) {
+                return Err(new_error!("SMP epoch closed during IPI pacing"));
+            }
+            if self.changed.wait_until_timed_out(&mut state, due) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Arm a per-worker abort guard that wakes all barrier waiters if dropped early.
@@ -374,14 +593,16 @@ impl Epoch {
 
     /// Remember a wake that races an AP's park. Allowed while `finishing == true`
     /// until `AllEffectsSettled` clears `finishing`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn wake(&self, id: usize) -> Result<()> {
         let mut state = self.state.lock();
         if state.tombstoned
             || state.killed
             || state.aborted
             || (state.closed && !state.finishing)
+            || (!state.closed && (state.dormant_mask & (1 << id)) != 0)
             || id == 0
-            || state.workers.get(id).is_none()
+            || state.workers().get(id).is_none()
         {
             return Err(new_error!("cannot wake vCPU {id}"));
         }
@@ -542,7 +763,7 @@ impl Epoch {
             || state.copies != 0
             || state.admitted_mask == 0
             || state.stopped_mask != state.admitted_mask
-            || state.workers.iter().any(|&p| p != Phase::Idle)
+            || state.workers().iter().any(|&p| p != Phase::Idle)
         {
             return Err(new_error!(
                 "SMP epoch did not reach Frozen with Stopped receipts for all admitted vCPUs"
@@ -555,7 +776,7 @@ impl Epoch {
     #[cfg(all(test, not(loom)))]
     pub(crate) fn wait_for_parked_aps(&self, mask: u8, until: Instant) -> Result<()> {
         let mut state = self.state.lock();
-        while !state.closed && state.indefinitely_parked & mask != mask {
+        while !state.closed && (state.indefinitely_parked | state.dormant_mask) & mask != mask {
             if self.changed.wait_until_timed_out(&mut state, until) {
                 return Err(new_error!("timed out waiting for parked APs"));
             }
@@ -569,7 +790,7 @@ impl Epoch {
     pub(crate) fn wait_idle(&self) -> u8 {
         let mut state = self.state.lock();
         self.changed.wait_while(&mut state, |s| {
-            s.copies != 0 || s.workers.iter().any(|p| *p != Phase::Idle)
+            s.copies != 0 || s.workers().iter().any(|p| *p != Phase::Idle)
         });
         state.wakes
     }
@@ -582,7 +803,7 @@ impl Epoch {
             || state.killed
             || state.aborted
             || state.copies != 0
-            || state.workers.iter().any(|&p| p != Phase::Idle)
+            || state.workers().iter().any(|&p| p != Phase::Idle)
         {
             return Err(new_error!("move requires a healthy joined epoch"));
         }
@@ -620,8 +841,24 @@ impl Drop for CopyPermit<'_> {
     }
 }
 
+enum EpochRef<'a> {
+    Borrowed(&'a Epoch),
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    Shared(std::sync::Arc<Epoch>),
+}
+
+impl std::ops::Deref for EpochRef<'_> {
+    type Target = Epoch;
+    fn deref(&self) -> &Epoch {
+        match self {
+            Self::Borrowed(e) => e,
+            Self::Shared(e) => e,
+        }
+    }
+}
+
 struct Admission<'a> {
-    epoch: &'a Epoch,
+    epoch: EpochRef<'a>,
     id: usize,
 }
 
@@ -673,9 +910,20 @@ impl Drop for Completing<'_> {
 }
 
 impl<'a, L> Worker<'a, L> {
+    /// Replace the worker's lease payload without releasing its `Epoch` admission.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    pub(crate) fn with_lease<L2>(self, lease: L2) -> Worker<'a, L2> {
+        let Self {
+            lease: old_lease,
+            admission,
+        } = self;
+        drop(old_lease);
+        Worker { lease, admission }
+    }
+
     #[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
     pub(crate) fn check_cpu(&self, epoch: &Epoch, id: usize) -> Result<()> {
-        if self.admission.id != id || !std::ptr::eq(epoch, self.admission.epoch) {
+        if self.admission.id != id || !std::ptr::eq(epoch, &*self.admission.epoch) {
             return Err(new_error!("worker does not own this vCPU"));
         }
         Ok(())
@@ -683,7 +931,8 @@ impl<'a, L> Worker<'a, L> {
 
     /// Wait after a park exit. Closing admission takes precedence over an unclaimed wake bit.
     pub(crate) fn wait_parked(&self, deadline: Option<Instant>) -> Result<ParkExit> {
-        let Admission { epoch, id } = self.admission;
+        let id = self.admission.id;
+        let epoch: &Epoch = &self.admission.epoch;
         let mut state = epoch.state.lock();
         if id == 0 || state.workers[id] != Phase::Admitted {
             return Err(new_error!("vCPU {id} cannot park"));
@@ -723,7 +972,8 @@ impl<'a, L> Worker<'a, L> {
         enter: impl FnOnce() -> T,
         exit: impl FnOnce(T, &mut L) -> R,
     ) -> Result<R> {
-        let Admission { epoch, id } = self.admission;
+        let id = self.admission.id;
+        let epoch: &Epoch = &self.admission.epoch;
         let mut state = epoch.state.lock();
         epoch
             .changed
@@ -734,6 +984,8 @@ impl<'a, L> Worker<'a, L> {
         if state.workers[id] != Phase::Admitted {
             return Err(new_error!("vCPU {id} is not admitted for entry"));
         }
+        state.run_gen[id] = state.run_gen[id].wrapping_add(1);
+        state.latched_irr[id] = [0; 4];
         state.workers[id] = Phase::InRun;
         drop(state);
         let _cycle = Cycle(&self.admission);
@@ -750,38 +1002,41 @@ impl<'a, L> Worker<'a, L> {
         self,
         mut fence_non_kill: impl FnMut(),
     ) -> Result<SettledWorker<'a, L>> {
-        let Admission { epoch, id } = self.admission;
-        let mut state = epoch.state.lock();
-        if state.killed {
-            return Err(crate::HyperlightError::ExecutionCanceledByHost());
-        }
-        if state.tombstoned || state.aborted {
-            return Err(new_error!("SMP epoch aborted before EffectsSettled"));
-        }
-        if !state.closed
-            || (!state.finishing && !state.all_settled)
-            || state.workers[id] != Phase::Admitted
+        let id = self.admission.id;
         {
-            return Err(new_error!("vCPU {id} cannot enter EffectsSettled"));
-        }
-        state.workers[id] = Phase::EffectsSettled;
-        epoch.changed.notify_all();
-
-        while !state.all_settled {
+            let epoch: &Epoch = &self.admission.epoch;
+            let mut state = epoch.state.lock();
             if state.killed {
                 return Err(crate::HyperlightError::ExecutionCanceledByHost());
             }
-            if state.tombstoned || state.aborted || !state.finishing {
-                return Err(new_error!("SMP epoch aborted during AllEffectsSettled"));
+            if state.tombstoned || state.aborted {
+                return Err(new_error!("SMP epoch aborted before EffectsSettled"));
             }
-            if state.copies == 0 && state.all_admitted_at_effects_settled() {
-                fence_non_kill();
-                state.finishing = false;
-                state.all_settled = true;
-                epoch.changed.notify_all();
-                break;
+            if !state.closed
+                || (!state.finishing && !state.all_settled)
+                || state.workers[id] != Phase::Admitted
+            {
+                return Err(new_error!("vCPU {id} cannot enter EffectsSettled"));
             }
-            epoch.changed.wait(&mut state);
+            state.workers[id] = Phase::EffectsSettled;
+            epoch.changed.notify_all();
+
+            while !state.all_settled {
+                if state.killed {
+                    return Err(crate::HyperlightError::ExecutionCanceledByHost());
+                }
+                if state.tombstoned || state.aborted || !state.finishing {
+                    return Err(new_error!("SMP epoch aborted during AllEffectsSettled"));
+                }
+                if state.copies == 0 && state.all_admitted_at_effects_settled() {
+                    fence_non_kill();
+                    state.finishing = false;
+                    state.all_settled = true;
+                    epoch.changed.notify_all();
+                    break;
+                }
+                epoch.changed.wait(&mut state);
+            }
         }
         Ok(SettledWorker {
             worker: self,
@@ -795,7 +1050,8 @@ impl<'a, L> SettledWorker<'a, L> {
     /// Holds no `Epoch` lock while `f` executes.
     #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     pub(crate) fn complete_once<R>(&mut self, f: impl FnOnce(&mut L) -> Result<R>) -> Result<R> {
-        let Admission { epoch, id } = self.worker.admission;
+        let id = self.worker.admission.id;
+        let epoch: &Epoch = &self.worker.admission.epoch;
         {
             let mut state = epoch.state.lock();
             if state.killed {
@@ -815,6 +1071,8 @@ impl<'a, L> SettledWorker<'a, L> {
                 ));
             }
             state.completion_issued |= 1 << id;
+            state.run_gen[id] = state.run_gen[id].wrapping_add(1);
+            state.latched_irr[id] = [0; 4];
             state.workers[id] = Phase::Completing;
         }
         let mut guard = Completing {
@@ -835,8 +1093,9 @@ impl<'a, L> SettledWorker<'a, L> {
             worker,
             used_permit,
         } = self;
-        let Admission { epoch, id } = worker.admission;
+        let id = worker.admission.id;
         {
+            let epoch: &Epoch = &worker.admission.epoch;
             let mut state = epoch.state.lock();
             if state.killed {
                 return Err(crate::HyperlightError::ExecutionCanceledByHost());
@@ -868,6 +1127,345 @@ impl Drop for Admission<'_> {
         let mut state = self.epoch.state.lock();
         state.workers[self.id] = Phase::Idle;
         self.epoch.changed.notify_all();
+    }
+}
+
+/// Terminal outcome produced by a resident AP worker thread for one epoch.
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+pub(crate) enum ApRunOutcome<T> {
+    Completed(Result<T>),
+    #[cfg(not(loom))]
+    Panicked(Box<dyn std::any::Any + Send + 'static>),
+}
+
+struct ApJob<S, C> {
+    slot: S,
+    ctx: C,
+    worker: Worker<'static, ()>,
+}
+
+enum ApWorkerState<S, C, T> {
+    Idle,
+    Dormant { slot: S, ctx: C },
+    Starting,
+    Running(Option<ApJob<S, C>>),
+    Finished { slot: S, outcome: ApRunOutcome<T> },
+    Shutdown,
+}
+
+struct ApWorkerEntry<S, C, T> {
+    state: Mutex<ApWorkerState<S, C, T>>,
+    cv: Condvar,
+    thread: Mutex<Option<sync::JoinHandle<()>>>,
+}
+
+struct ApPoolInner<S, C, T> {
+    entries: Box<[ApWorkerEntry<S, C, T>]>,
+    runner: fn(u8, &mut S, C, Worker<'static, ()>) -> Result<T>,
+}
+
+/// Cloneable epoch-scoped handle for activating dormant or offline APs in [`ApPool`].
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+pub(crate) struct ApPoolHandle<S, C, T> {
+    inner: std::sync::Arc<ApPoolInner<S, C, T>>,
+}
+
+impl<S, C, T> Clone for ApPoolHandle<S, C, T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+/// Persistent resident OS worker pool for APs `1..count`, parked on a `Condvar`
+/// between epochs and joined deterministically on `Drop`.
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+pub(crate) struct ApPool<S, C, T>
+where
+    S: Send + 'static,
+    C: Send + 'static,
+    T: Send + 'static,
+{
+    inner: std::sync::Arc<ApPoolInner<S, C, T>>,
+}
+
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+impl<S, C, T> ApPoolHandle<S, C, T>
+where
+    S: Send + 'static,
+    C: Send + 'static,
+    T: Send + 'static,
+{
+    fn entry(&self, id: usize) -> Result<(usize, &ApWorkerEntry<S, C, T>)> {
+        let idx = id
+            .checked_sub(1)
+            .filter(|&i| i < self.inner.entries.len())
+            .ok_or_else(|| new_error!("invalid AP worker id {id}"))?;
+        Ok((idx, &self.inner.entries[idx]))
+    }
+
+    pub(crate) fn ensure_spawned(&self, id: usize) -> Result<()> {
+        let (idx, entry) = self.entry(id)?;
+        let mut thread = entry.thread.lock();
+        if thread.is_none() {
+            let inner = self.inner.clone();
+            let ap_id = id as u8;
+            let handle = sync::spawn_worker(&format!("hl-ap-{id}"), move || {
+                ap_worker_loop(inner, idx, ap_id);
+            })?;
+            *thread = Some(handle);
+        }
+        Ok(())
+    }
+
+    /// Promote a staged `Dormant` AP to `Running` after `Epoch::wake_or_activate`
+    /// transitions its bit from `dormant_mask` to `admitted_mask`.
+    pub(crate) fn activate_dormant(&self, id: usize, worker: Worker<'static, ()>) {
+        let Some(entry) = id.checked_sub(1).and_then(|i| self.inner.entries.get(i)) else {
+            return;
+        };
+        let mut state = entry.state.lock();
+        if matches!(&*state, ApWorkerState::Dormant { .. }) {
+            let ApWorkerState::Dormant { slot, ctx } =
+                std::mem::replace(&mut *state, ApWorkerState::Idle)
+            else {
+                unreachable!()
+            };
+            *state = ApWorkerState::Running(Some(ApJob { slot, ctx, worker }));
+            entry.cv.notify_one();
+        }
+    }
+
+    /// Initialize and start an offline AP staged in `Dormant` without holding
+    /// the pool lock across `init`.
+    pub(crate) fn start_offline(
+        &self,
+        id: usize,
+        is_offline: impl FnOnce(&S) -> bool,
+        init: impl FnOnce(&mut S, &C) -> Result<Worker<'static, ()>>,
+    ) -> Result<()> {
+        self.ensure_spawned(id)?;
+        let (_, entry) = self.entry(id)?;
+        let (slot, ctx) = {
+            let mut state = entry.state.lock();
+            match &*state {
+                ApWorkerState::Dormant { slot, .. } if is_offline(slot) => {
+                    let ApWorkerState::Dormant { slot, ctx } =
+                        std::mem::replace(&mut *state, ApWorkerState::Starting)
+                    else {
+                        unreachable!()
+                    };
+                    (slot, ctx)
+                }
+                _ => return Err(new_error!("AP {id} already started")),
+            }
+        };
+
+        struct RestoreOnAbort<'a, S, C, T> {
+            entry: &'a ApWorkerEntry<S, C, T>,
+            staged: Option<(S, C)>,
+        }
+        impl<S, C, T> Drop for RestoreOnAbort<'_, S, C, T> {
+            fn drop(&mut self) {
+                if let Some((slot, ctx)) = self.staged.take() {
+                    let mut state = self.entry.state.lock();
+                    if !matches!(*state, ApWorkerState::Shutdown) {
+                        *state = ApWorkerState::Dormant { slot, ctx };
+                    }
+                    self.entry.cv.notify_all();
+                }
+            }
+        }
+
+        let mut guard = RestoreOnAbort {
+            entry,
+            staged: Some((slot, ctx)),
+        };
+        let worker = {
+            let (slot_ref, ctx_ref) = guard.staged.as_mut().unwrap();
+            init(slot_ref, ctx_ref)?
+        };
+        let (slot, ctx) = guard.staged.take().unwrap();
+        let mut state = entry.state.lock();
+        if matches!(*state, ApWorkerState::Shutdown) {
+            return Err(new_error!("AP worker pool shut down"));
+        }
+        *state = ApWorkerState::Running(Some(ApJob { slot, ctx, worker }));
+        entry.cv.notify_one();
+        Ok(())
+    }
+}
+
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+impl<S, C, T> ApPool<S, C, T>
+where
+    S: Send + 'static,
+    C: Send + 'static,
+    T: Send + 'static,
+{
+    pub(crate) fn new(
+        ap_count: usize,
+        runner: fn(u8, &mut S, C, Worker<'static, ()>) -> Result<T>,
+    ) -> Self {
+        let entries = (0..ap_count)
+            .map(|_| ApWorkerEntry {
+                state: Mutex::new(ApWorkerState::Idle),
+                cv: Condvar::new(),
+                thread: Mutex::new(None),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            inner: std::sync::Arc::new(ApPoolInner { entries, runner }),
+        }
+    }
+
+    pub(crate) fn handle(&self) -> ApPoolHandle<S, C, T> {
+        ApPoolHandle {
+            inner: self.inner.clone(),
+        }
+    }
+
+    pub(crate) fn ensure_spawned(&self, id: usize) -> Result<()> {
+        self.handle().ensure_spawned(id)
+    }
+
+    /// Stage an offline or dormant-parked AP without waking its resident thread.
+    pub(crate) fn stage_dormant(&self, id: usize, slot: S, ctx: C) -> Result<()> {
+        let idx = id
+            .checked_sub(1)
+            .filter(|&i| i < self.inner.entries.len())
+            .ok_or_else(|| new_error!("invalid AP worker id {id}"))?;
+        let entry = &self.inner.entries[idx];
+        let mut state = entry.state.lock();
+        if !matches!(*state, ApWorkerState::Idle) {
+            return Err(new_error!("AP {id} worker slot is not idle"));
+        }
+        *state = ApWorkerState::Dormant { slot, ctx };
+        Ok(())
+    }
+
+    /// Stage and immediately wake an active AP on its resident worker thread.
+    pub(crate) fn stage_running(
+        &self,
+        id: usize,
+        slot: S,
+        ctx: C,
+        worker: Worker<'static, ()>,
+    ) -> Result<()> {
+        let handle = self.handle();
+        handle.ensure_spawned(id)?;
+        let (_, entry) = handle.entry(id)?;
+        let mut state = entry.state.lock();
+        if !matches!(*state, ApWorkerState::Idle) {
+            return Err(new_error!("AP {id} worker slot is not idle"));
+        }
+        *state = ApWorkerState::Running(Some(ApJob { slot, ctx, worker }));
+        entry.cv.notify_one();
+        Ok(())
+    }
+
+    /// Wait for every active AP worker to finish and return exclusive ownership
+    /// of every staged `slot` back to the caller before `Machine::run` returns.
+    pub(crate) fn reclaim_all(&self, mut out: impl FnMut(usize, S, Option<ApRunOutcome<T>>)) {
+        for (idx, entry) in self.inner.entries.iter().enumerate() {
+            let id = idx + 1;
+            let mut state = entry.state.lock();
+            loop {
+                match &*state {
+                    ApWorkerState::Idle | ApWorkerState::Shutdown => break,
+                    ApWorkerState::Dormant { .. } => {
+                        let ApWorkerState::Dormant { slot, .. } =
+                            std::mem::replace(&mut *state, ApWorkerState::Idle)
+                        else {
+                            unreachable!()
+                        };
+                        drop(state);
+                        out(id, slot, None);
+                        break;
+                    }
+                    ApWorkerState::Finished { .. } => {
+                        let ApWorkerState::Finished { slot, outcome } =
+                            std::mem::replace(&mut *state, ApWorkerState::Idle)
+                        else {
+                            unreachable!()
+                        };
+                        drop(state);
+                        out(id, slot, Some(outcome));
+                        break;
+                    }
+                    ApWorkerState::Starting | ApWorkerState::Running(_) => {
+                        entry.cv.wait(&mut state);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<S, C, T> Drop for ApPool<S, C, T>
+where
+    S: Send + 'static,
+    C: Send + 'static,
+    T: Send + 'static,
+{
+    fn drop(&mut self) {
+        for entry in &self.inner.entries {
+            *entry.state.lock() = ApWorkerState::Shutdown;
+            entry.cv.notify_all();
+        }
+        for entry in &self.inner.entries {
+            let join = entry.thread.lock().take();
+            if let Some(handle) = join {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn ap_worker_loop<S, C, T>(inner: std::sync::Arc<ApPoolInner<S, C, T>>, idx: usize, ap_id: u8)
+where
+    S: Send + 'static,
+    C: Send + 'static,
+    T: Send + 'static,
+{
+    let entry = &inner.entries[idx];
+    loop {
+        let job = {
+            let mut state = entry.state.lock();
+            loop {
+                match &mut *state {
+                    ApWorkerState::Shutdown => return,
+                    ApWorkerState::Running(job @ Some(_)) => break job.take().unwrap(),
+                    _ => entry.cv.wait(&mut state),
+                }
+            }
+        };
+        let ApJob {
+            mut slot,
+            ctx,
+            worker,
+        } = job;
+        #[cfg(not(loom))]
+        let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (inner.runner)(ap_id, &mut slot, ctx, worker)
+        })) {
+            Ok(res) => ApRunOutcome::Completed(res),
+            Err(payload) => ApRunOutcome::Panicked(payload),
+        };
+        #[cfg(loom)]
+        let outcome = ApRunOutcome::Completed((inner.runner)(ap_id, &mut slot, ctx, worker));
+
+        let mut state = entry.state.lock();
+        let shutting_down = matches!(*state, ApWorkerState::Shutdown);
+        if !shutting_down {
+            *state = ApWorkerState::Finished { slot, outcome };
+        }
+        entry.cv.notify_all();
+        if shutting_down {
+            return;
+        }
     }
 }
 
@@ -1867,13 +2465,305 @@ mod tests {
     }
 
     #[test]
+    fn dormant_park_coalescing_and_persistent_ap_pool_lifecycle() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct TestSlot {
+            online: bool,
+            runs: usize,
+            woken_count: usize,
+            last_tid: Option<std::thread::ThreadId>,
+        }
+
+        fn ap_runner(
+            ap_id: u8,
+            slot: &mut TestSlot,
+            epoch: Arc<Epoch>,
+            worker: Worker<'static, ()>,
+        ) -> Result<ParkExit> {
+            let abort = epoch.arm_abort_guard();
+            assert_eq!(ap_id, 1);
+            slot.runs += 1;
+            let tid = std::thread::current().id();
+            if let Some(prev) = slot.last_tid {
+                assert_eq!(prev, tid, "AP must reuse its persistent resident OS thread");
+            }
+            slot.last_tid = Some(tid);
+            let mut worker = worker.with_lease(&mut slot.woken_count);
+            let mut saw_wake = false;
+            loop {
+                match worker.wait_parked(None)? {
+                    ParkExit::Closed => break,
+                    ParkExit::Woken => {
+                        saw_wake = true;
+                        let _ = worker.cycle(
+                            || (),
+                            |(), count| {
+                                **count += 1;
+                            },
+                        );
+                    }
+                    ParkExit::Deadline => unreachable!("untimed park cannot expire"),
+                }
+            }
+            if epoch.killed() {
+                return Err(crate::HyperlightError::ExecutionCanceledByHost());
+            }
+            let settled = worker.settle_effects(|| {})?;
+            settled.mark_stopped()?;
+            abort.disarm();
+            Ok(if saw_wake {
+                ParkExit::Woken
+            } else {
+                ParkExit::Closed
+            })
+        }
+
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let pool = ApPool::new(1, ap_runner);
+        let mut slot = Some(TestSlot {
+            online: false,
+            runs: 0,
+            woken_count: 0,
+            last_tid: None,
+        });
+
+        // Epoch 1: Start offline AP 1 via `start_offline`, wake it, settle, and reclaim.
+        let epoch1 = Arc::new(Epoch::new(2, &host).unwrap());
+        let bsp1 = epoch1.admit(0, ()).unwrap();
+        pool.stage_dormant(1, slot.take().unwrap(), epoch1.clone())
+            .unwrap();
+        let handle = pool.handle();
+        assert!(
+            handle
+                .start_offline(
+                    1,
+                    |s| !s.online,
+                    |s, ep| {
+                        s.online = true;
+                        ep.admit_arc(1, ())
+                    },
+                )
+                .is_ok()
+        );
+        // Duplicate StartVcpu on an already-running AP is rejected cleanly.
+        assert!(
+            handle
+                .start_offline(1, |s| !s.online, |_, ep| ep.admit_arc(1, ()))
+                .is_err()
+        );
+        let pre1 = match epoch1.prepare_ipi(1, 0xf3).unwrap() {
+            IpiPrep::Send { pre_gen } => pre_gen,
+            IpiPrep::Coalesced(_) => panic!("initial IPI must not coalesce"),
+        };
+        assert!(
+            epoch1
+                .wake_or_activate(1, Some((0xf3, pre1)))
+                .unwrap()
+                .is_none()
+        );
+        // Wait until AP 1 consumes the wake, completes its cycle, and re-parks.
+        while {
+            let s = epoch1.state.lock();
+            s.run_gen[1] < 1 || (s.indefinitely_parked & (1 << 1)) == 0
+        } {
+            std::thread::yield_now();
+        }
+        epoch1.finish_runs(deadline, |_| Ok(())).unwrap();
+        bsp1.settle_effects(|| {}).unwrap().mark_stopped().unwrap();
+        pool.reclaim_all(|id, reclaimed, outcome| {
+            assert_eq!(id, 1);
+            assert!(matches!(
+                outcome,
+                Some(ApRunOutcome::Completed(Ok(ParkExit::Woken)))
+            ));
+            slot = Some(reclaimed);
+        });
+        assert_eq!(epoch1.verify_all_stopped().unwrap(), 0);
+        let first_tid = slot.as_ref().unwrap().last_tid.unwrap();
+        assert_eq!(slot.as_ref().unwrap().runs, 1);
+        assert_eq!(slot.as_ref().unwrap().woken_count, 1);
+
+        // Epoch 2: Untimed-parked AP 1 stays dormant when BSP 0 never wakes it (0 thread runs).
+        let epoch2 = Arc::new(Epoch::new(2, &host).unwrap());
+        let bsp2 = epoch2.admit(0, ()).unwrap();
+        epoch2.register_dormant(1).unwrap();
+        assert!(epoch2.admit(1, ()).is_err());
+        pool.stage_dormant(1, slot.take().unwrap(), epoch2.clone())
+            .unwrap();
+        // Dormant AP immediately satisfies `wait_for_parked_aps` without waking.
+        epoch2.wait_for_parked_aps(1 << 1, deadline).unwrap();
+        epoch2.finish_runs(deadline, |_| Ok(())).unwrap();
+        bsp2.settle_effects(|| {}).unwrap().mark_stopped().unwrap();
+        pool.reclaim_all(|_, reclaimed, outcome| {
+            assert!(outcome.is_none(), "dormant AP must not run");
+            slot = Some(reclaimed);
+        });
+        assert_eq!(epoch2.verify_all_stopped().unwrap(), 0);
+        assert_eq!(slot.as_ref().unwrap().runs, 1);
+
+        // Epoch 3: Dormant AP 1 woken mid-epoch coalesces duplicate vector before entry and reuses thread.
+        let epoch3 = Arc::new(Epoch::new(2, &host).unwrap());
+        let bsp3 = epoch3.admit(0, ()).unwrap();
+        epoch3.register_dormant(1).unwrap();
+        pool.stage_dormant(1, slot.take().unwrap(), epoch3.clone())
+            .unwrap();
+        let pre3 = match epoch3.prepare_ipi(1, 0xf3).unwrap() {
+            IpiPrep::Send { pre_gen } => pre_gen,
+            IpiPrep::Coalesced(_) => panic!("unlatched vector must send"),
+        };
+        let activated = epoch3
+            .wake_or_activate(1, Some((0xf3, pre3)))
+            .unwrap()
+            .expect("dormant AP must activate on open-epoch wake");
+        // Before AP 1 runs and consumes `wakes`, a second 0xf3 is coalesced, while 0xf1 is not.
+        assert!(matches!(
+            epoch3.prepare_ipi(1, 0xf3).unwrap(),
+            IpiPrep::Coalesced(None)
+        ));
+        assert!(matches!(
+            epoch3.prepare_ipi(1, 0xf1).unwrap(),
+            IpiPrep::Send { pre_gen: Some(0) }
+        ));
+        handle.activate_dormant(1, activated);
+        while {
+            let s = epoch3.state.lock();
+            s.run_gen[1] < 1 || (s.indefinitely_parked & (1 << 1)) == 0
+        } {
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            epoch3.prepare_ipi(1, 0xf3).unwrap(),
+            IpiPrep::Send { pre_gen: Some(1) }
+        ));
+        epoch3.finish_runs(deadline, |_| Ok(())).unwrap();
+        bsp3.settle_effects(|| {}).unwrap().mark_stopped().unwrap();
+        pool.reclaim_all(|_, reclaimed, outcome| {
+            assert!(matches!(
+                outcome,
+                Some(ApRunOutcome::Completed(Ok(ParkExit::Woken)))
+            ));
+            slot = Some(reclaimed);
+        });
+        assert_eq!(epoch3.verify_all_stopped().unwrap(), 0);
+        assert_eq!(slot.as_ref().unwrap().runs, 2);
+        assert_eq!(slot.as_ref().unwrap().woken_count, 2);
+        assert_eq!(slot.as_ref().unwrap().last_tid, Some(first_tid));
+
+        // Epoch 4: Late wake arriving during `Finishing` keeps AP 1 dormant and retains `wakes`.
+        let epoch4 = Arc::new(Epoch::new(2, &host).unwrap());
+        let bsp4 = epoch4.admit(0, ()).unwrap();
+        epoch4.register_dormant(1).unwrap();
+        pool.stage_dormant(1, slot.take().unwrap(), epoch4.clone())
+            .unwrap();
+        epoch4.finish_runs(deadline, |_| Ok(())).unwrap();
+        let pre4 = match epoch4.prepare_ipi(1, 0xf3).unwrap() {
+            IpiPrep::Send { pre_gen } => pre_gen,
+            IpiPrep::Coalesced(_) => panic!("expected Send during Finishing"),
+        };
+        assert!(
+            epoch4
+                .wake_or_activate(1, Some((0xf3, pre4)))
+                .unwrap()
+                .is_none()
+        );
+        bsp4.settle_effects(|| {}).unwrap().mark_stopped().unwrap();
+        pool.reclaim_all(|_, reclaimed, outcome| {
+            assert!(outcome.is_none());
+            slot = Some(reclaimed);
+        });
+        assert_eq!(epoch4.verify_all_stopped().unwrap(), 1 << 1);
+        assert_eq!(slot.as_ref().unwrap().runs, 2);
+
+        // Epoch 5: `stage_running` + `pace_until` fast path and early wake on `kill_active` and `cancel_runs`.
+        let epoch5 = Arc::new(Epoch::new(2, &host).unwrap());
+        epoch5.pace_until(Instant::now()).unwrap();
+        let ap_worker5 = epoch5.admit_arc(1, ()).unwrap();
+        pool.ensure_spawned(1).unwrap();
+        pool.stage_running(1, slot.take().unwrap(), epoch5.clone(), ap_worker5)
+            .unwrap();
+        let entered_pace = Arc::new(AtomicUsize::new(0));
+        let ep_pace = epoch5.clone();
+        let entered_pace_tx = entered_pace.clone();
+        let pacer_join = std::thread::spawn(move || {
+            entered_pace_tx.store(1, Ordering::Release);
+            ep_pace.pace_until(Instant::now() + Duration::from_secs(5))
+        });
+        while entered_pace.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        assert!(epoch5.kill_active());
+        assert!(matches!(
+            pacer_join.join().unwrap(),
+            Err(crate::HyperlightError::ExecutionCanceledByHost())
+        ));
+        pool.reclaim_all(|_, reclaimed, outcome| {
+            assert!(matches!(
+                outcome,
+                Some(ApRunOutcome::Completed(Err(
+                    crate::HyperlightError::ExecutionCanceledByHost()
+                )))
+            ));
+            slot = Some(reclaimed);
+        });
+        assert!(slot.is_some());
+
+        let epoch_cancel = Arc::new(Epoch::new(2, &host).unwrap());
+        let entered_cancel_pace = Arc::new(AtomicUsize::new(0));
+        let ep_cancel_pace = epoch_cancel.clone();
+        let entered_cancel_tx = entered_cancel_pace.clone();
+        let cancel_pacer_join = std::thread::spawn(move || {
+            entered_cancel_tx.store(1, Ordering::Release);
+            ep_cancel_pace.pace_until(Instant::now() + Duration::from_secs(5))
+        });
+        while entered_cancel_pace.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        epoch_cancel.cancel_runs(deadline, |_| Ok(())).unwrap();
+        assert!(cancel_pacer_join.join().unwrap().is_err());
+
+        // Verify resident AP panic recovery returns the slot and preserves payload.
+        let panic_pool = ApPool::new(1, |_id, s: &mut usize, _ctx: (), _w| -> Result<()> {
+            *s += 1;
+            if *s == 1 {
+                panic!("synthetic AP callback panic");
+            }
+            Ok(())
+        });
+        let epoch6 = Arc::new(Epoch::new(2, &host).unwrap());
+        let ap_worker6 = epoch6.admit_arc(1, ()).unwrap();
+        panic_pool.stage_running(1, 0usize, (), ap_worker6).unwrap();
+        let mut recovered = None;
+        panic_pool.reclaim_all(|_, val, outcome| {
+            match outcome {
+                Some(ApRunOutcome::Panicked(payload)) => {
+                    let msg = payload.downcast_ref::<&'static str>().copied();
+                    assert_eq!(msg, Some("synthetic AP callback panic"));
+                }
+                _ => panic!("expected Panicked outcome"),
+            }
+            recovered = Some(val);
+        });
+        assert_eq!(recovered, Some(1));
+    }
+
+    #[test]
     fn exhaustive_two_vcpu_epoch_transition_explorer() {
         #[derive(Clone, Copy)]
         enum Step {
             Admit(usize),
+            RegisterDormantAp,
             Cycle(usize),
             StartCopy,
             EndCopy,
+            BeginIpiAp,
+            FinishIpiAp,
             WakeAp,
             ClaimParkAp,
             FinishRuns,
@@ -1884,13 +2774,16 @@ mod tests {
             CloseChecked,
         }
 
-        const STEPS: [Step; 12] = [
+        const STEPS: [Step; 15] = [
             Step::Admit(0),
             Step::Admit(1),
+            Step::RegisterDormantAp,
             Step::Cycle(0),
             Step::Cycle(1),
             Step::StartCopy,
             Step::EndCopy,
+            Step::BeginIpiAp,
+            Step::FinishIpiAp,
             Step::WakeAp,
             Step::ClaimParkAp,
             Step::FinishRuns,
@@ -1908,15 +2801,30 @@ mod tests {
         // Explore all length-5 action traces over a 2-vCPU Epoch, plus terminal
         // CloseChecked / Kill / Complete(1) / MarkStopped(1) / VerifyAllStopped probes.
         fn run_trace(host: &HostSharedMemory, deadline: Instant, trace: &[Step]) {
-            let epoch = Epoch::new(2, host).unwrap();
+            let epoch = std::sync::Arc::new(Epoch::new(2, host).unwrap());
             let mut workers: [Option<Worker<'_, ()>>; 2] = [None, None];
             let mut settled: [Option<SettledWorker<'_, ()>>; 2] = [None, None];
             let mut copies: Vec<CopyPermit<'_>> = Vec::new();
             let mut expected_unclaimed_wake = false;
+            let mut kernel_irr_f3 = false;
+            let mut pending_ipi: Option<Option<u64>> = None;
             let mut permit_used = [false; 2];
 
-            let check_invariants = |epoch: &Epoch, expected_wake: bool| {
+            let check_invariants = |epoch: &Epoch, expected_wake: bool, kernel_irr_f3: bool| {
                 let s = epoch.state.lock();
+                if !matches!(s.workers[1], Phase::InRun | Phase::Completing)
+                    && (s.latched_irr[1][usize::from(0xf3u8 >> 6)] & (1u64 << (0xf3u8 & 63))) != 0
+                {
+                    assert!(
+                        kernel_irr_f3,
+                        "latched_irr[1][0xf3] set while simulated kernel IRR[0xf3] is 0"
+                    );
+                }
+                assert_eq!(
+                    s.admitted_mask & s.dormant_mask,
+                    0,
+                    "admitted_mask and dormant_mask must remain disjoint"
+                );
                 if s.all_settled {
                     assert!(!s.finishing, "all_settled must clear finishing");
                     assert_eq!(s.running(), 0, "no worker may be InRun after all_settled");
@@ -1940,11 +2848,23 @@ mod tests {
                             workers[id] = Some(w);
                         }
                     }
+                    Step::RegisterDormantAp => {
+                        if workers[1].is_none() && settled[1].is_none() {
+                            let _ = epoch.register_dormant(1);
+                        }
+                    }
                     Step::Cycle(id) => {
                         if (copies.is_empty() || epoch.is_closed())
                             && let Some(w) = workers[id].as_mut()
                         {
-                            let _ = w.cycle(|| (), |(), _| ());
+                            let _ = w.cycle(
+                                || {
+                                    if id == 1 {
+                                        kernel_irr_f3 = false;
+                                    }
+                                },
+                                |(), _| (),
+                            );
                         }
                     }
                     Step::StartCopy => {
@@ -1955,11 +2875,64 @@ mod tests {
                     Step::EndCopy => {
                         copies.pop();
                     }
-                    Step::WakeAp => {
-                        if epoch.wake(1).is_ok() {
-                            expected_unclaimed_wake = true;
+                    Step::BeginIpiAp => {
+                        if pending_ipi.is_none() {
+                            match epoch.prepare_ipi(1, 0xf3) {
+                                Ok(IpiPrep::Coalesced(activated)) => {
+                                    assert!(
+                                        kernel_irr_f3,
+                                        "prepare_ipi coalesced when kernel IRR[0xf3] == 0"
+                                    );
+                                    expected_unclaimed_wake = true;
+                                    if let Some(w1) = activated {
+                                        assert!(workers[1].is_none() && settled[1].is_none());
+                                        workers[1] = Some(w1);
+                                    }
+                                }
+                                Ok(IpiPrep::Send { pre_gen }) => {
+                                    kernel_irr_f3 = true;
+                                    pending_ipi = Some(pre_gen);
+                                }
+                                Err(_) => {}
+                            }
                         }
                     }
+                    Step::FinishIpiAp => {
+                        if let Some(pre_gen) = pending_ipi.take()
+                            && let Ok(activated) = epoch.wake_or_activate(1, Some((0xf3, pre_gen)))
+                        {
+                            expected_unclaimed_wake = true;
+                            if let Some(w1) = activated {
+                                assert!(workers[1].is_none() && settled[1].is_none());
+                                workers[1] = Some(w1);
+                            }
+                        }
+                    }
+                    Step::WakeAp => match epoch.prepare_ipi(1, 0xf3) {
+                        Ok(IpiPrep::Coalesced(activated)) => {
+                            assert!(
+                                kernel_irr_f3,
+                                "prepare_ipi coalesced when kernel IRR[0xf3] == 0"
+                            );
+                            expected_unclaimed_wake = true;
+                            if let Some(w1) = activated {
+                                assert!(workers[1].is_none() && settled[1].is_none());
+                                workers[1] = Some(w1);
+                            }
+                        }
+                        Ok(IpiPrep::Send { pre_gen }) => {
+                            kernel_irr_f3 = true;
+                            if let Ok(activated) = epoch.wake_or_activate(1, Some((0xf3, pre_gen)))
+                            {
+                                expected_unclaimed_wake = true;
+                                if let Some(w1) = activated {
+                                    assert!(workers[1].is_none() && settled[1].is_none());
+                                    workers[1] = Some(w1);
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    },
                     Step::ClaimParkAp => {
                         if let Some(w) = workers[1].as_ref()
                             && let Ok(exit) = w.wait_parked(Some(Instant::now()))
@@ -2009,7 +2982,12 @@ mod tests {
                     }
                     Step::Complete(id) => {
                         if let Some(sw) = settled[id].as_mut() {
-                            let res = sw.complete_once(|_| Ok(()));
+                            let res = sw.complete_once(|_| {
+                                if id == 1 {
+                                    kernel_irr_f3 = false;
+                                }
+                                Ok(())
+                            });
                             if permit_used[id] {
                                 assert!(res.is_err(), "completion permit must be single-use");
                             } else if res.is_ok() {
@@ -2039,7 +3017,7 @@ mod tests {
                         }
                     }
                 }
-                check_invariants(&epoch, expected_unclaimed_wake);
+                check_invariants(&epoch, expected_unclaimed_wake, kernel_irr_f3);
             }
 
             // Probe CloseChecked, second Complete(0), MarkStopped(1), and VerifyAllStopped.
@@ -2084,11 +3062,49 @@ mod tests {
                 x /= STEPS.len();
             }
             run_trace(&host, deadline, &seq);
-            idx += 7;
+            idx += 17;
         }
 
-        // Explicit full-lifecycle traces covering wake retention, single-use completion, and kill.
+        // Explicit full-lifecycle traces covering dormant APs, split IPI TOCTOU across Cycle(1),
+        // wake retention, single-use completion, and kill.
         for extra in [
+            &[
+                Step::Admit(0),
+                Step::Admit(1),
+                Step::BeginIpiAp,
+                Step::Cycle(1),
+                Step::FinishIpiAp,
+                Step::WakeAp,
+                Step::FinishRuns,
+                Step::SettleBoth,
+                Step::MarkStopped(0),
+            ][..],
+            &[
+                Step::Admit(0),
+                Step::RegisterDormantAp,
+                Step::FinishRuns,
+                Step::SettleBoth,
+                Step::Complete(0),
+                Step::MarkStopped(0),
+            ][..],
+            &[
+                Step::Admit(0),
+                Step::RegisterDormantAp,
+                Step::FinishRuns,
+                Step::WakeAp,
+                Step::SettleBoth,
+                Step::Complete(0),
+                Step::MarkStopped(0),
+            ][..],
+            &[
+                Step::Admit(0),
+                Step::RegisterDormantAp,
+                Step::WakeAp,
+                Step::FinishRuns,
+                Step::SettleBoth,
+                Step::Complete(0),
+                Step::MarkStopped(0),
+            ][..],
             &[
                 Step::Admit(0),
                 Step::Admit(1),
@@ -2322,6 +3338,477 @@ mod loom_tests {
                 // `kill()` arrived either before `Preparing` (`Idle`) or after `operation` exited (`Idle`).
                 assert!(res.is_ok());
             }
+        });
+    }
+
+    #[test]
+    fn dormant_ap_vs_late_wake_and_finish_conservation() {
+        #[derive(Clone, Copy, Debug)]
+        struct Ap1Slot {
+            runs: usize,
+            claimed_wake: bool,
+        }
+
+        fn ap1_runner(
+            ap_id: u8,
+            slot: &mut Ap1Slot,
+            (epoch, fence_count): (Arc<Epoch>, Arc<AtomicUsize>),
+            worker: Worker<'static, ()>,
+        ) -> Result<()> {
+            let abort = epoch.arm_abort_guard();
+            assert_eq!(ap_id, 1);
+            slot.runs += 1;
+            let worker = worker.with_lease(());
+            while worker.wait_parked(None)? == ParkExit::Woken {
+                slot.claimed_wake = true;
+            }
+            let settled = worker.settle_effects(|| {
+                fence_count.fetch_add(1, Ordering::AcqRel);
+            })?;
+            settled.mark_stopped()?;
+            abort.disarm();
+            Ok(())
+        }
+
+        // First verify the un-woken dormant fast path executes zero AP thread wakeups.
+        loom::model(|| {
+            let host = ExclusiveSharedMemory::new(page_size::get())
+                .unwrap()
+                .build()
+                .0;
+            let pool = ApPool::new(1, ap1_runner);
+            pool.ensure_spawned(1).unwrap();
+            let epoch = Arc::new(Epoch::new(2, &host).unwrap());
+            let fence_count = Arc::new(AtomicUsize::new(0));
+            let bsp = epoch.admit(0, ()).unwrap();
+            epoch.register_dormant(1).unwrap();
+            pool.stage_dormant(
+                1,
+                Ap1Slot {
+                    runs: 0,
+                    claimed_wake: false,
+                },
+                (epoch.clone(), fence_count.clone()),
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            epoch.finish_runs(deadline, |_| Ok(())).unwrap();
+            let mut settled = bsp
+                .settle_effects(|| {
+                    fence_count.fetch_add(1, Ordering::AcqRel);
+                })
+                .unwrap();
+            settled.complete_once(|_| Ok(())).unwrap();
+            settled.mark_stopped().unwrap();
+
+            let mut reclaimed = None;
+            pool.reclaim_all(|id, slot, outcome| {
+                assert_eq!(id, 1);
+                assert!(outcome.is_none());
+                reclaimed = Some(slot);
+            });
+            let slot = reclaimed.unwrap();
+            assert_eq!(slot.runs, 0);
+            assert!(!slot.claimed_wake);
+            assert_eq!(fence_count.load(Ordering::Acquire), 1);
+            assert_eq!(epoch.verify_all_stopped().unwrap(), 0);
+        });
+
+        // Exhaustively race peer AP 2 waking dormant AP 1 against BSP 0 closing via `finish_runs`.
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let host = ExclusiveSharedMemory::new(page_size::get())
+                .unwrap()
+                .build()
+                .0;
+            let pool = ApPool::new(1, ap1_runner);
+            pool.ensure_spawned(1).unwrap();
+            let pool_handle = pool.handle();
+
+            let epoch = Arc::new(Epoch::new(3, &host).unwrap());
+            let fence_count = Arc::new(AtomicUsize::new(0));
+            let bsp = epoch.admit(0, ()).unwrap();
+            let mut ap2 = epoch.admit_arc(2, ()).unwrap();
+            epoch.register_dormant(1).unwrap();
+            pool.stage_dormant(
+                1,
+                Ap1Slot {
+                    runs: 0,
+                    claimed_wake: false,
+                },
+                (epoch.clone(), fence_count.clone()),
+            )
+            .unwrap();
+
+            let wake_accepted = Arc::new(AtomicBool::new(false));
+            let e2 = epoch.clone();
+            let fc2 = fence_count.clone();
+            let wa2 = wake_accepted.clone();
+
+            let t_ap2 = thread::spawn(move || {
+                let abort = e2.arm_abort_guard();
+                let _ = ap2.cycle(
+                    || (),
+                    |(), _| {
+                        match e2.prepare_ipi(1, 0xf3) {
+                            Ok(IpiPrep::Coalesced(activated)) => {
+                                wa2.store(true, Ordering::Release);
+                                if let Some(w1) = activated {
+                                    pool_handle.activate_dormant(1, w1);
+                                }
+                            }
+                            Ok(IpiPrep::Send { pre_gen }) => {
+                                if let Ok(activated) =
+                                    e2.wake_or_activate(1, Some((0xf3, pre_gen)))
+                                {
+                                    wa2.store(true, Ordering::Release);
+                                    if let Some(w1) = activated {
+                                        pool_handle.activate_dormant(1, w1);
+                                    }
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    },
+                );
+                while ap2.wait_parked(None).unwrap() != ParkExit::Closed {}
+                ap2.settle_effects(|| {
+                    fc2.fetch_add(1, Ordering::AcqRel);
+                })
+                .unwrap()
+                .mark_stopped()
+                .unwrap();
+                abort.disarm();
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            epoch.finish_runs(deadline, |_| Ok(())).unwrap();
+            let mut s0 = bsp
+                .settle_effects(|| {
+                    fence_count.fetch_add(1, Ordering::AcqRel);
+                })
+                .unwrap();
+            s0.complete_once(|_| Ok(())).unwrap();
+            s0.mark_stopped().unwrap();
+
+            t_ap2.join().unwrap();
+            let mut reclaimed = None;
+            pool.reclaim_all(|id, slot, outcome| {
+                assert_eq!(id, 1);
+                if let Some(ApRunOutcome::Completed(res)) = outcome {
+                    res.unwrap();
+                }
+                reclaimed = Some(slot);
+            });
+            let slot = reclaimed.unwrap();
+            assert_eq!(fence_count.load(Ordering::Acquire), 1);
+            let settled_wakes = epoch.verify_all_stopped().unwrap();
+
+            if wake_accepted.load(Ordering::Acquire) {
+                let retained = (settled_wakes & (1 << 1)) != 0;
+                assert_ne!(
+                    slot.claimed_wake, retained,
+                    "accepted wake on dormant AP must be either claimed or retained in settled_wakes"
+                );
+            } else {
+                assert!(!slot.claimed_wake);
+                assert_eq!(settled_wakes & (1 << 1), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn persistent_pool_multi_epoch_reuse_with_kill() {
+        struct LoomKicker;
+        impl EpochKicker for LoomKicker {
+            fn send_kick(&self, _mask: u8) -> Result<()> {
+                Ok(())
+            }
+            fn tombstone_kicks(&self) {}
+        }
+
+        #[derive(Debug)]
+        struct ReusableSlot {
+            worker_epochs: usize,
+            host_reclaims: usize,
+        }
+
+        fn ap_epoch_runner(
+            ap_id: u8,
+            slot: &mut ReusableSlot,
+            epoch: Arc<Epoch>,
+            worker: Worker<'static, ()>,
+        ) -> Result<()> {
+            let abort = epoch.arm_abort_guard();
+            assert_eq!(ap_id, 1);
+            slot.worker_epochs += 1;
+            let mut worker = worker.with_lease(());
+            let _ = worker.cycle(|| (), |(), _| ());
+            while worker.wait_parked(None)? != ParkExit::Closed {}
+            if epoch.killed() {
+                return Err(crate::HyperlightError::ExecutionCanceledByHost());
+            }
+            if epoch.aborted() {
+                return Err(new_error!("aborted"));
+            }
+            let settled = worker.settle_effects(|| {})?;
+            settled.mark_stopped()?;
+            abort.disarm();
+            Ok(())
+        }
+
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let host = ExclusiveSharedMemory::new(page_size::get())
+                .unwrap()
+                .build()
+                .0;
+            let pool = ApPool::new(1, ap_epoch_runner);
+            pool.ensure_spawned(1).unwrap();
+            let handle = Arc::new(SmpInterrupt::new());
+            let caller: Arc<dyn InterruptHandle> = handle.clone();
+            let kicks: Arc<dyn EpochKicker> = Arc::new(LoomKicker);
+
+            let t_kill = thread::spawn(move || caller.kill());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut slot = Some(ReusableSlot {
+                worker_epochs: 0,
+                host_reclaims: 0,
+            });
+            let mut staged_epochs = 0usize;
+
+            let mut run_one_epoch =
+                |slot: &mut Option<ReusableSlot>, dormant_start: bool| -> Result<()> {
+                    let epoch = Arc::new(Epoch::new(2, &host).unwrap());
+                    let res = handle.operation(|op_id| {
+                        handle.activate(op_id, Arc::downgrade(&epoch), Arc::downgrade(&kicks))?;
+                        let bsp = epoch.admit(0, ())?;
+                        let bsp_abort = epoch.arm_abort_guard();
+                        if dormant_start {
+                            epoch.register_dormant(1)?;
+                            staged_epochs += 1;
+                            pool.stage_dormant(1, slot.take().unwrap(), epoch.clone())?;
+                            match epoch.prepare_ipi(1, 0xf3)? {
+                                IpiPrep::Coalesced(Some(w1)) => {
+                                    pool.handle().activate_dormant(1, w1);
+                                }
+                                IpiPrep::Coalesced(None) => {}
+                                IpiPrep::Send { pre_gen } => {
+                                    if let Some(w1) =
+                                        epoch.wake_or_activate(1, Some((0xf3, pre_gen)))?
+                                    {
+                                        pool.handle().activate_dormant(1, w1);
+                                    }
+                                }
+                            }
+                        } else {
+                            let ap1 = epoch.admit_arc(1, ())?;
+                            staged_epochs += 1;
+                            pool.stage_running(1, slot.take().unwrap(), epoch.clone(), ap1)?;
+                        }
+                        epoch.finish_runs(deadline, |_| Ok(()))?;
+                        let settled = bsp.settle_effects(|| {})?;
+                        settled.mark_stopped()?;
+                        bsp_abort.disarm();
+                        Ok(())
+                    });
+                    if res.is_err() {
+                        let _ = epoch.cancel_runs(deadline, |_| Ok(()));
+                    }
+                    pool.reclaim_all(|id, mut reclaimed, _outcome| {
+                        assert_eq!(id, 1);
+                        reclaimed.host_reclaims += 1;
+                        *slot = Some(reclaimed);
+                    });
+                    let _ = epoch.wait_idle();
+                    res?;
+                    let _ = epoch.verify_all_stopped()?;
+                    Ok(())
+                };
+
+            let r1 = run_one_epoch(&mut slot, false);
+            assert!(
+                slot.is_some(),
+                "slot must always return to host between epochs"
+            );
+            slot.as_mut().unwrap().host_reclaims += 0;
+            assert!(handle.is_idle());
+            let r2 = run_one_epoch(&mut slot, true);
+            assert!(
+                slot.is_some(),
+                "slot must always return to host after epoch 2"
+            );
+            assert!(handle.is_idle());
+
+            let kill_accepted = t_kill.join().unwrap();
+            if kill_accepted {
+                assert!(
+                    matches!(r1, Err(crate::HyperlightError::ExecutionCanceledByHost()))
+                        || matches!(r2, Err(crate::HyperlightError::ExecutionCanceledByHost()))
+                );
+            } else {
+                assert!(r1.is_ok() && r2.is_ok());
+                assert_eq!(slot.as_ref().unwrap().worker_epochs, 2);
+                assert_eq!(staged_epochs, 2);
+            }
+            assert_eq!(slot.as_ref().unwrap().host_reclaims, staged_epochs);
+        });
+    }
+
+    #[test]
+    fn ipi_coalesce_never_drops_post_run_vector_across_in_exit() {
+        // 1. Exact schedule proof: `prepare_ipi(v)` -> target enters `InRun` (consumes IRR)
+        //    and pauses in `InExit` -> `wake_or_activate` runs -> second `prepare_ipi(v)`
+        //    while target is still in `InExit` MUST return `IpiPrep::Send`, never `Coalesced`.
+        loom::model(|| {
+            let host = ExclusiveSharedMemory::new(page_size::get())
+                .unwrap()
+                .build()
+                .0;
+            let epoch = Arc::new(Epoch::new(2, &host).unwrap());
+            let mut ap1 = epoch.admit_arc(1, ()).unwrap();
+            let kernel_irr = Arc::new(AtomicBool::new(false));
+            let in_exit_gate = Arc::new((loom::sync::Mutex::new(0u8), loom::sync::Condvar::new()));
+
+            let pre_gen = match epoch.prepare_ipi(1, 0xf2).unwrap() {
+                IpiPrep::Send { pre_gen } => pre_gen,
+                IpiPrep::Coalesced(_) => panic!("initial prepare_ipi must send"),
+            };
+            assert_eq!(pre_gen, Some(0));
+            kernel_irr.store(true, Ordering::SeqCst);
+
+            let irr_ap = kernel_irr.clone();
+            let gate_ap = in_exit_gate.clone();
+            let t_ap1 = thread::spawn(move || {
+                ap1.cycle(
+                    || {
+                        // Guest enters KVM_RUN, delivers 0xf2 ISR + EOI (`IRR[0xf2] = 0`).
+                        let _ = irr_ap.swap(false, Ordering::SeqCst);
+                    },
+                    |(), _| {
+                        // AP 1 is now in `Phase::InExit` while Sender A's `wake_or_activate`
+                        // and Sender B's `prepare_ipi(1, 0xf2)` execute.
+                        let mut g = gate_ap.0.lock().unwrap();
+                        *g = 1;
+                        gate_ap.1.notify_all();
+                        while *g < 2 {
+                            g = gate_ap.1.wait(g).unwrap();
+                        }
+                    },
+                )
+                .unwrap();
+            });
+
+            {
+                let mut g = in_exit_gate.0.lock().unwrap();
+                while *g < 1 {
+                    g = in_exit_gate.1.wait(g).unwrap();
+                }
+            }
+            // Sender A finishes `wake_or_activate` AFTER AP 1 exited `InRun -> InExit`.
+            epoch.wake_or_activate(1, Some((0xf2, pre_gen))).unwrap();
+            // Sender B posts a new shootdown while AP 1 is still in `InExit`: MUST NOT coalesce!
+            match epoch.prepare_ipi(1, 0xf2).unwrap() {
+                IpiPrep::Send {
+                    pre_gen: second_gen,
+                } => {
+                    assert_eq!(second_gen, Some(1));
+                    kernel_irr.store(true, Ordering::SeqCst);
+                    epoch.wake_or_activate(1, Some((0xf2, second_gen))).unwrap();
+                }
+                IpiPrep::Coalesced(_) => {
+                    panic!("post-InRun IPI falsely coalesced while kernel IRR[0xf2] == 0")
+                }
+            }
+            assert!(kernel_irr.load(Ordering::SeqCst));
+            // A third 0xf2 before AP 1 re-enters `InRun` IS safely coalesced (`IRR[0xf2] == 1`).
+            assert!(matches!(
+                epoch.prepare_ipi(1, 0xf2).unwrap(),
+                IpiPrep::Coalesced(None)
+            ));
+            assert!(kernel_irr.load(Ordering::SeqCst));
+
+            {
+                let mut g = in_exit_gate.0.lock().unwrap();
+                *g = 2;
+                in_exit_gate.1.notify_all();
+            }
+            t_ap1.join().unwrap();
+        });
+
+        // 2. Concurrent multi-thread schedule exploration: Sender A races AP 1's `cycle`
+        //    (`InRun -> InExit`), then Sender B issues a fresh `0xf2` after AP 1 exits `InRun`.
+        //    Across all Loom schedules, `kernel_irr` MUST be `true` after Sender B finishes.
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let host = ExclusiveSharedMemory::new(page_size::get())
+                .unwrap()
+                .build()
+                .0;
+            let epoch = Arc::new(Epoch::new(2, &host).unwrap());
+            let mut ap1 = epoch.admit_arc(1, ()).unwrap();
+            let kernel_irr = Arc::new(AtomicBool::new(false));
+            let post_run = Arc::new((loom::sync::Mutex::new(0u8), loom::sync::Condvar::new()));
+
+            let send_ipi_sim =
+                |ep: &Arc<Epoch>, irr: &AtomicBool| match ep.prepare_ipi(1, 0xf2).unwrap() {
+                    IpiPrep::Coalesced(_) => {}
+                    IpiPrep::Send { pre_gen } => {
+                        irr.store(true, Ordering::SeqCst);
+                        ep.wake_or_activate(1, Some((0xf2, pre_gen))).unwrap();
+                    }
+                };
+
+            let ep_a = epoch.clone();
+            let irr_a = kernel_irr.clone();
+            let t_sender_a = thread::spawn(move || {
+                send_ipi_sim(&ep_a, &irr_a);
+            });
+
+            let irr_ap = kernel_irr.clone();
+            let post_ap = post_run.clone();
+            let t_ap1 = thread::spawn(move || {
+                ap1.cycle(
+                    || {
+                        let _ = irr_ap.swap(false, Ordering::SeqCst);
+                    },
+                    |(), _| {
+                        let mut g = post_ap.0.lock().unwrap();
+                        *g = 1;
+                        post_ap.1.notify_all();
+                        while *g < 2 {
+                            g = post_ap.1.wait(g).unwrap();
+                        }
+                    },
+                )
+                .unwrap();
+            });
+
+            {
+                let mut g = post_run.0.lock().unwrap();
+                while *g < 1 {
+                    g = post_run.1.wait(g).unwrap();
+                }
+            }
+            // AP 1 has left `InRun` and is in `InExit` while `t_sender_a` may still be
+            // between `signal_msi` and `wake_or_activate` (or already done).
+            send_ipi_sim(&epoch, &kernel_irr);
+            t_sender_a.join().unwrap();
+
+            assert!(
+                kernel_irr.load(Ordering::SeqCst),
+                "Sender B's post-InRun IPI must leave kernel IRR[0xf2] == 1 on every schedule"
+            );
+
+            {
+                let mut g = post_run.0.lock().unwrap();
+                *g = 2;
+                post_run.1.notify_all();
+            }
+            t_ap1.join().unwrap();
         });
     }
 }
