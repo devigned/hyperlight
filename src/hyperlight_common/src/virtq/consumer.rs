@@ -422,6 +422,49 @@ pub struct VirtqConsumer<M, N> {
     next_token: u32,
 }
 
+/// Serializable state of a stopped [`VirtqConsumer`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtqConsumerState {
+    /// Next sequence number assigned to a polled chain.
+    pub next_token: u32,
+    /// Underlying packed-ring consumer state.
+    pub ring: RingConsumerState,
+}
+
+impl<M: MemOps, N> VirtqConsumer<M, N> {
+    /// Whether this consumer holds zero detached in-flight chains.
+    #[inline]
+    pub fn has_no_inflight(&self) -> bool {
+        self.inner.num_inflight() == 0
+    }
+
+    /// Export stopped consumer state after validating ring and descriptor bounds.
+    pub fn export_stopped<F>(&self, validate_buf: F) -> Result<VirtqConsumerState, VirtqError>
+    where
+        F: FnMut(u16, BufferElement) -> bool,
+    {
+        Ok(VirtqConsumerState {
+            next_token: self.next_token,
+            ring: self.inner.export_stopped(validate_buf)?,
+        })
+    }
+
+    /// Import stopped consumer state onto a matching ring and payload binding.
+    pub fn import_stopped<F>(
+        &mut self,
+        state: &VirtqConsumerState,
+        validate_buf: F,
+    ) -> Result<(), VirtqError>
+    where
+        F: FnMut(u16, BufferElement) -> bool,
+    {
+        self.inner.import_stopped(&state.ring, validate_buf)?;
+        self.next_token = state.next_token;
+        Ok(())
+    }
+}
+
 impl<M: MemOps + Clone, N: Notifier> VirtqConsumer<M, N> {
     /// Create a new virtqueue consumer.
     ///
@@ -1749,5 +1792,198 @@ mod tests {
 
         // SAFETY: The consumer and both failed-completion handles are gone.
         unsafe { refresh_empty(&mut producer) };
+    }
+
+    #[test]
+    fn stopped_state_round_trips_wrapped_cursors_tokens_and_queued_buffers() {
+        let ring = make_ring(4);
+        let layout = ring.layout();
+        let mem = ring.mem();
+        let pool_base = mem.base_addr() + Layout::query_size(ring.len()) as u64 + 0x100;
+        let pool_end = pool_base + 0x8000;
+        let pool_layout = SlotLayout::new(pool_base, 128, 0x8000 / 128).unwrap();
+        let pool = SlotPool::new(pool_layout).unwrap();
+        let mut producer =
+            VirtqProducer::new(layout, mem.clone(), TestNotifier::new(), pool.clone());
+        let mut consumer = VirtqConsumer::new(layout, mem.clone(), TestNotifier::new());
+        consumer.next_token = u32::MAX - 1;
+
+        // Each readable+writable chain consumes 2 descriptors, so 3 chains advance 6 slots
+        // (`6 % 4 == 2`, `6 / 4 == 1` odd wrap -> `wrap = false`), and `next_token` wraps
+        // across `u32::MAX -> 0 -> 1`.
+        for _ in 0..3 {
+            let mut chain = producer.chain().readable(8).writable(16).build().unwrap();
+            chain.write_all(b"payload!").unwrap();
+            producer.submit(chain).unwrap();
+            let (recv, reply) = consumer.poll(64).unwrap().unwrap();
+            let ReplyChain::Writable(mut wc) = reply else {
+                panic!("expected writable");
+            };
+            wc.write_all(b"ok").unwrap();
+            consumer.complete(recv, wc).unwrap();
+            assert!(producer.poll().unwrap().is_some());
+        }
+        assert_eq!(consumer.avail_cursor().head(), 2);
+        assert!(!consumer.avail_cursor().wrap());
+        assert_eq!(consumer.next_token, 1);
+
+        consumer
+            .set_avail_suppression(SuppressionKind::Descriptor(consumer.avail_cursor()))
+            .unwrap();
+
+        // Queue two guest-posted H2G-like writable chains at `(head = 2, wrap = false)` and
+        // `(head = 3, wrap = false)`, leaving slot 0 in `used(wrap = false)` so a fresh
+        // un-imported consumer at `(head = 0, wrap = true)` sees nothing while the imported
+        // consumer polls across the `3 -> 0 (wrap: false -> true)` boundary.
+        let posted_a = producer
+            .submit(producer.chain().writable(128).build().unwrap())
+            .unwrap();
+        let posted_b = producer
+            .submit(producer.chain().writable(128).build().unwrap())
+            .unwrap();
+
+        let in_pool = |_: u16, elem: BufferElement| {
+            elem.len > 0
+                && elem.addr >= pool_base
+                && elem
+                    .addr
+                    .checked_add(u64::from(elem.len))
+                    .is_some_and(|end| end <= pool_end)
+        };
+        let exported = consumer.export_stopped(in_pool).unwrap();
+        let mut scratch_buf = [0u8; 512];
+        let encoded = postcard::to_slice(&exported, &mut scratch_buf).unwrap();
+        let decoded: VirtqConsumerState = postcard::from_bytes(encoded).unwrap();
+        assert_eq!(decoded, exported);
+
+        // Copy shared memory into an independent destination backing at the same GVA base.
+        let total = Layout::query_size(ring.len()) + Descriptor::ALIGN + 0x8100;
+        let dst_mem = TestMem::with_base(total, mem.base_addr());
+        let mut snap = vec![0u8; total];
+        mem.read(mem.base_addr(), &mut snap).unwrap();
+        dst_mem.write(dst_mem.base_addr(), &snap).unwrap();
+
+        let mut dst_consumer = VirtqConsumer::new(layout, dst_mem.clone(), TestNotifier::new());
+        // Fresh consumer would start at head=0, wrap=true, next_token=0 and fail to see `posted_a`.
+        assert!(dst_consumer.poll(64).unwrap().is_none());
+
+        dst_consumer.import_stopped(&decoded, in_pool).unwrap();
+        assert_eq!(dst_consumer.avail_cursor(), consumer.avail_cursor());
+        assert_eq!(dst_consumer.used_cursor(), consumer.used_cursor());
+
+        let (recv1, reply1) = dst_consumer.poll(0).unwrap().unwrap();
+        assert_eq!(
+            recv1.token(),
+            Token {
+                seq: 1,
+                id: posted_a.id
+            }
+        );
+        let ReplyChain::Writable(mut wc1) = reply1 else {
+            panic!("expected writable");
+        };
+        wc1.write_all(b"first-move-call").unwrap();
+        dst_consumer.complete(recv1, wc1).unwrap();
+
+        let (recv2, reply2) = dst_consumer.poll(0).unwrap().unwrap();
+        assert_eq!(
+            recv2.token(),
+            Token {
+                seq: 2,
+                id: posted_b.id
+            }
+        );
+        dst_consumer.complete(recv2, reply2).unwrap();
+        assert!(dst_consumer.poll(0).unwrap().is_none());
+
+        // Copy destination ring back to verify the guest producer polls both completions cleanly.
+        dst_mem.read(dst_mem.base_addr(), &mut snap).unwrap();
+        mem.write(mem.base_addr(), &snap).unwrap();
+        let used1 = producer.poll().unwrap().unwrap();
+        assert_eq!(used1.token(), posted_a);
+        assert_eq!(used1.to_bytes().unwrap().as_ref(), b"first-move-call");
+        let used2 = producer.poll().unwrap().unwrap();
+        assert_eq!(used2.token(), posted_b);
+    }
+
+    #[test]
+    fn stopped_state_rejects_detached_chains_bad_bounds_and_tampered_fields() {
+        let ring = make_ring(4);
+        let (mut producer, mut consumer, _notifier) = make_test_producer(&ring);
+        let chain = producer.chain().writable(32).build().unwrap();
+        producer.submit(chain).unwrap();
+
+        // Detached chain (`num_inflight > 0`) must refuse export.
+        let (recv, reply) = consumer.poll(0).unwrap().unwrap();
+        assert!(!consumer.has_no_inflight());
+        assert!(consumer.export_stopped(|_, _| true).is_err());
+        consumer.complete(recv, reply).unwrap();
+        producer.drain(drop).unwrap();
+        assert!(consumer.has_no_inflight());
+
+        let valid = consumer.export_stopped(|_, _| true).unwrap();
+
+        // Non-zero inflight, non-zero id_num, mismatched cursors, bad layout, bad flags all fail.
+        let mut inflight = valid.clone();
+        inflight.ring.num_inflight = 1;
+        assert!(consumer.import_stopped(&inflight, |_, _| true).is_err());
+
+        let mut bad_id_num = valid.clone();
+        bad_id_num.ring.id_num[0] = 1;
+        assert!(consumer.import_stopped(&bad_id_num, |_, _| true).is_err());
+
+        let mut cursor_mismatch = valid.clone();
+        cursor_mismatch.ring.used_cursor.head = (valid.ring.used_cursor.head + 1) % 4;
+        assert!(
+            consumer
+                .import_stopped(&cursor_mismatch, |_, _| true)
+                .is_err()
+        );
+
+        let mut bad_head = valid.clone();
+        bad_head.ring.avail_cursor.head = 4;
+        bad_head.ring.used_cursor.head = 4;
+        assert!(consumer.import_stopped(&bad_head, |_, _| true).is_err());
+
+        let mut bad_shadow = valid.clone();
+        bad_shadow.ring.event_flags_shadow = EventFlags::DISABLE.bits();
+        assert!(consumer.import_stopped(&bad_shadow, |_, _| true).is_err());
+
+        // Out-of-bounds queued buffer is rejected on both export and import without mutating state.
+        let chain2 = producer.chain().writable(32).build().unwrap();
+        producer.submit(chain2).unwrap();
+        assert!(consumer.export_stopped(|_, _| false).is_err());
+        consumer.next_token = 77;
+        assert!(consumer.import_stopped(&valid, |_, _| false).is_err());
+        assert_eq!(consumer.next_token, 77);
+
+        let (recv2, reply2) = consumer.poll(0).unwrap().unwrap();
+        consumer.complete(recv2, reply2).unwrap();
+        producer.drain(drop).unwrap();
+
+        // Multi-descriptor chain with unavailable tail or mismatched tail ID is rejected.
+        let multi = producer.chain().writable(32).writable(32).build().unwrap();
+        producer.submit(multi).unwrap();
+        let multi_valid = consumer.export_stopped(|_, _| true).unwrap();
+        let tail_idx = (consumer.avail_cursor().head() + 1) % 4;
+        let saved_tail = ring.read_desc(tail_idx);
+
+        let mut unavail_tail = saved_tail;
+        unavail_tail.mark_used(true);
+        ring.write_desc(tail_idx, unavail_tail);
+        assert!(consumer.export_stopped(|_, _| true).is_err());
+        assert!(consumer.import_stopped(&multi_valid, |_, _| true).is_err());
+
+        let mut wrong_id_tail = saved_tail;
+        wrong_id_tail.id = (saved_tail.id + 1) % 4;
+        ring.write_desc(tail_idx, wrong_id_tail);
+        assert!(consumer.export_stopped(|_, _| true).is_err());
+        assert!(consumer.import_stopped(&multi_valid, |_, _| true).is_err());
+
+        ring.write_desc(tail_idx, saved_tail);
+        assert!(consumer.export_stopped(|_, _| true).is_ok());
+        let (recv_multi, reply_multi) = consumer.poll(0).unwrap().unwrap();
+        consumer.complete(recv_multi, reply_multi).unwrap();
+        producer.drain(drop).unwrap();
     }
 }
