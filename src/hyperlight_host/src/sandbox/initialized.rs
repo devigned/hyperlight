@@ -7,9 +7,9 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(feature = "streams")]
 use std::pin::pin;
+use std::sync::Arc;
 #[cfg(feature = "streams")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 #[cfg(feature = "streams")]
 use std::task::{Context, Poll, Wake, Waker};
 #[cfg(feature = "streams")]
@@ -98,7 +98,7 @@ pub struct Sandbox {
     /// A prepared progress turn must run before the next request is posted.
     #[cfg(feature = "streams")]
     progress_pending: bool,
-    pub(crate) host_funcs: Arc<Mutex<FunctionRegistry>>,
+    pub(crate) host_funcs: Arc<FunctionRegistry>,
     pub(crate) mem_mgr: SandboxMemoryManager<HostSharedMemory>,
     vm: HyperlightVm,
     /// If the current state of the sandbox has been captured in a snapshot,
@@ -215,7 +215,7 @@ impl Sandbox {
     #[allow(deprecated)]
     #[instrument(skip_all, parent = Span::current(), level = "Trace")]
     pub(super) fn from_uninit(
-        host_funcs: Arc<Mutex<FunctionRegistry>>,
+        host_funcs: Arc<FunctionRegistry>,
         mgr: SandboxMemoryManager<HostSharedMemory>,
         vm: HyperlightVm,
         config: crate::sandbox::SandboxConfiguration,
@@ -338,7 +338,7 @@ impl Sandbox {
         }
         Self::build_from_snapshot(
             snapshot,
-            Arc::new(Mutex::new(host_funcs.into_inner())),
+            Arc::new(host_funcs.into_inner()),
             config.unwrap_or_default(),
         )
     }
@@ -346,21 +346,21 @@ impl Sandbox {
     #[allow(deprecated)]
     fn build_from_snapshot(
         snapshot: Arc<Snapshot>,
-        host_funcs: Arc<Mutex<FunctionRegistry>>,
+        host_funcs: Arc<FunctionRegistry>,
         mut config: crate::sandbox::SandboxConfiguration,
     ) -> Result<Self> {
         use rand::RngExt;
 
+        if config.get_num_vcpus() > 1 {
+            return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                requested: config.get_num_vcpus(),
+            });
+        }
         use crate::sandbox::uninitialized_evolve::set_up_hypervisor_partition;
 
         // Validate that the provided host functions are a superset of
         // those required by the snapshot.
-        {
-            let host_funcs = host_funcs
-                .try_lock()
-                .map_err(|e| crate::new_error!("Error locking host_funcs: {}", e))?;
-            snapshot.validate_host_functions(&host_funcs)?;
-        }
+        snapshot.validate_host_functions(&host_funcs)?;
 
         let stack_top_gva = snapshot.stack_top_gva();
         // Overwrite the layout fields from the snapshot.
@@ -610,10 +610,7 @@ impl Sandbox {
             .get_msr_reset_state()
             .map_err(|e| HyperlightError::HyperlightVmError(e.into()))?;
         let next_action = self.vm.get_next_action();
-        let host_functions = (&*self.host_funcs.try_lock().map_err(|e| {
-            crate::new_error!("Error locking host_funcs at {}:{}: {}", file!(), line!(), e)
-        })?)
-            .into();
+        let host_functions = (&*self.host_funcs).into();
 
         let memory_snapshot = self.mem_mgr.snapshot(
             mapped_regions_vec,
@@ -816,13 +813,7 @@ impl Sandbox {
         // However, out of an abundance of caution, the optimisation
         // is presently disabled.
 
-        {
-            let host_funcs = self
-                .host_funcs
-                .try_lock()
-                .map_err(|e| crate::new_error!("Error locking host_funcs: {}", e))?;
-            snapshot.validate_host_functions(&host_funcs)?;
-        }
+        snapshot.validate_host_functions(&self.host_funcs)?;
 
         let sregs = snapshot.sregs().ok_or_else(|| {
             HyperlightError::Error("snapshot from running sandbox should have sregs".to_string())

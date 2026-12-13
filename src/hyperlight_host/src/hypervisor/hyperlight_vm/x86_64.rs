@@ -3,7 +3,7 @@
 
 #[cfg(gdb)]
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tracing::{Span, instrument};
 use tracing_core::LevelFilter;
@@ -171,7 +171,7 @@ impl HyperlightVm {
         &mut self,
         seed: u64,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: &Arc<Mutex<FunctionRegistry>>,
+        host_funcs: &FunctionRegistry,
         guest_max_log_level: Option<LevelFilter>,
     ) -> std::result::Result<(), InitializeError> {
         let NextAction::Initialise(initialise) = self.next_action else {
@@ -252,7 +252,7 @@ impl HyperlightVm {
     pub(crate) fn dispatch_call_from_host(
         &mut self,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: &Arc<Mutex<FunctionRegistry>>,
+        host_funcs: &FunctionRegistry,
     ) -> std::result::Result<(), DispatchGuestCallError> {
         let NextAction::Call(dispatch_func_addr) = self.next_action else {
             return Err(DispatchGuestCallError::Uninitialized);
@@ -857,7 +857,7 @@ pub(super) mod debug {
 #[cfg(test)]
 #[allow(clippy::needless_range_loop, deprecated)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use hyperlight_common::vmem::{self, BasicMapping, Mapping, MappingKind};
     use rand::RngExt;
@@ -882,7 +882,7 @@ mod tests {
     struct TestVmContext {
         vm: HyperlightVm,
         hshm: SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: Arc<Mutex<FunctionRegistry>>,
+        host_funcs: Arc<FunctionRegistry>,
     }
 
     // ==========================================================================
@@ -1503,7 +1503,7 @@ mod tests {
 
         let seed = rand::rng().random::<u64>();
 
-        let host_funcs = Arc::new(Mutex::new(FunctionRegistry::default()));
+        let host_funcs = Arc::new(FunctionRegistry::default());
 
         vm.initialise(seed, &mut hshm, &host_funcs, None).unwrap();
 

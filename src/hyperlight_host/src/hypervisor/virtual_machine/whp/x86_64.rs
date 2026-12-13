@@ -34,7 +34,7 @@ use crate::hypervisor::surrogate_process_manager::{
 use crate::hypervisor::virtual_machine::x86_64::hw_interrupts::{self, TimerThread};
 use crate::hypervisor::virtual_machine::{
     CreateVmError, HypervisorError, MapMemoryError, RegisterError, RunVcpuError, UnmapMemoryError,
-    VirtualMachine, VmExit, XSAVE_MIN_SIZE,
+    Vcpu, VirtualMachine, VmExit, XSAVE_MIN_SIZE,
 };
 use crate::hypervisor::wrappers::HandleWrapper;
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
@@ -537,6 +537,13 @@ impl VirtualMachine for WhpVm {
         Ok(())
     }
 
+    /// Get the partition handle for this VM
+    fn partition_handle(&self) -> WHV_PARTITION_HANDLE {
+        self.partition
+    }
+}
+
+impl Vcpu for WhpVm {
     #[expect(non_upper_case_globals, reason = "Windows API constant are lower case")]
     fn run_vcpu(
         &mut self,
@@ -1144,11 +1151,6 @@ impl VirtualMachine for WhpVm {
         }
 
         Ok(())
-    }
-
-    /// Get the partition handle for this VM
-    fn partition_handle(&self) -> WHV_PARTITION_HANDLE {
-        self.partition
     }
 }
 

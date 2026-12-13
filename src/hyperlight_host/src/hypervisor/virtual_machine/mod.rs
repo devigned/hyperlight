@@ -481,9 +481,36 @@ pub enum HvfSyncError {
     SyncInvariant(String),
 }
 
-/// Trait for single-vCPU VMs. Provides a common interface for basic VM operations.
-/// Abstracts over differences between KVM, MSHV and WHP implementations.
-pub(crate) trait VirtualMachine: Debug + Send {
+/// Partition-wide memory operations, shared by all vCPUs of one VM.
+///
+/// Methods take `&self`, so a partition can be held in an `Arc` by several
+/// vCPUs. Only backends whose kernel interface permits concurrent memory
+/// slot updates implement it.
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
+pub(crate) trait VmPartition: Debug + Send + Sync {
+    /// Map memory region into this partition. Implementations must leave the
+    /// slot unused when they return an error.
+    ///
+    /// # Safety
+    /// Same contract as [`VirtualMachine::map_memory`].
+    unsafe fn map_memory(
+        &self,
+        region: (u32, &MemoryRegion),
+    ) -> std::result::Result<(), MapMemoryError>;
+
+    /// Unmap a region previously mapped with `map_memory`.
+    fn unmap_memory(
+        &self,
+        region: (u32, &MemoryRegion),
+    ) -> std::result::Result<(), UnmapMemoryError>;
+}
+
+/// A single-vCPU VM: one partition paired with the vCPU that runs in it.
+///
+/// This is the unit `HyperlightVm` owns. Partition-wide operations live here
+/// and vCPU-local execution and register state live in [`Vcpu`]. Backends keep
+/// their partition and vCPU thread affinity inside one object.
+pub(crate) trait VirtualMachine: Vcpu {
     /// Map memory region into this VM. Implementations must leave the slot
     /// unused when they return an error.
     ///
@@ -504,6 +531,14 @@ pub(crate) trait VirtualMachine: Debug + Send {
         region: (u32, &MemoryRegion),
     ) -> std::result::Result<(), UnmapMemoryError>;
 
+    /// Get partition handle
+    #[cfg(target_os = "windows")]
+    fn partition_handle(&self) -> crate::bindings::WHV_PARTITION_HANDLE;
+}
+
+/// vCPU-local execution and register state. A vCPU is `Send` and is driven
+/// by one thread at a time.
+pub(crate) trait Vcpu: Debug + Send {
     /// Runs the vCPU until it exits.
     /// Note: this function emits traces spans for guests
     /// and the span setup is called right before the run virtual processor call of each hypervisor
@@ -591,9 +626,6 @@ pub(crate) trait VirtualMachine: Debug + Send {
     fn reset_vcpu(&mut self) -> std::result::Result<(), ResetVcpuError> {
         Err(ResetVcpuError::NotSupported)
     }
-    /// Get partition handle
-    #[cfg(target_os = "windows")]
-    fn partition_handle(&self) -> crate::bindings::WHV_PARTITION_HANDLE;
 
     /// Replaces the interrupt handle that `run_vcpu` updates.
     #[cfg(hvf)]

@@ -47,8 +47,8 @@ use crate::hypervisor::virtual_machine::XSAVE_BUFFER_SIZE;
 #[cfg(feature = "hw-interrupts")]
 use crate::hypervisor::virtual_machine::x86_64::hw_interrupts::TimerThread;
 use crate::hypervisor::virtual_machine::{
-    CreateVmError, MapMemoryError, RegisterError, RunVcpuError, UnmapMemoryError, VirtualMachine,
-    VmExit,
+    CreateVmError, MapMemoryError, RegisterError, RunVcpuError, UnmapMemoryError, Vcpu,
+    VirtualMachine, VmExit,
 };
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
 #[cfg(feature = "trace_guest")]
@@ -250,7 +250,9 @@ impl VirtualMachine for MshvVm {
             .unmap_user_memory(mshv_region)
             .map_err(|e| UnmapMemoryError::Hypervisor(e.into()))
     }
+}
 
+impl Vcpu for MshvVm {
     #[cfg_attr(not(feature = "hw-interrupts"), allow(clippy::never_loop))]
     fn run_vcpu(
         &mut self,

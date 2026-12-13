@@ -2,13 +2,13 @@
 // Copyright 2025 The Hyperlight Authors.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hyperlight_common::func::ValueTuple;
 use tracing_core::LevelFilter;
 
-use crate::func::HostFunction;
+use crate::func::{HostFunction, IntoConcurrentHostFunction};
 use crate::mem::memory_region::MemoryRegion;
 use crate::sandbox::MemoryResetStrategy;
 #[allow(deprecated)]
@@ -165,7 +165,7 @@ impl SandboxBuilder {
             Source::GuestBinary(guest_binary) => {
                 let mut uninitialized_sandbox = UninitializedSandbox::new(guest_binary, Some(cfg))?;
 
-                uninitialized_sandbox.host_funcs = Arc::new(Mutex::new(host_funcs.into_inner()));
+                uninitialized_sandbox.host_funcs = Arc::new(host_funcs.into_inner());
 
                 for (path, guest_base) in mapped_file_cow {
                     uninitialized_sandbox.map_file_cow(&path, guest_base)?;
@@ -290,6 +290,18 @@ impl SandboxBuilder {
             .inner_mut()
             .register_host_function(name, entry);
         self
+    }
+
+    /// Registers a host function that guest calls may run concurrently.
+    ///
+    /// The function is not wrapped in a mutex, so it must synchronize its own
+    /// shared state.
+    pub fn concurrent_host_function<Args: ValueTuple, Output: ValueTuple>(
+        self,
+        name: impl AsRef<str>,
+        host_func: impl IntoConcurrentHostFunction<Output, Args>,
+    ) -> Self {
+        self.host_function(name, HostFunction::concurrent(host_func))
     }
 
     /// Registers the special "HostPrint" function for guest printing.
@@ -499,6 +511,22 @@ impl SandboxBuilder {
     #[cfg(target_os = "linux")]
     pub fn get_interrupt_vcpu_sigrtmin_offset(&self) -> u8 {
         self.cfg.get_interrupt_vcpu_sigrtmin_offset()
+    }
+
+    /// Set the number of logical vCPUs. The default is 1.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless `1 <= count <= 64`. Counts above 1 require an
+    /// SMP-capable guest and backend.
+    pub fn num_vcpus(mut self, count: u32) -> Result<Self> {
+        self.cfg.set_num_vcpus(count)?;
+        Ok(self)
+    }
+
+    /// The configured number of logical vCPUs.
+    pub fn get_num_vcpus(&self) -> u32 {
+        self.cfg.get_num_vcpus()
     }
 
     /// Toggle guest core dump generation.
