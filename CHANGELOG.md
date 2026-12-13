@@ -4,6 +4,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Prerelease] - Unreleased
 
+### Added
+* Add `SandboxBuilder::build_kvm_smp`, `build_kvm_smp_with_initrd`, and `build_kvm_smp_with_cpl0_syscalls` to run 2 to 8 vCPU SMP ELF guests on Linux x86-64 KVM with split irqchip, sealed `memfd` copy-on-write image backings, read-only initrd apertures, and optional same-privilege `syscall` entry. See [SMP ABI](docs/smp-abi.md).
+* Add linear single-use 1-to-1 stopped-machine live move (`PausedMachine`, `StoppedMoveGuestProfile`, `FrozenContinuation`, `Sandbox::{pause_kvm_smp, resume_paused_kvm_smp, move_kvm_smp}`, and `SandboxBuilder::restore_paused_kvm_smp`) with sparse 4 KiB zero-page elision and persistent `InterruptHandle` cancellation. See [SMP ABI](docs/smp-abi.md).
+* Add `register_concurrent_host_function` and `SandboxBuilder::concurrent_host_function` to run `Fn + Send + Sync` host functions concurrently across vCPUs while keeping `FnMut` registrations serialized per function.
+
+### Changed
+* `SharedMemory::with_exclusivity` lends a mutable byte slice for the duration of the callback, and `GuestSharedMemory::execution_lock` exposes the guest execution lock.
+
 ## [v0.20.0] - 2026-12-09
 
 ### Added
