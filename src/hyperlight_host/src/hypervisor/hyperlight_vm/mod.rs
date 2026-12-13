@@ -13,7 +13,7 @@ pub(crate) mod test_support;
 #[cfg(gdb)]
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use hyperlight_common::log_level::GuestLogFilter;
 use tracing_core::LevelFilter;
@@ -622,7 +622,7 @@ impl HyperlightVm {
     pub(super) fn run(
         &mut self,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: &Arc<Mutex<FunctionRegistry>>,
+        host_funcs: &FunctionRegistry,
     ) -> std::result::Result<(), RunVmError> {
         // Keeps the trace context and open spans
         #[cfg(feature = "trace_guest")]
@@ -832,7 +832,7 @@ impl HyperlightVm {
     fn handle_io(
         &mut self,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: &Arc<Mutex<FunctionRegistry>>,
+        host_funcs: &FunctionRegistry,
         port: u16,
         data: Vec<u8>,
     ) -> std::result::Result<(), HandleIoError> {

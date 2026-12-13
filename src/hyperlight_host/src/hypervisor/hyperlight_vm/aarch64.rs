@@ -114,7 +114,7 @@ impl HyperlightVm {
         &mut self,
         seed: u64,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: &Arc<std::sync::Mutex<FunctionRegistry>>,
+        host_funcs: &FunctionRegistry,
         guest_max_log_level: Option<tracing_core::LevelFilter>,
     ) -> Result<(), InitializeError> {
         let NextAction::Initialise(initialise) = self.next_action else {
@@ -149,7 +149,7 @@ impl HyperlightVm {
     pub(crate) fn dispatch_call_from_host(
         &mut self,
         mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-        host_funcs: &Arc<std::sync::Mutex<FunctionRegistry>>,
+        host_funcs: &FunctionRegistry,
     ) -> Result<(), DispatchGuestCallError> {
         let NextAction::Call(dispatch_func_addr) = self.next_action else {
             return Err(DispatchGuestCallError::Uninitialized);

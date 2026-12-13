@@ -60,7 +60,7 @@ mod tests {
     use hyperlight_testing::simple_guest_as_pathbuf;
 
     use crate::sandbox::uninitialized::GuestBinary;
-    use crate::{Sandbox, UninitializedSandbox, new_error};
+    use crate::{Sandbox, UninitializedSandbox};
 
     #[test]
     fn check_create_and_use_sandbox_on_different_threads() {
@@ -86,15 +86,9 @@ mod tests {
                     let uninitialized_sandbox = uq.pop().unwrap_or_else(|| {
                         panic!("Failed to pop UninitializedSandbox thread {}", i)
                     });
-                    let host_funcs = uninitialized_sandbox
-                        .host_funcs
-                        .try_lock()
-                        .map_err(|_| new_error!("Error locking"));
-
-                    assert!(host_funcs.is_ok());
+                    let host_funcs = uninitialized_sandbox.host_funcs.as_ref();
 
                     host_funcs
-                        .unwrap()
                         .host_print(format!(
                             "Printing from UninitializedSandbox on Thread {}\n",
                             i
@@ -123,15 +117,9 @@ mod tests {
                     let sandbox = sq
                         .pop()
                         .unwrap_or_else(|| panic!("Failed to pop Sandbox thread {}", i));
-                    let host_funcs = sandbox
-                        .host_funcs
-                        .try_lock()
-                        .map_err(|_| new_error!("Error locking"));
-
-                    assert!(host_funcs.is_ok());
+                    let host_funcs = sandbox.host_funcs.as_ref();
 
                     host_funcs
-                        .unwrap()
                         .host_print(format!("Print from Sandbox on Thread {}\n", i))
                         .unwrap();
                 })

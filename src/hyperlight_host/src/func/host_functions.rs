@@ -28,19 +28,42 @@ impl Registerable for UninitializedSandbox {
         name: &str,
         hf: impl Into<HostFunction<Output, Args>>,
     ) -> Result<()> {
-        let mut hfs = self
-            .host_funcs
-            .try_lock()
-            .map_err(|e| new_error!("Error locking at {}:{}: {}", file!(), line!(), e))?;
-
         let entry = FunctionEntry {
             function: hf.into().into(),
             parameter_types: Args::TYPE,
             return_type: Output::TYPE,
         };
 
-        (*hfs).register_host_function(name.to_string(), entry);
+        Arc::make_mut(&mut self.host_funcs).register_host_function(name.to_string(), entry);
         Ok(())
+    }
+}
+
+impl UninitializedSandbox {
+    /// Register a host function that guest calls may run concurrently.
+    ///
+    /// Unlike [`Registerable::register_host_function`], the function is not
+    /// wrapped in a mutex, so it must synchronize its own shared state.
+    pub fn register_concurrent_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
+        &mut self,
+        name: &str,
+        func: impl IntoConcurrentHostFunction<Output, Args>,
+    ) -> Result<()> {
+        self.register_host_function(name, HostFunction::concurrent(func))
+    }
+}
+
+impl crate::HostFunctions {
+    /// Register a host function that guest calls may run concurrently.
+    ///
+    /// The function is not wrapped in a mutex, so it must synchronize its own
+    /// shared state.
+    pub fn register_concurrent_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
+        &mut self,
+        name: &str,
+        func: impl IntoConcurrentHostFunction<Output, Args>,
+    ) -> Result<()> {
+        self.register_host_function(name, HostFunction::concurrent(func))
     }
 }
 
@@ -59,28 +82,23 @@ impl Registerable for UninitializedSandbox {
 /// In those cases the caller never had a chance to register up front,
 /// so we expose the same trait implementation here for late
 /// registration.
-/// The guest's host-function dispatcher resolves by name at call
-/// time, so inserting into the registry after the sandbox is built is
-/// semantically safe as long as the first host-function invocation
-/// happens after registration completes.
+/// The guest's host-function dispatcher resolves by name against the registry
+/// the sandbox owns. Registration takes `&mut self`, so no call is in flight,
+/// and later calls see the updated registry. A registry shared with another
+/// sandbox is copied first.
 impl Registerable for crate::Sandbox {
     fn register_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
         &mut self,
         name: &str,
         hf: impl Into<HostFunction<Output, Args>>,
     ) -> Result<()> {
-        let mut hfs = self
-            .host_funcs
-            .try_lock()
-            .map_err(|e| new_error!("Error locking at {}:{}: {}", file!(), line!(), e))?;
-
         let entry = FunctionEntry {
             function: hf.into().into(),
             parameter_types: Args::TYPE,
             return_type: Output::TYPE,
         };
 
-        (*hfs).register_host_function(name.to_string(), entry);
+        Arc::make_mut(&mut self.host_funcs).register_host_function(name.to_string(), entry);
 
         // Registration mutates the host-function set captured in
         // snapshots. Invalidate the cached snapshot so the next
@@ -143,8 +161,25 @@ where
     func: Arc<dyn Function<Output, Args, HyperlightError> + Send + Sync + 'static>,
 }
 
+/// A shared handle to a type-erased host function.
+#[derive(Clone)]
 pub(crate) struct TypeErasedHostFunction {
-    func: Box<dyn Fn(Vec<ParameterValue>) -> Result<ReturnValue> + Send + Sync + 'static>,
+    func: Arc<dyn Fn(Vec<ParameterValue>) -> Result<ReturnValue> + Send + Sync + 'static>,
+}
+
+/// Conversion of a `Fn + Send + Sync` closure into a [`HostFunction`] without
+/// a per-function lock.
+///
+/// The closure may run on several threads at once, so it must synchronize its
+/// own shared state. Closures that need `FnMut` use the ordinary `From`
+/// conversion, which serializes calls with a mutex.
+pub trait IntoConcurrentHostFunction<Output, Args>
+where
+    Args: ParameterTuple,
+    Output: SupportedReturnType,
+{
+    /// Convert into a host function that permits concurrent calls.
+    fn into_concurrent(self) -> HostFunction<Output, Args>;
 }
 
 impl<Args, Output> HostFunction<Output, Args>
@@ -152,6 +187,11 @@ where
     Args: ParameterTuple,
     Output: SupportedReturnType,
 {
+    /// Wrap a `Fn + Send + Sync` closure that permits concurrent calls.
+    pub fn concurrent(func: impl IntoConcurrentHostFunction<Output, Args>) -> Self {
+        func.into_concurrent()
+    }
+
     /// Call the host function with the given arguments.
     pub fn call(&self, args: Args) -> Result<Output> {
         self.func.call(args)
@@ -193,7 +233,7 @@ where
 {
     fn from(func: HostFunction<Output, Args>) -> TypeErasedHostFunction {
         TypeErasedHostFunction {
-            func: Box::new(move |args: Vec<ParameterValue>| {
+            func: Arc::new(move |args: Vec<ParameterValue>| {
                 let args = Args::from_value(args)?;
                 Ok(func.call(args)?.into_value())
             }),
@@ -209,6 +249,18 @@ macro_rules! impl_host_function {
         // However, we can't implement `IntoHostFunction` for `Fn` and `FnMut`
         // because `FnMut` is a supertrait of `Fn`.
          */
+
+        impl<F, R, $($P),*> IntoConcurrentHostFunction<R::ReturnType, ($($P,)*)> for F
+        where
+            F: Fn($($P),*) -> R + Send + Sync + 'static,
+            ($($P,)*): ParameterTuple,
+            R: ResultType<HyperlightError>,
+        {
+            fn into_concurrent(self) -> HostFunction<R::ReturnType, ($($P,)*)> {
+                let func = move |$($p: $P,)*| (self)($($p),*).into_result();
+                HostFunction { func: Arc::new(func) }
+            }
+        }
 
         impl<F, R, $($P),*> From<F> for HostFunction<R::ReturnType, ($($P,)*)>
         where
@@ -244,11 +296,7 @@ pub(crate) fn register_host_function<Args: ParameterTuple, Output: SupportedRetu
         return_type: Output::TYPE,
     };
 
-    sandbox
-        .host_funcs
-        .try_lock()
-        .map_err(|e| new_error!("Error locking at {}:{}: {}", file!(), line!(), e))?
-        .register_host_function(name.to_string(), entry);
+    Arc::make_mut(&mut sandbox.host_funcs).register_host_function(name.to_string(), entry);
 
     Ok(())
 }

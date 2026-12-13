@@ -487,8 +487,6 @@ impl HvfInterruptHandle {
 
 #[cfg(all(test, any(target_os = "windows", kvm)))]
 pub(crate) mod tests {
-    use std::sync::{Arc, Mutex};
-
     use hyperlight_testing::dummy_guest_as_pathbuf;
 
     use crate::sandbox::uninitialized::GuestBinary;
@@ -525,7 +523,7 @@ pub(crate) mod tests {
         // Set up required parameters for initialise
         // The dummy guest halts only when it receives these values.
         let seed = 1234567890u64;
-        let host_funcs = Arc::new(Mutex::new(FunctionRegistry::default()));
+        let host_funcs = FunctionRegistry::default();
         let guest_max_log_level = Some(tracing_core::LevelFilter::ERROR);
 
         // Test the initialise method

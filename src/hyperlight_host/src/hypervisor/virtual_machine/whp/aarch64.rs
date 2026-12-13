@@ -32,7 +32,7 @@ use crate::hypervisor::surrogate_process_manager::{
 };
 use crate::hypervisor::virtual_machine::{
     CreateVmError, HypervisorError, MapMemoryError, RegisterError, ResetVcpuError, RunVcpuError,
-    UnmapMemoryError, VirtualMachine, VmExit,
+    UnmapMemoryError, Vcpu, VirtualMachine, VmExit,
 };
 use crate::hypervisor::wrappers::HandleWrapper;
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
@@ -563,6 +563,12 @@ impl VirtualMachine for WhpVm {
         Ok(())
     }
 
+    fn partition_handle(&self) -> WHV_PARTITION_HANDLE {
+        self.partition
+    }
+}
+
+impl Vcpu for WhpVm {
     fn run_vcpu(
         &mut self,
         #[cfg(feature = "trace_guest")] _tc: &mut SandboxTraceContext,
@@ -852,10 +858,6 @@ impl VirtualMachine for WhpVm {
             .map_err(|e| ResetVcpuError::Hypervisor(e.into()))?;
         }
         Ok(())
-    }
-
-    fn partition_handle(&self) -> WHV_PARTITION_HANDLE {
-        self.partition
     }
 }
 
