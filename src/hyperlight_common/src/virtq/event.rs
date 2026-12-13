@@ -62,6 +62,11 @@ impl EventSuppression {
         EventFlags::from_bits_truncate(self.flags & Self::FLAGS_MASK)
     }
 
+    /// Raw 16-bit flags word including any reserved bits.
+    pub(crate) fn raw_flags(&self) -> u16 {
+        self.flags
+    }
+
     /// Set the event flags.
     pub fn set_flags(&mut self, flags: EventFlags) {
         self.flags = (self.flags & !Self::FLAGS_MASK) | (flags.bits() & Self::FLAGS_MASK);

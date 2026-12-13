@@ -437,6 +437,42 @@ pub struct RingCursor {
     wrap: bool,
 }
 
+/// Serializable snapshot of a [`RingCursor`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RingCursorState {
+    /// Next descriptor index in `0..size`.
+    pub head: u16,
+    /// Power-of-two descriptor count.
+    pub size: u16,
+    /// Active packed-ring wrap counter.
+    pub wrap: bool,
+}
+
+/// Serializable host consumer state of a stopped packed virtqueue ring.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RingConsumerState {
+    /// Descriptor-table base address in shared memory.
+    pub desc_table_addr: u64,
+    /// Number of descriptors in the ring.
+    pub desc_table_len: u16,
+    /// Driver event-suppression address in shared memory.
+    pub drv_evt_addr: u64,
+    /// Device event-suppression address in shared memory.
+    pub dev_evt_addr: u64,
+    /// Next available-descriptor cursor.
+    pub avail_cursor: RingCursorState,
+    /// Next used-descriptor cursor.
+    pub used_cursor: RingCursorState,
+    /// Per-ID chain length table (`0` for all IDs when `num_inflight == 0`).
+    pub id_num: alloc::vec::Vec<u16>,
+    /// Count of polled descriptors not yet completed (`0` at a stopped cut).
+    pub num_inflight: usize,
+    /// Device event-suppression flags shadow.
+    pub event_flags_shadow: u16,
+}
+
 impl RingCursor {
     pub(crate) fn new(size: usize) -> Self {
         Self {
@@ -444,6 +480,32 @@ impl RingCursor {
             size: size as u16,
             wrap: true,
         }
+    }
+
+    /// Export this cursor's position, ring size, and wrap bit.
+    #[inline]
+    pub fn to_state(self) -> RingCursorState {
+        RingCursorState {
+            head: self.head,
+            size: self.size,
+            wrap: self.wrap,
+        }
+    }
+
+    /// Reconstruct a cursor after validating `size` and `head`.
+    pub fn from_state(state: RingCursorState, expected_size: u16) -> Result<Self, RingError> {
+        if expected_size == 0
+            || !expected_size.is_power_of_two()
+            || state.size != expected_size
+            || state.head >= expected_size
+        {
+            return Err(RingError::InvalidState);
+        }
+        Ok(Self {
+            head: state.head,
+            size: state.size,
+            wrap: state.wrap,
+        })
     }
 
     /// Advance to next position, wrapping around and toggling wrap counter if needed
@@ -1412,6 +1474,201 @@ impl<M: MemOps> RingConsumer<M> {
         self.used_cursor
     }
 
+    /// Export stopped ring consumer state after verifying zero in-flight
+    /// chains and validating queued available descriptors against `validate_buf`.
+    pub fn export_stopped<F>(&self, validate_buf: F) -> Result<RingConsumerState, RingError>
+    where
+        F: FnMut(u16, BufferElement) -> bool,
+    {
+        let len = u16::try_from(self.desc_table.len()).map_err(|_| RingError::InvalidState)?;
+        if self.num_inflight != 0
+            || self.id_num.len() != usize::from(len)
+            || self.id_num.iter().any(|&n| n != 0)
+            || self.avail_cursor != self.used_cursor
+            || self.avail_cursor.size != len
+            || self.avail_cursor.head >= len
+        {
+            return Err(RingError::InvalidState);
+        }
+        Self::validate_stopped_memory(
+            &self.mem,
+            &self.desc_table,
+            self.drv_evt_addr,
+            self.dev_evt_addr,
+            self.avail_cursor,
+            self.event_flags_shadow,
+            validate_buf,
+        )?;
+        Ok(RingConsumerState {
+            desc_table_addr: self.desc_table.base_addr(),
+            desc_table_len: len,
+            drv_evt_addr: self.drv_evt_addr,
+            dev_evt_addr: self.dev_evt_addr,
+            avail_cursor: self.avail_cursor.to_state(),
+            used_cursor: self.used_cursor.to_state(),
+            id_num: self.id_num.to_vec(),
+            num_inflight: self.num_inflight,
+            event_flags_shadow: self.event_flags_shadow.bits(),
+        })
+    }
+
+    /// Import stopped ring consumer state after verifying layout, zero
+    /// in-flight descriptors, event flags, and queued available chains.
+    pub fn import_stopped<F>(
+        &mut self,
+        state: &RingConsumerState,
+        validate_buf: F,
+    ) -> Result<(), RingError>
+    where
+        F: FnMut(u16, BufferElement) -> bool,
+    {
+        let len = u16::try_from(self.desc_table.len()).map_err(|_| RingError::InvalidState)?;
+        if state.desc_table_addr != self.desc_table.base_addr()
+            || state.desc_table_len != len
+            || state.drv_evt_addr != self.drv_evt_addr
+            || state.dev_evt_addr != self.dev_evt_addr
+            || state.num_inflight != 0
+            || state.id_num.len() != usize::from(len)
+            || state.id_num.iter().any(|&n| n != 0)
+        {
+            return Err(RingError::InvalidState);
+        }
+        let avail = RingCursor::from_state(state.avail_cursor, len)?;
+        let used = RingCursor::from_state(state.used_cursor, len)?;
+        if avail != used {
+            return Err(RingError::InvalidState);
+        }
+        let shadow = Self::checked_event_flags(state.event_flags_shadow)?;
+        Self::validate_stopped_memory(
+            &self.mem,
+            &self.desc_table,
+            self.drv_evt_addr,
+            self.dev_evt_addr,
+            avail,
+            shadow,
+            validate_buf,
+        )?;
+        let mut id_num = SmallVec::<[u16; DescTable::DEFAULT_LEN]>::new();
+        id_num
+            .try_reserve_exact(usize::from(len))
+            .map_err(|_| RingError::Bookkeeping)?;
+        id_num.resize(usize::from(len), 0);
+        self.avail_cursor = avail;
+        self.used_cursor = used;
+        self.id_num = id_num;
+        self.num_inflight = 0;
+        self.event_flags_shadow = shadow;
+        Ok(())
+    }
+
+    fn checked_event_flags(raw: u16) -> Result<EventFlags, RingError> {
+        match raw {
+            x if x == EventFlags::ENABLE.bits() => Ok(EventFlags::ENABLE),
+            x if x == EventFlags::DISABLE.bits() => Ok(EventFlags::DISABLE),
+            x if x == EventFlags::DESC.bits() => Ok(EventFlags::DESC),
+            _ => Err(RingError::InvalidState),
+        }
+    }
+
+    fn validate_stopped_memory<F>(
+        mem: &M,
+        desc_table: &DescTable,
+        drv_evt_addr: u64,
+        dev_evt_addr: u64,
+        avail_cursor: RingCursor,
+        event_flags_shadow: EventFlags,
+        mut validate_buf: F,
+    ) -> Result<(), RingError>
+    where
+        F: FnMut(u16, BufferElement) -> bool,
+    {
+        let cap = desc_table.len();
+        let cap_u16 = u16::try_from(cap).map_err(|_| RingError::InvalidState)?;
+
+        let drv_evt = mem
+            .read_val::<EventSuppression>(drv_evt_addr)
+            .map_err(|_| RingError::mem_err(MemOp::ReadEvent, drv_evt_addr))?;
+        let drv_flags = Self::checked_event_flags(drv_evt.raw_flags())?;
+        if drv_flags == EventFlags::DESC && drv_evt.desc_event_off() >= cap_u16 {
+            return Err(RingError::InvalidState);
+        }
+
+        let dev_evt = mem
+            .read_val::<EventSuppression>(dev_evt_addr)
+            .map_err(|_| RingError::mem_err(MemOp::ReadEvent, dev_evt_addr))?;
+        let dev_flags = Self::checked_event_flags(dev_evt.raw_flags())?;
+        if dev_flags != event_flags_shadow
+            || (dev_flags == EventFlags::DESC && dev_evt.desc_event_off() >= cap_u16)
+        {
+            return Err(RingError::InvalidState);
+        }
+
+        let mut seen_ids = fixedbitset::FixedBitSet::with_capacity(cap);
+        let mut pos = avail_cursor;
+        let mut steps = 0usize;
+        while steps < cap {
+            let head_idx = pos.head();
+            let head_addr = desc_table
+                .desc_addr(head_idx)
+                .ok_or(RingError::InvalidState)?;
+            let head_desc = mem
+                .read_val::<Descriptor>(head_addr)
+                .map_err(|_| RingError::mem_err(MemOp::ReadDesc, head_addr))?;
+            if !DescFlags::from_bits_retain(head_desc.flags).is_avail(pos.wrap()) {
+                break;
+            }
+            let head_flags = DescFlags::from_bits(head_desc.flags).ok_or(RingError::BadChain)?;
+            if head_flags.contains(DescFlags::INDIRECT) {
+                return Err(RingError::BadChain);
+            }
+            let id = head_desc.id;
+            if id >= cap_u16 || seen_ids.contains(usize::from(id)) {
+                return Err(RingError::InvalidState);
+            }
+            seen_ids.insert(usize::from(id));
+
+            let head_elem = BufferElement::from(&head_desc);
+            if !validate_buf(head_idx, head_elem) {
+                return Err(RingError::BadChain);
+            }
+            let mut seen_writable = head_elem.writable;
+            let mut has_next = head_desc.is_next();
+            pos.advance();
+            steps += 1;
+
+            while has_next {
+                if steps >= cap {
+                    return Err(RingError::BadChain);
+                }
+                let idx = pos.head();
+                let addr = desc_table.desc_addr(idx).ok_or(RingError::InvalidState)?;
+                let desc = mem
+                    .read_val::<Descriptor>(addr)
+                    .map_err(|_| RingError::mem_err(MemOp::ReadDesc, addr))?;
+                let flags = DescFlags::from_bits(desc.flags).ok_or(RingError::BadChain)?;
+                if flags.contains(DescFlags::INDIRECT)
+                    || !flags.is_avail(pos.wrap())
+                    || desc.id != id
+                {
+                    return Err(RingError::BadChain);
+                }
+                let elem = BufferElement::from(&desc);
+                if elem.writable {
+                    seen_writable = true;
+                } else if seen_writable {
+                    return Err(RingError::BadChain);
+                }
+                if !validate_buf(idx, elem) {
+                    return Err(RingError::BadChain);
+                }
+                has_next = desc.is_next();
+                pos.advance();
+                steps += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Device disables available-buffer notifications from driver to device.
     ///
     /// This is the device-side mirror of "disable callbacks" but for avail kicks.
@@ -1615,6 +1872,8 @@ pub(crate) mod tests {
         storage: UnsafeCell<Vec<u8>>,
         /// Base address (the address we tell the ring about)
         base_addr: u64,
+        /// Start offset inside `storage` matching `base_addr % Descriptor::ALIGN`.
+        host_offset: usize,
     }
 
     // Safety: TestMemInner's UnsafeCell is only accessed from test code
@@ -1630,6 +1889,21 @@ pub(crate) mod tests {
                 inner: Arc::new(TestMemInner {
                     storage: UnsafeCell::new(storage),
                     base_addr,
+                    host_offset: 0,
+                }),
+            }
+        }
+
+        pub fn with_base(size: usize, base_addr: u64) -> Self {
+            let align = Descriptor::ALIGN;
+            let storage = vec![0u8; size + align];
+            let raw = storage.as_ptr() as usize;
+            let host_offset = (base_addr as usize).wrapping_sub(raw) & (align - 1);
+            Self {
+                inner: Arc::new(TestMemInner {
+                    storage: UnsafeCell::new(storage),
+                    base_addr,
+                    host_offset,
                 }),
             }
         }
@@ -1638,7 +1912,7 @@ pub(crate) mod tests {
         fn ptr_for_addr(&self, addr: u64) -> *mut u8 {
             let storage = unsafe { &mut *self.inner.storage.get() };
             let base_ptr = storage.as_mut_ptr();
-            let offset = (addr - self.inner.base_addr) as usize;
+            let offset = self.inner.host_offset + (addr - self.inner.base_addr) as usize;
             // Use wrapping_add to maintain provenance from base_ptr
             base_ptr.wrapping_add(offset)
         }
@@ -1697,7 +1971,14 @@ pub(crate) mod tests {
 
             // SAFETY: Test storage is never resized.
             let size = unsafe { &*self.inner.storage.get() }.len();
-            assert!(offset.checked_add(alloc.len as usize).unwrap() <= size);
+            assert!(
+                self.inner
+                    .host_offset
+                    .checked_add(offset)
+                    .and_then(|o| o.checked_add(alloc.len as usize))
+                    .unwrap()
+                    <= size
+            );
 
             // SAFETY: The caller owns the allocation and excludes writes. The
             // cloned TestMem retains its stable backing after this borrow.

@@ -607,3 +607,109 @@ fn virtq_event_suppression_reconfig() {
         t_prod.join().unwrap();
     });
 }
+
+#[test]
+fn loom_stopped_export_import_handoff() {
+    loom::model(|| {
+        let ring_base = 0x10000;
+        let pool_base = 0x40000;
+        let pool_size = 0x10000;
+
+        let mem = Arc::new(LoomMem::new(ring_base, 2, pool_base, pool_size));
+        let notify = Arc::new(Notify::new());
+        let phase = Arc::new(AtomicUsize::new(0));
+
+        let mut src_cons = VirtqConsumer::new(mem.layout(), mem.clone(), notify.clone());
+        let p_mem = mem.clone();
+        let p_notify = notify.clone();
+        let p_phase = phase.clone();
+
+        let t_prod = thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let pool_layout = SlotLayout::new(pool_base, 256, pool_size / 256).unwrap();
+                let pool = SlotPool::new(pool_layout).unwrap();
+                let mut prod = VirtqProducer::new(p_mem.layout(), p_mem, p_notify, pool);
+
+                // First chain (2 descriptors on a 2-entry ring -> toggles wrap counter).
+                let mut first = prod.chain().readable(4).writable(16).build().unwrap();
+                first.write_all(b"step").unwrap();
+                let tok1 = prod.submit(first).unwrap();
+                loop {
+                    if let Some(r) = prod.poll().unwrap() {
+                        assert_eq!(r.token(), tok1);
+                        assert_eq!(r.to_bytes().unwrap().as_ref(), b"ack1");
+                        break;
+                    }
+                    thread::yield_now();
+                }
+
+                // Publish a second chain while consumer prepares stopped cut, then freeze.
+                let mut second = prod.chain().readable(4).writable(16).build().unwrap();
+                second.write_all(b"move").unwrap();
+                let tok2 = prod.submit(second).unwrap();
+                p_phase.store(1, Ordering::Release);
+
+                while p_phase.load(Ordering::Acquire) < 2 {
+                    thread::yield_now();
+                }
+                loop {
+                    if let Some(r) = prod.poll().unwrap() {
+                        assert_eq!(r.token(), tok2);
+                        assert_eq!(r.to_bytes().unwrap().as_ref(), b"ack2");
+                        break;
+                    }
+                    thread::yield_now();
+                }
+            })
+            .unwrap();
+
+        let t_cons = thread::spawn(move || {
+            let (recv1, reply1) = loop {
+                if let Some(r) = src_cons.poll(1024).unwrap() {
+                    break r;
+                }
+                thread::yield_now();
+            };
+            assert_eq!(recv1.to_bytes().unwrap().as_ref(), b"step");
+            let ReplyChain::Writable(mut wc1) = reply1 else {
+                panic!("expected writable reply");
+            };
+            wc1.write_all(b"ack1").unwrap();
+            src_cons.complete(recv1, wc1).unwrap();
+
+            while phase.load(Ordering::Acquire) < 1 {
+                thread::yield_now();
+            }
+
+            let valid_pool = |_, elem: BufferElement| {
+                elem.len > 0
+                    && elem.addr >= pool_base
+                    && elem.addr + u64::from(elem.len) <= pool_base + pool_size as u64
+            };
+            let state = src_cons.export_stopped(valid_pool).unwrap();
+            assert!(!state.ring.avail_cursor.wrap);
+            drop(src_cons);
+
+            let mut dst_cons = VirtqConsumer::new(mem.layout(), mem, notify);
+            dst_cons.import_stopped(&state, valid_pool).unwrap();
+            phase.store(2, Ordering::Release);
+
+            let (recv2, reply2) = loop {
+                if let Some(r) = dst_cons.poll(1024).unwrap() {
+                    break r;
+                }
+                thread::yield_now();
+            };
+            assert_eq!(recv2.to_bytes().unwrap().as_ref(), b"move");
+            let ReplyChain::Writable(mut wc2) = reply2 else {
+                panic!("expected writable reply");
+            };
+            wc2.write_all(b"ack2").unwrap();
+            dst_cons.complete(recv2, wc2).unwrap();
+        });
+
+        t_prod.join().unwrap();
+        t_cons.join().unwrap();
+    });
+}
