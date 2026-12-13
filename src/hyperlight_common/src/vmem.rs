@@ -410,12 +410,22 @@ pub struct CowMapping {
     pub executable: bool,
 }
 
+/// A device register page: supervisor-only, uncached and non-executable.
+/// It never aliases guest RAM, so snapshots skip it.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct MmioMapping {
+    pub writable: bool,
+}
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum MappingKind {
     Unmapped,
     ZeroInit(BasicMapping),
     Basic(BasicMapping),
     Cow(CowMapping),
+    /// Device registers. Supported on x86-64 only; elsewhere the page is
+    /// left unmapped.
+    Mmio(MmioMapping),
     /* TODO: What useful things other than basic mappings actually
      * require touching the tables? */
 }
