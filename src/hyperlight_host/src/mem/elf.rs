@@ -88,6 +88,7 @@ pub(crate) struct ElfInfo {
     /// The hyperlight version string embedded by `hyperlight-guest-bin`, if
     /// present. Used to detect version/ABI mismatches between guest and host.
     guest_bin_version: Option<String>,
+    guest_features: Option<hyperlight_common::version_note::GuestFeatures>,
 }
 
 #[cfg(feature = "mem_profile")]
@@ -248,6 +249,7 @@ impl ElfInfo {
         // Look for the hyperlight version note embedded by
         // hyperlight-guest-bin.
         let guest_bin_version = Self::read_version_note(&elf, &bytes);
+        let guest_features = Self::read_features_note(&elf, &bytes);
 
         let phdrs = std::mem::take(&mut elf.program_headers);
         let entry = elf.entry;
@@ -279,7 +281,56 @@ impl ElfInfo {
             relocs,
             is_pie,
             guest_bin_version,
+            guest_features,
         })
+    }
+
+    /// Read the optional capability note. The note stream is parsed within
+    /// the bounds of its section. The first note with the Hyperlight owner and
+    /// capability type counts, but only if the whole stream is well formed.
+    /// A short descriptor or malformed stream reads as no capabilities.
+    fn read_features_note(
+        elf: &Elf<'_>,
+        bytes: &[u8],
+    ) -> Option<hyperlight_common::version_note::GuestFeatures> {
+        use hyperlight_common::version_note::{
+            GuestFeatures, HYPERLIGHT_FEATURES_NOTE_TYPE, HYPERLIGHT_FEATURES_SECTION,
+            HYPERLIGHT_NOTE_NAME,
+        };
+
+        let sh = elf
+            .section_headers
+            .iter()
+            .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(HYPERLIGHT_FEATURES_SECTION))?;
+        if sh.sh_type != goblin::elf::section_header::SHT_NOTE {
+            return None;
+        }
+        let start = usize::try_from(sh.sh_offset).ok()?;
+        let end = start.checked_add(usize::try_from(sh.sh_size).ok()?)?;
+        let mut rest = bytes.get(start..end)?;
+
+        let word = |b: &[u8]| Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize);
+        let mut found = None;
+        while !rest.is_empty() {
+            let namesz = word(rest)?;
+            let descsz = word(rest.get(4..)?)?;
+            let n_type = word(rest.get(8..)?)? as u32;
+            let name_off = 12usize;
+            let desc_off = name_off.checked_add(namesz)?.checked_next_multiple_of(4)?;
+            let desc_end = desc_off.checked_add(descsz)?;
+            let next = desc_end.checked_next_multiple_of(4)?;
+            let name = rest.get(name_off..name_off.checked_add(namesz)?)?;
+            let desc = rest.get(desc_off..desc_end)?;
+            // The final note's padding may be absent.
+            rest = rest.get(next..).unwrap_or(&[]);
+            if found.is_none()
+                && name.strip_suffix(&[0]) == Some(HYPERLIGHT_NOTE_NAME.as_bytes())
+                && n_type == HYPERLIGHT_FEATURES_NOTE_TYPE
+            {
+                found = Some(GuestFeatures::from_desc(desc));
+            }
+        }
+        found.flatten()
     }
 
     /// Read the hyperlight version note from the ELF binary
@@ -310,6 +361,10 @@ impl ElfInfo {
 
     /// Returns the hyperlight version string embedded in the guest binary, if
     /// present. Used to detect version/ABI mismatches between guest and host.
+    pub(crate) fn guest_features(&self) -> Option<hyperlight_common::version_note::GuestFeatures> {
+        self.guest_features
+    }
+
     pub(crate) fn guest_bin_version(&self) -> Option<&str> {
         self.guest_bin_version.as_deref()
     }
@@ -431,7 +486,7 @@ impl ElfInfo {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const EHDR_SIZE: usize = 64;
@@ -478,6 +533,118 @@ mod tests {
             v.resize(file_len, 0);
         }
         v
+    }
+
+    /// Append a section table holding one SHT_NOTE section named
+    /// `.note.hyperlight-features` with the given notes, to `elf`.
+    fn add_features_section(mut elf: Vec<u8>, notes: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let mut note_bytes = Vec::new();
+        for (name, ty, desc) in notes {
+            let name_z = [name.as_bytes(), &[0]].concat();
+            note_bytes.extend_from_slice(&(name_z.len() as u32).to_le_bytes());
+            note_bytes.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+            note_bytes.extend_from_slice(&ty.to_le_bytes());
+            note_bytes.extend_from_slice(&name_z);
+            note_bytes.resize(note_bytes.len().next_multiple_of(4), 0);
+            note_bytes.extend_from_slice(desc);
+            note_bytes.resize(note_bytes.len().next_multiple_of(4), 0);
+        }
+        let strtab = b"\0.shstrtab\0.note.hyperlight-features\0";
+        let note_off = elf.len();
+        elf.extend_from_slice(&note_bytes);
+        let str_off = elf.len();
+        elf.extend_from_slice(strtab);
+        elf.resize(elf.len().next_multiple_of(8), 0);
+        let sh_off = elf.len();
+        let shdr = |name: u32, ty: u32, off: usize, size: usize, align: u64| {
+            let mut h = Vec::new();
+            h.extend_from_slice(&name.to_le_bytes());
+            h.extend_from_slice(&ty.to_le_bytes());
+            h.extend_from_slice(&0u64.to_le_bytes()); // flags
+            h.extend_from_slice(&0u64.to_le_bytes()); // addr
+            h.extend_from_slice(&(off as u64).to_le_bytes());
+            h.extend_from_slice(&(size as u64).to_le_bytes());
+            h.extend_from_slice(&0u32.to_le_bytes()); // link
+            h.extend_from_slice(&0u32.to_le_bytes()); // info
+            h.extend_from_slice(&align.to_le_bytes());
+            h.extend_from_slice(&0u64.to_le_bytes()); // entsize
+            h
+        };
+        elf.extend_from_slice(&[0u8; 64]);
+        elf.extend_from_slice(&shdr(1, 3, str_off, strtab.len(), 1));
+        elf.extend_from_slice(&shdr(11, 7, note_off, note_bytes.len(), 4));
+        elf[0x28..0x30].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+        elf[0x3e..0x40].copy_from_slice(&1u16.to_le_bytes());
+        elf
+    }
+
+    pub(crate) fn elf_with_features(notes: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let base = build_test_elf(
+            &[TestPh {
+                p_offset: 0,
+                p_vaddr: 0x1000,
+                p_filesz: 0x40,
+                p_memsz: 0x1000,
+            }],
+            0x1000,
+        );
+        add_features_section(base, notes)
+    }
+
+    #[test]
+    fn features_note_is_parsed_strictly() {
+        use hyperlight_common::version_note::{
+            FEATURE_SMP, GuestFeatures, HYPERLIGHT_FEATURES_NOTE_TYPE as T,
+        };
+        let f = GuestFeatures {
+            features: FEATURE_SMP,
+            cpu_maxcount: 4,
+        };
+        let desc = f.to_desc();
+
+        let info = ElfInfo::new(elf_with_features(&[("Hyperlight", T, &desc)])).unwrap();
+        assert_eq!(info.guest_features(), Some(f));
+
+        // Wrong owner or type, then a valid one: only the first match counts,
+        // others are skipped.
+        let info = ElfInfo::new(elf_with_features(&[
+            ("Other", T, &[0xff; 16]),
+            ("Hyperlight", T + 1, &[0xff; 16]),
+            ("Hyperlight", T, &desc),
+        ]))
+        .unwrap();
+        assert_eq!(info.guest_features(), Some(f));
+
+        // Truncated descriptor: no capability.
+        let info = ElfInfo::new(elf_with_features(&[("Hyperlight", T, &desc[..15])])).unwrap();
+        assert_eq!(info.guest_features(), None);
+
+        // Note whose declared size runs past the section: no capability.
+        let mut bad = elf_with_features(&[("Hyperlight", T, &desc)]);
+        let hdr = [11u32.to_le_bytes(), 16u32.to_le_bytes()].concat();
+        let pos = bad.windows(8).position(|w| w == hdr).unwrap() + 4;
+        bad[pos..pos + 4].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
+        assert_eq!(ElfInfo::new(bad).unwrap().guest_features(), None);
+
+        // Descriptor fits in the file but not in its section.
+        let mut cut = elf_with_features(&[("Hyperlight", T, &desc)]);
+        let note_sh = cut.len() - 64;
+        let size_at = note_sh + 32;
+        cut[size_at..size_at + 8].copy_from_slice(&(12u64 + 12 + 8).to_le_bytes());
+        assert_eq!(ElfInfo::new(cut).unwrap().guest_features(), None);
+
+        // No section at all.
+        let plain = build_test_elf(
+            &[TestPh {
+                p_offset: 0,
+                p_vaddr: 0x1000,
+                p_filesz: 0x40,
+                p_memsz: 0x1000,
+            }],
+            0x1000,
+        );
+        assert_eq!(ElfInfo::new(plain).unwrap().guest_features(), None);
     }
 
     fn set_entry(elf: &mut [u8], entry: u64) {
