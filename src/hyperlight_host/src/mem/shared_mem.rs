@@ -1366,10 +1366,10 @@ unsafe impl Send for HostSharedMemory {}
 pub(crate) struct ScratchLeaseToken(Arc<AtomicU8>);
 
 /// Reservation authority without byte access to the mapping.
-#[cfg(test)]
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
 pub(crate) struct ScratchReservation(Arc<AtomicU8>);
 
-#[cfg(test)]
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
 impl ScratchReservation {
     pub(crate) fn acquire(&self) -> Result<ScratchLeaseToken> {
         ScratchLeaseToken::acquire(&self.0)
@@ -1867,7 +1867,7 @@ impl HostSharedMemory {
         ScratchLeaseToken::acquire(&self.region.lease)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
     pub(crate) fn scratch_reservation(&self) -> ScratchReservation {
         ScratchReservation(self.region.lease.clone())
     }
