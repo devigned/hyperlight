@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add `SandboxBuilder::build_kvm_smp`, `build_kvm_smp_with_initrd`, `build_kvm_smp_with_cpl0_syscalls`, `build_kvm_smp_with_sealed_initrd`, and `SealedKvmSmpInitrd` to run 2 to 8 vCPU SMP ELF guests on Linux x86-64 KVM with split irqchip, sealed `memfd` copy-on-write image backings, reusable read-only initrd apertures, optional same-privilege `syscall` entry, and `Sandbox::kvm_smp_exit_stats` (`KvmSmpExitStats`) telemetry. See [SMP ABI](docs/smp-abi.md).
 * Add linear single-use 1-to-1 stopped-machine live move (`PausedMachine`, `StoppedMoveGuestProfile`, `FrozenContinuation`, `Sandbox::{pause_kvm_smp, resume_paused_kvm_smp, move_kvm_smp}`, and `SandboxBuilder::{restore_paused_kvm_smp, restore_paused_kvm_smp_with_sealed_initrd}`) with sparse 4 KiB zero-page elision and persistent `InterruptHandle` cancellation. See [SMP ABI](docs/smp-abi.md).
 * Add `register_concurrent_host_function` and `SandboxBuilder::concurrent_host_function` to run `Fn + Send + Sync` host functions concurrently across vCPUs while keeping `FnMut` registrations serialized per function.
+* Add `SandboxBuilder::build_hvf_smp`, `build_hvf_smp_with_initrd`, `build_hvf_smp_with_sealed_initrd`, `SealedHvfSmpInitrd`, and `Sandbox::hvf_smp_exit_stats` to run 2 to 8 vCPU AArch64 SMP ELF guests on macOS Apple Silicon HVF with `TPIDRRO_EL0` vCPU identity, `VcpuIpiControl` paravirtualized IPIs, and file-backed copy-on-write image segments. See [SMP ABI](docs/smp-abi.md).
 
 ### Changed
 * **Breaking:** Windows `HandleWrapper` conversions use raw handles (`*mut c_void`)
@@ -68,6 +69,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Dropping an owned host resource handle in a native Rust guest now removes the value from the host table. The `[resource-drop]R` call requires Rust or C# host bindings from the same Hyperlight version. See https://github.com/hyperlight-dev/hyperlight/issues/810.
 * A mapping the hypervisor rejects in `Sandbox::map_region` or `Sandbox::map_file_cow` no longer uses up a memory slot.
 * `Sandbox::restore` no longer poisons the sandbox for a snapshot with incompatible MSRs or APIC base.
+* ARM64 `CommonSpecialRegisters` preserves banked `SP_EL0`, `SP_EL1`, `TPIDR_EL0`, `TPIDR_EL1`, `TPIDRRO_EL0`, `ELR_EL1`, and `SPSR_EL1` without shadowing `SP_EL0` and `SP_EL1` when `SPSel == 1`.
 
 ## [v0.20.0] - 2026-12-09
 

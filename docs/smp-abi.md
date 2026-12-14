@@ -6,9 +6,9 @@ smp-abi - multi-vCPU guest/host contract
 
 ## DESCRIPTION
 
-This page describes the Linux x86-64 KVM contract for guests that
-declare SMP support. The single-vCPU layout and port behavior are
-unchanged when `num_vcpus == 1`.
+This page describes the multi-vCPU guest and host contract on Linux
+x86-64 KVM and macOS Apple Silicon HVF. The single-vCPU layout and port
+behavior are unchanged when `num_vcpus == 1`.
 
 ### Capability note
 
@@ -95,6 +95,14 @@ single-vCPU hosts.
 16-byte-aligned G2H rings, `VcpuStartBlock[N]`, and `VcpuIpiControl[N]`
 (64 bytes each, 64-byte aligned), padded to 4 KiB, followed by the buffer
 pools `G2H[0]`, `H2G[0]`, and `G2H[1..N]`.
+
+Each 64-byte `VcpuIpiControl` entry contains:
+
+    0..8    u64        send_mask
+    8..16   u64        pv_irq_pending      (vectors 32..=95)
+    16..24  u64        park_deadline_ns
+    24..48  [u64; 3]   pv_irq_pending_ext  (vectors 96..=255)
+    48..64  [u64; 2]   reserved, zero
 
 For 2 to 8 vCPUs the host partitions scratch into disjoint windows for
 each ring, each pool, BSP `VcpuStartBlock[0..N]`, each per-vCPU
@@ -186,6 +194,46 @@ onto fresh zeroed destination mappings, merges harvested
 `KVM_GET_DIRTY_LOG` bits back into source `HostCow` backings, and
 pre-marks written destination `HostCow` pages dirty so subsequent resets
 remain exact.
+
+### macOS Apple Silicon HVF
+
+`SandboxBuilder::build_hvf_smp(timeout)`,
+`build_hvf_smp_with_initrd(timeout, gpa, bytes)`, and
+`build_hvf_smp_with_sealed_initrd(timeout, initrd)` boot a little-endian
+AArch64 SMP ELF with 2 to 8 vCPUs on macOS Apple Silicon
+`Hypervisor.framework`. `SealedHvfSmpInitrd` (`new` or `from_file`) seals
+one host-page-padded read-only archive and its SHA-256 digest into an
+unlinked file for mapping at `0xFEF00000` or `0x100000000`.
+`Sandbox::hvf_smp_exit_stats` reports per-sandbox exit, IPI, and
+dormant-AP counters.
+
+Each vCPU runs on a dedicated persistent owner thread that creates and
+destroys its `hv_vcpu_t`. All vCPUs of the active sandbox share one
+read lease on the process Stage-2 memory space after an inner-shareable
+`tlbi vmalle1is`. Writable ELF segments map through private copy-on-write
+file views aligned to the 16 KiB host page size, while Stage-1 page
+tables enforce 4 KiB permissions.
+
+* Identity and per-CPU state: the host sets `TPIDRRO_EL0` to the logical
+  vCPU index `0..N-1` on every vCPU. `StartVcpu` and warm `ParkVcpu`
+  resume set `TPIDR_EL1` to `VcpuStartBlock.percpu_base`, `SP_EL1` and
+  `SP_EL0` to `sp_gva`, `PSTATE` to `EL1h` with `DAIF` masked (`0x3c5`),
+  `X0` to the vCPU index, and `X1` to `arg_gva`.
+* Ports: AArch64 guests trigger actions `108..=112` by writing a 32-bit
+  value to `IO_PAGE_GVA + 8 * port` (`0x0000_FFFF_FFFF_E000 + 8 * port`).
+  At boot, `Halt` (`108`) records the dispatch `PC` from `X0` and stack
+  from `SP_EL1`.
+* Paravirtualized IPIs: `SendIpi` (`111`) atomically sets the target
+  vector bit (`32..=255`) in `VcpuIpiControl.pv_irq_pending` or
+  `pv_irq_pending_ext`, wakes or activates the target worker, and calls
+  `hv_vcpus_exit` when the target is in `hv_vcpu_run`. Before entering
+  `hv_vcpu_run`, the owner thread asserts `HV_INTERRUPT_TYPE_IRQ`
+  whenever any pending bit is set. After clearing its pending words in
+  the EL1 IRQ handler, the guest executes `hvc #0x484d` before `eret` to
+  clear the virtual IRQ line.
+
+`PausedMachine` live move requires two concurrent VM instances and is
+not supported on HVF, which permits one VM per process.
 
 ## SEE ALSO
 
