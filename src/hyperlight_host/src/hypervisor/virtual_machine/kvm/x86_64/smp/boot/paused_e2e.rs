@@ -309,43 +309,45 @@ fn paused_retired_park_unclaimed_irr_f3_and_wake_latch_cold_restore() {
             .unwrap()
     };
 
-    let mut source = make_smp(echoes.clone());
-    source.wait_for_park = true;
-    source.boot(Instant::now() + timeout).unwrap();
-    assert_eq!(
-        call_smp_pair(&mut source, CMD_ROUNDTRIP, 0, timeout),
-        (1, 1)
-    );
-    assert_eq!(echoes.load(Ordering::SeqCst), 2);
-    assert!(source.msi_count() >= 1);
-
     let mut expected_f3 = 0u32;
-    let paused = loop {
-        source.wait_for_park = false;
-        let (before_f3, _) = {
-            let _pin = SingleCpuAffinityGuard::pin_first_allowed_cpu();
-            call_smp_pair(&mut source, CMD_POST_F3_AND_HALT, 0, timeout)
-        };
-        assert_eq!(before_f3, u64::from(expected_f3));
-        let candidate = source.pause_to_token().unwrap();
-        if candidate.continuations()
-            == [
-                FrozenContinuation::CompletedBspHalt,
-                FrozenContinuation::RetiredParkUnclaimed { deadline: None },
-            ]
-            && candidate.pending_wakes_mask() == (1 << 1)
-        {
-            break candidate;
-        }
-        source.resume_from_token(candidate).unwrap();
+    let paused = {
+        // Pin before building and booting `source` so persistent `ApPool` worker
+        // threads spawned during `boot()` inherit single-CPU affinity.
+        let _pin = SingleCpuAffinityGuard::pin_first_allowed_cpu();
+        let mut source = make_smp(echoes.clone());
         source.wait_for_park = true;
-        let (seen_f3, _) =
-            call_smp_pair(&mut source, CMD_WAIT_F3_WITHOUT_IPI, expected_f3, timeout);
-        expected_f3 = u32::try_from(seen_f3).unwrap();
-        assert!(
-            expected_f3 < 8,
-            "failed to observe RetiredParkUnclaimed + wakes latch"
+        source.boot(Instant::now() + timeout).unwrap();
+        assert_eq!(
+            call_smp_pair(&mut source, CMD_ROUNDTRIP, 0, timeout),
+            (1, 1)
         );
+        assert_eq!(echoes.load(Ordering::SeqCst), 2);
+        assert!(source.msi_count() >= 1);
+
+        loop {
+            source.wait_for_park = false;
+            let (before_f3, _) = call_smp_pair(&mut source, CMD_POST_F3_AND_HALT, 0, timeout);
+            assert_eq!(before_f3, u64::from(expected_f3));
+            let candidate = source.pause_to_token().unwrap();
+            if candidate.continuations()
+                == [
+                    FrozenContinuation::CompletedBspHalt,
+                    FrozenContinuation::RetiredParkUnclaimed { deadline: None },
+                ]
+                && candidate.pending_wakes_mask() == (1 << 1)
+            {
+                break candidate;
+            }
+            source.resume_from_token(candidate).unwrap();
+            source.wait_for_park = true;
+            let (seen_f3, _) =
+                call_smp_pair(&mut source, CMD_WAIT_F3_WITHOUT_IPI, expected_f3, timeout);
+            expected_f3 = u32::try_from(seen_f3).unwrap();
+            assert!(
+                expected_f3 < 8,
+                "failed to observe RetiredParkUnclaimed + wakes latch"
+            );
+        }
     };
 
     assert_eq!(paused.media_type(), MT_PAUSED_MACHINE_CONFIG_V1);
@@ -367,8 +369,6 @@ fn paused_retired_park_unclaimed_irr_f3_and_wake_latch_cold_restore() {
             "parked AP1 must have zero in-service LAPIC vectors"
         );
     }
-
-    drop(source);
 
     let dest_echoes = Arc::new(AtomicUsize::new(0));
     let mut dest = make_smp(dest_echoes.clone());
@@ -1216,13 +1216,30 @@ fn unikraft_elfloader_live_move_and_cold_restore() {
     assert_eq!(hex::encode(initrd_digest), expected_initrd_sha256);
     assert_eq!(initrd.len(), expected_initrd_len);
 
+    let sealed_initrd = crate::SealedKvmSmpInitrd::from_file(&initrd_path).unwrap();
+    assert_eq!(sealed_initrd.orig_len(), initrd.len());
+    assert_eq!(
+        sealed_initrd.padded_len(),
+        expected_initrd_len.next_multiple_of(hyperlight_common::vmem::PAGE_SIZE)
+    );
+    assert_eq!(
+        sealed_initrd.padded_sha256(),
+        crate::SealedKvmSmpInitrd::new(&initrd)
+            .unwrap()
+            .padded_sha256()
+    );
+
     let timeout = Duration::from_secs(30);
     let quiesced = Arc::new(AtomicBool::new(true));
     let (harness, funcs) = UnikraftHarness::new(initrd.len() as u64);
 
     let t_boot0 = Instant::now();
     let mut sb = unikraft_builder(elf.clone(), elf_digest, funcs, quiesced.clone())
-        .build_kvm_smp_with_cpl0_syscalls(timeout, Some((KVM_SMP_HIGH_INITRD_GPA, initrd.clone())))
+        .build_kvm_smp_with_sealed_initrd(
+            timeout,
+            Some((KVM_SMP_HIGH_INITRD_GPA, sealed_initrd.clone())),
+            true,
+        )
         .unwrap();
     let startup_dur = t_boot0.elapsed();
     assert!(
@@ -1346,10 +1363,10 @@ def step_work(raw):
 
     let t_rest0 = Instant::now();
     let mut cold = unikraft_builder(elf.clone(), elf_digest, funcs2, quiesced2)
-        .restore_paused_kvm_smp(
+        .restore_paused_kvm_smp_with_sealed_initrd(
             paused,
             timeout,
-            Some((KVM_SMP_HIGH_INITRD_GPA, initrd.clone())),
+            Some((KVM_SMP_HIGH_INITRD_GPA, sealed_initrd)),
             true,
         )
         .unwrap();

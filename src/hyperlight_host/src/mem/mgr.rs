@@ -791,7 +791,8 @@ impl SandboxMemoryManager<HostSharedMemory> {
         }
 
         if self.layout.get_transport_arena().num_vcpus() > 1 {
-            let (g2h, h2g, _, _) = virtq::bind_smp_queues(&self.layout, &self.scratch_mem, token)?;
+            let (g2h, h2g, _, _, _) =
+                virtq::bind_smp_queues(&self.layout, &self.scratch_mem, token)?;
             self.transports
                 .resize_with(g2h.len(), VcpuTransport::default);
             for (transport, queue) in self.transports.iter_mut().zip(g2h) {

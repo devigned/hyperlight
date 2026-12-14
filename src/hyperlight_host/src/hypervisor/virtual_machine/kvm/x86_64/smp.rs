@@ -33,6 +33,7 @@ use crate::{HyperlightError, Result, new_error};
 mod boot;
 mod image;
 pub(crate) use boot::SmpSandbox;
+pub use image::SealedKvmSmpInitrd;
 
 const KVMIO: libc::c_uint = 0xae;
 ioctl_ior_nr!(KVM_GET_SREGS2_IOCTL, KVMIO, 0xcc, kvm_sregs2);
@@ -1012,6 +1013,120 @@ mod tests {
         assert_eq!(KVM_SET_DEVICE_ATTR_IOCTL() as u32, 0x4018_aee1);
         assert_eq!(KVM_GET_DEVICE_ATTR_IOCTL() as u32, 0x4018_aee2);
         assert_eq!(KVM_HAS_DEVICE_ATTR_IOCTL() as u32, 0x4018_aee3);
+    }
+
+    #[test]
+    fn sealed_initrd_digest_parity_bounds_and_multi_reuse() {
+        use std::io::Write;
+
+        use hyperlight_common::version_note::{
+            FEATURE_SMP, GuestFeatures, HYPERLIGHT_FEATURES_NOTE_TYPE,
+        };
+        use sha2::{Digest, Sha256};
+
+        use crate::mem::layout::{
+            KVM_SMP_HIGH_INITRD_GPA, KVM_SMP_HIGH_INITRD_LIMIT, KVM_SMP_INITRD_GPA,
+        };
+
+        // Empty and oversized archives are rejected up front.
+        assert!(SealedKvmSmpInitrd::new(&[]).is_err());
+
+        let unaligned_len = 3 * 4096 + 137;
+        let mut raw = vec![0u8; unaligned_len];
+        for (i, b) in raw.iter_mut().enumerate() {
+            if !(4096..8192).contains(&i) {
+                *b = ((i * 31 + 7) & 0xff) as u8;
+            }
+        }
+        let mut expected_padded = raw.clone();
+        expected_padded.resize(4 * 4096, 0);
+        let expected_sha: [u8; 32] = Sha256::digest(&expected_padded).into();
+
+        let from_mem = SealedKvmSmpInitrd::new(&raw).unwrap();
+        assert_eq!(from_mem.orig_len(), unaligned_len);
+        assert_eq!(from_mem.padded_len(), 4 * 4096);
+        assert_eq!(from_mem.padded_sha256(), expected_sha);
+        assert_eq!(from_mem.as_padded_slice(), expected_padded.as_slice());
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&raw).unwrap();
+        tmp.flush().unwrap();
+        let from_file = SealedKvmSmpInitrd::from_file(tmp.path()).unwrap();
+        assert_eq!(from_file.orig_len(), from_mem.orig_len());
+        assert_eq!(from_file.padded_len(), from_mem.padded_len());
+        assert_eq!(from_file.padded_sha256(), expected_sha);
+        assert_eq!(from_file.as_padded_slice(), expected_padded.as_slice());
+
+        let empty_tmp = tempfile::NamedTempFile::new().unwrap();
+        assert!(SealedKvmSmpInitrd::from_file(empty_tmp.path()).is_err());
+
+        let oversized_tmp = tempfile::NamedTempFile::new().unwrap();
+        oversized_tmp
+            .as_file()
+            .set_len(KVM_SMP_HIGH_INITRD_LIMIT + 1)
+            .unwrap();
+        assert!(SealedKvmSmpInitrd::from_file(oversized_tmp.path()).is_err());
+
+        // Validate GPA bounds, slot-count check, cached O(1) SHA-256, and multi-reuse.
+        let desc = GuestFeatures {
+            features: FEATURE_SMP,
+            cpu_maxcount: 4,
+        }
+        .to_desc();
+        let elf = crate::mem::elf::tests::elf_with_features(&[(
+            "Hyperlight",
+            HYPERLIGHT_FEATURES_NOTE_TYPE,
+            &desc,
+        )]);
+        let mut cfg = crate::sandbox::SandboxConfiguration::default();
+        cfg.set_num_vcpus(2).unwrap();
+        cfg.set_scratch_size(4 << 20);
+        let img = image::Image::load(elf, cfg, image::Privatization::Eager, false).unwrap();
+
+        assert!(
+            img.attach_sealed_initrd(0xdead_0000, from_mem.clone(), 16)
+                .is_err()
+        );
+        assert!(
+            img.attach_sealed_initrd(KVM_SMP_INITRD_GPA, from_mem.clone(), 2)
+                .is_err()
+        );
+
+        let attached_low = img
+            .attach_sealed_initrd(KVM_SMP_INITRD_GPA, from_mem.clone(), 16)
+            .unwrap();
+        let attached_high = img
+            .attach_sealed_initrd(KVM_SMP_HIGH_INITRD_GPA, from_file.clone(), 16)
+            .unwrap();
+        let attached_reuse = img
+            .attach_sealed_initrd(KVM_SMP_HIGH_INITRD_GPA, from_mem, 16)
+            .unwrap();
+        assert_eq!(
+            attached_low.gpa_and_sha256(),
+            (KVM_SMP_INITRD_GPA, expected_sha)
+        );
+        assert_eq!(
+            attached_high.gpa_and_sha256(),
+            (KVM_SMP_HIGH_INITRD_GPA, expected_sha)
+        );
+        assert_eq!(
+            attached_reuse.gpa_and_sha256(),
+            (KVM_SMP_HIGH_INITRD_GPA, expected_sha)
+        );
+
+        // A 17 MiB sealed initrd fits at 0x100000000 but is rejected at 0xFEF00000 (limit 0x10BC000).
+        let medium_tmp = tempfile::NamedTempFile::new().unwrap();
+        medium_tmp.as_file().set_len(17 << 20).unwrap();
+        let medium = SealedKvmSmpInitrd::from_file(medium_tmp.path()).unwrap();
+        assert_eq!(medium.padded_len(), 17 << 20);
+        assert!(
+            img.attach_sealed_initrd(KVM_SMP_INITRD_GPA, medium.clone(), 16)
+                .is_err()
+        );
+        assert!(
+            img.attach_sealed_initrd(KVM_SMP_HIGH_INITRD_GPA, medium, 16)
+                .is_ok()
+        );
     }
 
     #[test]

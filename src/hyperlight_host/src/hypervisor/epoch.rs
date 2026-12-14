@@ -219,6 +219,8 @@ const MAX_EPOCH_VCPUS: usize = 8;
 struct State {
     #[cfg(test)]
     indefinitely_parked: u8,
+    #[cfg(test)]
+    paused_copies: usize,
     count: u8,
     closed: bool,
     finishing: bool,
@@ -287,6 +289,8 @@ impl Epoch {
             state: Mutex::new(State {
                 #[cfg(test)]
                 indefinitely_parked: 0,
+                #[cfg(test)]
+                paused_copies: 0,
                 count: count as u8,
                 closed: false,
                 finishing: false,
@@ -688,8 +692,27 @@ impl Epoch {
         Ok(())
     }
 
+    /// Admit a non-kicking host window copy over a disjoint `HostWindow` while
+    /// `Active` or `Finishing`. Peers continue executing in `InRun`, while
+    /// `AllEffectsSettled`, `verify_all_stopped`, `drain`, and `wait_idle` wait
+    /// until the returned [`CopyPermit`] drops.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    pub(crate) fn enter_window_copy(&self) -> Result<CopyPermit<'_>> {
+        let mut state = self.state.lock();
+        if state.tombstoned || state.killed || state.aborted || (state.closed && !state.finishing) {
+            return Err(new_error!("SMP epoch is closed"));
+        }
+        state.copies += 1;
+        Ok(CopyPermit {
+            epoch: self,
+            #[cfg(test)]
+            paused_runs: false,
+        })
+    }
+
     /// Stop new entries before kicking peers. Each caller operates only on its
     /// own queue. No coordinator lock is held while copying queue bytes.
+    #[cfg(test)]
     pub(crate) fn pause_for_copy(
         &self,
         deadline: Instant,
@@ -700,8 +723,12 @@ impl Epoch {
             return Err(new_error!("SMP epoch is closed"));
         }
         state.copies += 1;
+        state.paused_copies += 1;
         drop(state);
-        let permit = CopyPermit(self);
+        let permit = CopyPermit {
+            epoch: self,
+            paused_runs: true,
+        };
         loop {
             let state = self.state.lock();
             if state.tombstoned
@@ -832,12 +859,27 @@ impl Drop for AbortGuard<'_> {
     }
 }
 
-pub(crate) struct CopyPermit<'a>(&'a Epoch);
+pub(crate) struct CopyPermit<'a> {
+    epoch: &'a Epoch,
+    #[cfg(test)]
+    paused_runs: bool,
+}
+
 impl Drop for CopyPermit<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock();
+        let mut state = self.epoch.state.lock();
         state.copies -= 1;
-        self.0.changed.notify_all();
+        #[cfg(test)]
+        if self.paused_runs {
+            state.paused_copies -= 1;
+            if state.paused_copies == 0 || state.copies == 0 {
+                self.epoch.changed.notify_all();
+            }
+            return;
+        }
+        if state.copies == 0 {
+            self.epoch.changed.notify_all();
+        }
     }
 }
 
@@ -975,9 +1017,10 @@ impl<'a, L> Worker<'a, L> {
         let id = self.admission.id;
         let epoch: &Epoch = &self.admission.epoch;
         let mut state = epoch.state.lock();
+        #[cfg(test)]
         epoch
             .changed
-            .wait_while(&mut state, |s| !s.closed && s.copies != 0);
+            .wait_while(&mut state, |s| !s.closed && s.paused_copies != 0);
         if state.closed {
             return Err(crate::HyperlightError::ExecutionCanceledByHost());
         }
@@ -2854,9 +2897,7 @@ mod tests {
                         }
                     }
                     Step::Cycle(id) => {
-                        if (copies.is_empty() || epoch.is_closed())
-                            && let Some(w) = workers[id].as_mut()
-                        {
+                        if let Some(w) = workers[id].as_mut() {
                             let _ = w.cycle(
                                 || {
                                     if id == 1 {
@@ -2868,7 +2909,7 @@ mod tests {
                         }
                     }
                     Step::StartCopy => {
-                        if let Ok(c) = epoch.pause_for_copy(deadline, |_| Ok(())) {
+                        if let Ok(c) = epoch.enter_window_copy() {
                             copies.push(c);
                         }
                     }
@@ -3809,6 +3850,102 @@ mod loom_tests {
                 post_run.1.notify_all();
             }
             t_ap1.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn window_copy_runs_concurrently_and_blocks_all_effects_settled() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let host = ExclusiveSharedMemory::new(page_size::get())
+                .unwrap()
+                .build()
+                .0;
+            let epoch = Arc::new(Epoch::new(2, &host).unwrap());
+            let mut bsp = epoch.admit(0, ()).unwrap();
+            let mut ap1 = epoch.admit_arc(1, ()).unwrap();
+
+            let copy_active = Arc::new(AtomicBool::new(false));
+            let copy_finished = Arc::new(AtomicBool::new(false));
+            let fence_count = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new((loom::sync::Mutex::new(0u8), loom::sync::Condvar::new()));
+
+            let e_ap = epoch.clone();
+            let ca_ap = copy_active.clone();
+            let cf_ap = copy_finished.clone();
+            let fc_ap = fence_count.clone();
+            let gate_ap = gate.clone();
+
+            let t_ap = thread::spawn(move || {
+                let abort = e_ap.arm_abort_guard();
+                let _ = ap1.cycle(
+                    || (),
+                    |(), _| {
+                        let permit = e_ap.enter_window_copy().unwrap();
+                        ca_ap.store(true, Ordering::Release);
+                        {
+                            let mut g = gate_ap.0.lock().unwrap();
+                            *g |= 1;
+                            gate_ap.1.notify_all();
+                            while (*g & 2) == 0 {
+                                g = gate_ap.1.wait(g).unwrap();
+                            }
+                        }
+                        thread::yield_now();
+                        cf_ap.store(true, Ordering::Release);
+                        ca_ap.store(false, Ordering::Release);
+                        drop(permit);
+                    },
+                );
+                ap1.settle_effects(|| {
+                    assert!(cf_ap.load(Ordering::Acquire));
+                    assert!(!ca_ap.load(Ordering::Acquire));
+                    fc_ap.fetch_add(1, Ordering::AcqRel);
+                })
+                .unwrap()
+                .mark_stopped()
+                .unwrap();
+                abort.disarm();
+            });
+
+            {
+                let mut g = gate.0.lock().unwrap();
+                while (*g & 1) == 0 {
+                    g = gate.1.wait(g).unwrap();
+                }
+            }
+            // Peer AP 1 currently holds an active `enter_window_copy` permit: BSP 0 MUST
+            // still enter and complete `Phase::InRun` concurrently without blocking or kicking!
+            bsp.cycle(
+                || {
+                    assert!(copy_active.load(Ordering::Acquire));
+                },
+                |(), _| {},
+            )
+            .unwrap();
+            {
+                let mut g = gate.0.lock().unwrap();
+                *g |= 2;
+                gate.1.notify_all();
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            epoch.finish_runs(deadline, |_| Ok(())).unwrap();
+            let mut s0 = bsp
+                .settle_effects(|| {
+                    assert!(copy_finished.load(Ordering::Acquire));
+                    assert!(!copy_active.load(Ordering::Acquire));
+                    fence_count.fetch_add(1, Ordering::AcqRel);
+                })
+                .unwrap();
+            assert!(copy_finished.load(Ordering::Acquire));
+            s0.complete_once(|_| Ok(())).unwrap();
+            s0.mark_stopped().unwrap();
+
+            t_ap.join().unwrap();
+            assert_eq!(fence_count.load(Ordering::Acquire), 1);
+            assert_eq!(epoch.verify_all_stopped().unwrap(), 0);
         });
     }
 }

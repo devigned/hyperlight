@@ -15,6 +15,7 @@ use kvm_ioctls::Cap::UserMemory;
 use kvm_ioctls::{
     Cap, Kvm, MsrFilterDefaultAction, MsrFilterRange, MsrFilterRangeFlags, VcpuExit, VcpuFd, VmFd,
 };
+pub use smp::SealedKvmSmpInitrd;
 pub(crate) use smp::SmpSandbox;
 use tracing::{Span, instrument};
 #[cfg(feature = "trace_guest")]
