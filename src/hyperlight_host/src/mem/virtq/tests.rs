@@ -260,6 +260,100 @@ fn smp_bootstrap_discards_stale_rings() {
     }
 }
 
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore)]
+#[test]
+fn smp_queues_copy_from_their_own_pools() {
+    for n in 2..=8 {
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_scratch_size(4 << 20);
+        cfg.set_num_vcpus(n).unwrap();
+        let layout = SandboxMemoryLayout::new(cfg, 4096).unwrap();
+        let size = layout.get_scratch_size();
+        let scratch = ExclusiveSharedMemory::new(size).unwrap().build().0;
+        let arena = layout.get_transport_arena();
+        let gva = |addr| scratch_base_gva(size) + (addr - scratch_base_gpa(size));
+        let mem = HostMemOps::new(&scratch);
+        let mut producers = Vec::new();
+        for id in 0..n as usize {
+            let ring = gva(arena.g2h_ring_addr_for(id).unwrap());
+            let pool = gva(arena.g2h_pool_addr_for(id).unwrap());
+            // SAFETY: The arena reserves the full ring in the test mapping.
+            let ring = unsafe { VirtqLayout::from_base(ring, layout.get_g2h_queue_dims().size()) }
+                .unwrap();
+            let mut producer = RingProducer::new(ring, mem.clone());
+            let expected = [id as u8; 8];
+            mem.write(pool, &expected).unwrap();
+            producer.submit_one(pool, 8, false).unwrap();
+            producer
+                .submit_one(gva(arena.h2g_pool_addr()), 8, false)
+                .unwrap();
+            producers.push(producer);
+        }
+        let (g2h, h2g, _, _) =
+            bind_smp_queues(&layout, &scratch, scratch.acquire_scratch_lease().unwrap()).unwrap();
+        assert_eq!(g2h.len(), n as usize);
+        let epoch = crate::hypervisor::epoch::Epoch::new(n as usize, &scratch).unwrap();
+        let copies = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            let mut releases = Vec::new();
+            let (ready, admitted) = std::sync::mpsc::channel();
+            for (id, queue) in g2h.into_iter().enumerate() {
+                let mut worker = epoch.admit(id, queue).unwrap();
+                let ready = ready.clone();
+                let (release, wait) = std::sync::mpsc::channel();
+                releases.push(release);
+                workers.push(scope.spawn(move || {
+                    worker
+                        .cycle(
+                            || (),
+                            |(), queue| {
+                                let (mut recv, reply) = queue.poll(8).unwrap().unwrap();
+                                let mut copy = [0; 8];
+                                recv.read_exact(&mut copy).unwrap();
+                                ready.send(()).unwrap();
+                                drop(ready);
+                                wait.recv().unwrap();
+                                queue.complete(recv, reply).unwrap();
+                                let (mut recv, _reply) = queue.poll(8).unwrap().unwrap();
+                                assert!(recv.read_exact(&mut [0; 8]).is_err());
+                                (copy, recv)
+                            },
+                        )
+                        .unwrap()
+                }));
+            }
+            drop(ready);
+            for _ in 0..n {
+                admitted.recv().unwrap();
+            }
+            drop(h2g);
+            assert_eq!(epoch.close(), 0);
+            assert!(scratch.acquire_scratch_lease().is_err());
+            assert!(scratch.clone().zero_in_place().is_err());
+            for release in releases {
+                release.send(()).unwrap();
+            }
+            assert!(epoch.drain().is_err());
+            let copies = workers
+                .into_iter()
+                .map(|w| w.join().unwrap().0)
+                .collect::<Vec<_>>();
+            let reservation = epoch.drain().unwrap();
+            assert!(reservation.guards(&scratch));
+            assert!(scratch.acquire_scratch_lease().is_err());
+            copies
+        });
+        assert!(scratch.acquire_scratch_lease().is_ok());
+        for (id, producer) in producers.iter_mut().enumerate() {
+            producer.poll_used().unwrap();
+            mem.write(gva(arena.g2h_pool_addr_for(id).unwrap()), &[0xff; 8])
+                .unwrap();
+            assert_eq!(copies[id], [id as u8; 8]);
+        }
+    }
+}
+
 fn host_scratch() -> HostSharedMemory {
     ExclusiveSharedMemory::new(SCRATCH_SIZE).unwrap().build().0
 }

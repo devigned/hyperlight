@@ -25,9 +25,14 @@ pub(crate) mod crashdump;
 
 pub(crate) mod hyperlight_vm;
 
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+#[cfg_attr(any(loom, not(test)), allow(dead_code))]
+pub(crate) mod epoch;
+
 use std::fmt::Debug;
 #[cfg(any(kvm, mshv3))]
 use std::sync::atomic::{AtomicBool, AtomicU64};
+#[cfg(not(loom))]
 use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(feature = "streams")]
 use std::sync::{Arc, Mutex, PoisonError};
@@ -35,6 +40,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Waker;
 #[cfg(any(kvm, mshv3, hvf))]
 use std::time::Duration;
+
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Debug)]
 pub(crate) struct InterruptHandleStateMachine {
