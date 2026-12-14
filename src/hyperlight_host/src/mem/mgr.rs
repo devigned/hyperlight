@@ -1087,7 +1087,7 @@ fn try_write_h2g_message(
     Ok(true)
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) fn write_bsp_call(
     consumer: &mut H2gConsumer,
     buffer_size: usize,
@@ -1130,7 +1130,7 @@ pub(crate) fn write_bsp_call(
     }
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) fn read_bsp_result(
     consumer: &mut G2hConsumer,
     max_recv_len: usize,

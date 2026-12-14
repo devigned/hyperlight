@@ -56,6 +56,16 @@ use crate::error::HyperlightError::{MemoryRequestTooBig, MemoryRequestTooSmall};
 use crate::sandbox::SandboxConfiguration;
 use crate::{Result, new_error};
 
+#[cfg(any(all(kvm, target_arch = "x86_64"), test))]
+pub(crate) const KVM_SMP_INITRD_GPA: u64 = 0xfef0_0000;
+#[cfg(any(all(kvm, target_arch = "x86_64"), test))]
+pub(crate) const KVM_SMP_HIGH_INITRD_GPA: u64 = 1 << 32;
+/// Maximum byte extent of the high SMP initrd aperture (`256 MiB`).
+#[cfg(any(all(kvm, target_arch = "x86_64"), test))]
+pub(crate) const KVM_SMP_HIGH_INITRD_LIMIT: u64 = 0x1000_0000;
+#[cfg(any(all(kvm, target_arch = "x86_64"), test))]
+pub(crate) const KVM_IDENTITY_MAP_GPA: u64 = 0xfffb_c000;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) struct SandboxMemoryLayout {
     /// The size of the guest code section.
@@ -238,6 +248,35 @@ impl SandboxMemoryLayout {
         self.scratch_size
     }
 
+    /// Validate the physical slot and the guest's identity mapping.
+    #[cfg(any(all(kvm, target_arch = "x86_64"), test))]
+    pub(crate) fn smp_initrd_slot_size(&self, gpa: u64, bytes: usize) -> Result<usize> {
+        let limit = match gpa {
+            KVM_SMP_INITRD_GPA => KVM_IDENTITY_MAP_GPA - gpa,
+            KVM_SMP_HIGH_INITRD_GPA => KVM_SMP_HIGH_INITRD_LIMIT,
+            _ => return Err(new_error!("unsupported SMP initrd GPA {gpa:#x}")),
+        };
+        if bytes == 0 {
+            return Err(new_error!("SMP initrd must not be empty"));
+        }
+        let len = bytes
+            .checked_next_multiple_of(PAGE_SIZE)
+            .filter(|&len| len as u64 <= limit)
+            .ok_or_else(|| new_error!("SMP initrd exceeds {limit:#x} bytes at {gpa:#x}"))?;
+        let end = gpa + len as u64;
+        let code_len = self.get_memory_size()? as u64;
+        for base in [self.get_guest_code_gpa(), self.get_guest_code_gva()] {
+            let base = base as u64;
+            if base < end && base.checked_add(code_len).is_none_or(|e| e > gpa) {
+                return Err(new_error!("SMP initrd overlaps the ELF image"));
+            }
+        }
+        if end > hyperlight_common::layout::scratch_base_gpa(self.scratch_size) {
+            return Err(new_error!("SMP initrd overlaps scratch"));
+        }
+        Ok(len)
+    }
+
     pub(crate) fn get_g2h_queue_size(&self) -> usize {
         usize::from(self.g2h_dims.size().get())
     }
@@ -416,6 +455,50 @@ impl SandboxMemoryLayout {
 #[allow(deprecated)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smp_initrd_slot_checks_padded_range_and_image_alias() {
+        let base = KVM_SMP_INITRD_GPA;
+        let limit = (KVM_IDENTITY_MAP_GPA - base) as usize;
+        let mut layout = SandboxMemoryLayout::new(SandboxConfiguration::default(), 4096).unwrap();
+        assert_eq!(layout.smp_initrd_slot_size(base, 4097).unwrap(), 8192);
+        assert_eq!(layout.smp_initrd_slot_size(base, limit).unwrap(), limit);
+        for (addr, len) in [
+            (base, 0),
+            (base, limit + 1),
+            (base, usize::MAX),
+            (base + 1, 1),
+            (u64::MAX, 4096),
+            (0xfee0_0000, 4096),
+        ] {
+            assert!(layout.smp_initrd_slot_size(addr, len).is_err());
+        }
+        layout.set_code_gva(base + 4096).unwrap();
+        assert!(layout.smp_initrd_slot_size(base, 4096).is_ok());
+        assert!(layout.smp_initrd_slot_size(base, 4097).is_err());
+        let high = KVM_SMP_HIGH_INITRD_GPA;
+        let cap = KVM_SMP_HIGH_INITRD_LIMIT as usize;
+        assert_eq!(
+            layout.smp_initrd_slot_size(high, 42_508_800).unwrap(),
+            42_512_384
+        );
+        let padded = layout.smp_initrd_slot_size(high, 71_412_736).unwrap();
+        assert_eq!(high + padded as u64, 0x1_0441_b000);
+        assert_eq!(layout.smp_initrd_slot_size(high, cap).unwrap(), cap);
+        assert_eq!(high + cap as u64, 0x1_1000_0000);
+        for (addr, len) in [
+            (high, cap + 1),
+            (high, usize::MAX),
+            (high, 0),
+            (high + 4096, 1),
+        ] {
+            assert!(layout.smp_initrd_slot_size(addr, len).is_err());
+        }
+        layout.set_code_gva(high + cap as u64).unwrap();
+        assert!(layout.smp_initrd_slot_size(high, cap).is_ok());
+        layout.set_code_gva(high + cap as u64 - 4096).unwrap();
+        assert!(layout.smp_initrd_slot_size(high, cap).is_err());
+    }
 
     /// Only guest code occupies the initial snapshot data region.
     #[test]

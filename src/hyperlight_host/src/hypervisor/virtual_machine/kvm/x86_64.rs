@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+mod smp;
 use hyperlight_common::outb::VmAction;
 #[cfg(gdb)]
 use kvm_bindings::kvm_guest_debug;
@@ -14,6 +15,7 @@ use kvm_ioctls::Cap::UserMemory;
 use kvm_ioctls::{
     Cap, Kvm, MsrFilterDefaultAction, MsrFilterRange, MsrFilterRangeFlags, VcpuExit, VcpuFd, VmFd,
 };
+pub(crate) use smp::SmpSandbox;
 use tracing::{Span, instrument};
 #[cfg(feature = "trace_guest")]
 use tracing_opentelemetry::OpenTelemetrySpanExt;
