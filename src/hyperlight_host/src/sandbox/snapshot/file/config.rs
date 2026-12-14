@@ -618,7 +618,13 @@ mod tests {
             sctlr_el1: 40,
             cpacr_el1: 50,
             vbar_el1: 60,
-            sp_el1: 60,
+            sp_el1: 65,
+            sp_el0: 70,
+            tpidr_el0: 80,
+            tpidr_el1: 90,
+            tpidrro_el0: 100,
+            elr_el1: 110,
+            spsr_el1: 120,
         };
         sr
     }

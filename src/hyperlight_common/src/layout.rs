@@ -249,7 +249,7 @@ pub struct VcpuStartBlock {
     pub resume_gva: u64,
     /// Top of the processor's idle and resume stack, 16-byte aligned.
     pub sp_gva: u64,
-    /// Per-CPU base: `GS_BASE` on x86-64.
+    /// Per-CPU base: `GS_BASE` on x86-64, `TPIDR_EL1` on arm64.
     pub percpu_base: u64,
     /// Guest-defined argument.
     pub arg_gva: u64,
@@ -263,10 +263,42 @@ pub struct VcpuStartBlock {
 pub struct VcpuIpiControl {
     /// Target bitmask for a multicast `SendIpi` (target `0xFFFF`).
     pub send_mask: u64,
-    _reserved0: u64,
+    /// Pending paravirtualized IPI vectors `32..=95` (`bit = vector - 32`).
+    pub pv_irq_pending: u64,
     /// Relative deadline in nanoseconds for `ParkVcpu`. Zero means none.
     pub park_deadline_ns: u64,
-    _pad: [u64; 5],
+    /// Pending paravirtualized IPI vectors `96..=255` (`word = (vector - 96) / 64`, `bit = (vector - 96) % 64`).
+    pub pv_irq_pending_ext: [u64; 3],
+    _pad: [u64; 2],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<VcpuStartBlock>() == 64);
+    assert!(core::mem::align_of::<VcpuStartBlock>() == 64);
+    assert!(core::mem::size_of::<VcpuIpiControl>() == 64);
+    assert!(core::mem::align_of::<VcpuIpiControl>() == 64);
+    assert!(core::mem::offset_of!(VcpuIpiControl, send_mask) == 0);
+    assert!(core::mem::offset_of!(VcpuIpiControl, pv_irq_pending) == 8);
+    assert!(core::mem::offset_of!(VcpuIpiControl, park_deadline_ns) == 16);
+    assert!(core::mem::offset_of!(VcpuIpiControl, pv_irq_pending_ext) == 24);
+};
+
+impl VcpuIpiControl {
+    /// Byte offsets within `VcpuIpiControl` of the four 64-bit PV IRQ pending words.
+    pub const PV_IRQ_WORD_OFFSETS: [usize; 4] = [8, 24, 32, 40];
+
+    /// Map an IPI `vector` (`32..=255`) to `(byte_offset_in_block, bit_mask)`.
+    /// Returns `None` for architectural exception vectors `0..32`.
+    pub const fn pv_irq_slot(vector: u8) -> Option<(usize, u64)> {
+        if vector < 32 {
+            return None;
+        }
+        let bit_index = (vector - 32) as usize;
+        Some((
+            Self::PV_IRQ_WORD_OFFSETS[bit_index / 64],
+            1u64 << (bit_index % 64),
+        ))
+    }
 }
 
 /// Addresses of the rings, the initialization mailbox, and pools in one
@@ -524,6 +556,23 @@ impl TransportArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vcpu_ipi_control_pv_irq_slots_cover_all_user_vectors() {
+        for v in 0u8..32 {
+            assert_eq!(VcpuIpiControl::pv_irq_slot(v), None);
+        }
+        assert_eq!(VcpuIpiControl::pv_irq_slot(32), Some((8, 1)));
+        assert_eq!(VcpuIpiControl::pv_irq_slot(95), Some((8, 1u64 << 63)));
+        assert_eq!(VcpuIpiControl::pv_irq_slot(96), Some((24, 1)));
+        assert_eq!(VcpuIpiControl::pv_irq_slot(159), Some((24, 1u64 << 63)));
+        assert_eq!(VcpuIpiControl::pv_irq_slot(160), Some((32, 1)));
+        assert_eq!(VcpuIpiControl::pv_irq_slot(223), Some((32, 1u64 << 63)));
+        assert_eq!(VcpuIpiControl::pv_irq_slot(224), Some((40, 1)));
+        assert_eq!(VcpuIpiControl::pv_irq_slot(0xf2), Some((40, 1u64 << 18)));
+        assert_eq!(VcpuIpiControl::pv_irq_slot(0xf3), Some((40, 1u64 << 19)));
+        assert_eq!(VcpuIpiControl::pv_irq_slot(255), Some((40, 1u64 << 31)));
+    }
 
     #[test]
     fn queue_dims_validate_byte_lengths() {

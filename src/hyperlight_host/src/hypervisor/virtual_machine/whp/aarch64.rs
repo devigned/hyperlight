@@ -669,15 +669,16 @@ impl Vcpu for WhpVm {
     }
 
     fn regs(&self) -> Result<CommonRegisters, RegisterError> {
-        // Get all 31 GP regs + PC + SP + PSTATE in one batch
-        const COUNT: usize = 31 + 3; // X0..X30, PC, SP, PSTATE
+        // Get all 31 GP regs + PC + SP_EL0 + SP_EL1 + PSTATE in one batch
+        const COUNT: usize = 31 + 4;
         let mut names = [0; COUNT];
         for i in 0..31u32 {
             names[i as usize] = xreg(i);
         }
         names[31] = WHV_ARM64_REGISTER_PC;
         names[32] = WHV_ARM64_REGISTER_SP_EL0;
-        names[33] = WHV_ARM64_REGISTER_PSTATE;
+        names[33] = WHV_ARM64_REGISTER_SP_EL1;
+        names[34] = WHV_ARM64_REGISTER_PSTATE;
 
         let values = self.get_registers(&names).map_err(RegisterError::GetRegs)?;
 
@@ -685,12 +686,18 @@ impl Vcpu for WhpVm {
         for i in 0..31 {
             x[i] = unsafe { values[i].0.Reg64 };
         }
+        let pstate = unsafe { values[34].0.Reg64 };
+        let sp = if pstate & 0x1 == 0x1 {
+            unsafe { values[33].0.Reg64 }
+        } else {
+            unsafe { values[32].0.Reg64 }
+        };
 
         Ok(CommonRegisters {
             x,
             pc: unsafe { values[31].0.Reg64 },
-            sp: unsafe { values[32].0.Reg64 },
-            pstate: unsafe { values[33].0.Reg64 },
+            sp,
+            pstate,
         })
     }
 
@@ -707,7 +714,11 @@ impl Vcpu for WhpVm {
         }
         names[31] = WHV_ARM64_REGISTER_PC;
         values[31] = Align16(WHV_REGISTER_VALUE { Reg64: regs.pc });
-        names[32] = WHV_ARM64_REGISTER_SP_EL0;
+        names[32] = if regs.pstate & 0x1 == 0x1 {
+            WHV_ARM64_REGISTER_SP_EL1
+        } else {
+            WHV_ARM64_REGISTER_SP_EL0
+        };
         values[32] = Align16(WHV_REGISTER_VALUE { Reg64: regs.sp });
         names[33] = WHV_ARM64_REGISTER_PSTATE;
         values[33] = Align16(WHV_REGISTER_VALUE { Reg64: regs.pstate });
@@ -776,6 +787,12 @@ impl Vcpu for WhpVm {
             WHV_ARM64_REGISTER_CPACR_EL1,
             WHV_ARM64_REGISTER_VBAR_EL1,
             WHV_ARM64_REGISTER_SP_EL1,
+            WHV_ARM64_REGISTER_SP_EL0,
+            WHV_ARM64_REGISTER_TPIDR_EL0,
+            WHV_ARM64_REGISTER_TPIDR_EL1,
+            WHV_ARM64_REGISTER_TPIDRRO_EL0,
+            WHV_ARM64_REGISTER_ELR_EL1,
+            WHV_ARM64_REGISTER_SPSR_EL1,
         ];
         let values = self.get_registers(&names).map_err(RegisterError::GetRegs)?;
         Ok(CommonSpecialRegisters {
@@ -786,6 +803,12 @@ impl Vcpu for WhpVm {
             cpacr_el1: unsafe { values[4].0.Reg64 },
             vbar_el1: unsafe { values[5].0.Reg64 },
             sp_el1: unsafe { values[6].0.Reg64 },
+            sp_el0: unsafe { values[7].0.Reg64 },
+            tpidr_el0: unsafe { values[8].0.Reg64 },
+            tpidr_el1: unsafe { values[9].0.Reg64 },
+            tpidrro_el0: unsafe { values[10].0.Reg64 },
+            elr_el1: unsafe { values[11].0.Reg64 },
+            spsr_el1: unsafe { values[12].0.Reg64 },
         })
     }
 
@@ -798,6 +821,12 @@ impl Vcpu for WhpVm {
             WHV_ARM64_REGISTER_CPACR_EL1,
             WHV_ARM64_REGISTER_VBAR_EL1,
             WHV_ARM64_REGISTER_SP_EL1,
+            WHV_ARM64_REGISTER_SP_EL0,
+            WHV_ARM64_REGISTER_TPIDR_EL0,
+            WHV_ARM64_REGISTER_TPIDR_EL1,
+            WHV_ARM64_REGISTER_TPIDRRO_EL0,
+            WHV_ARM64_REGISTER_ELR_EL1,
+            WHV_ARM64_REGISTER_SPSR_EL1,
         ];
         let values = [
             Align16(WHV_REGISTER_VALUE {
@@ -820,6 +849,24 @@ impl Vcpu for WhpVm {
             }),
             Align16(WHV_REGISTER_VALUE {
                 Reg64: sregs.sp_el1,
+            }),
+            Align16(WHV_REGISTER_VALUE {
+                Reg64: sregs.sp_el0,
+            }),
+            Align16(WHV_REGISTER_VALUE {
+                Reg64: sregs.tpidr_el0,
+            }),
+            Align16(WHV_REGISTER_VALUE {
+                Reg64: sregs.tpidr_el1,
+            }),
+            Align16(WHV_REGISTER_VALUE {
+                Reg64: sregs.tpidrro_el0,
+            }),
+            Align16(WHV_REGISTER_VALUE {
+                Reg64: sregs.elr_el1,
+            }),
+            Align16(WHV_REGISTER_VALUE {
+                Reg64: sregs.spsr_el1,
             }),
         ];
         self.set_registers(&names, &values)

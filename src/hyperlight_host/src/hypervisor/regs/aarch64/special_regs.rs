@@ -3,6 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
+const fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Default, Copy, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CommonSpecialRegisters {
@@ -17,6 +21,18 @@ pub(crate) struct CommonSpecialRegisters {
     pub(crate) cpacr_el1: u64,
     pub(crate) vbar_el1: u64,
     pub(crate) sp_el1: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) sp_el0: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) tpidr_el0: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) tpidr_el1: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) tpidrro_el0: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) elr_el1: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) spsr_el1: u64,
 }
 
 pub(crate) const TCR_EL1_PS_48: u64 = 0b101u64 << 32;
@@ -57,6 +73,12 @@ impl CommonSpecialRegisters {
             cpacr_el1: CPACR_EL1_FPEN_NO_TRAP,
             vbar_el1: 0,
             sp_el1: 0,
+            sp_el0: 0,
+            tpidr_el0: 0,
+            tpidr_el1: 0,
+            tpidrro_el0: 0,
+            elr_el1: 0,
+            spsr_el1: 0,
         }
     }
 }
