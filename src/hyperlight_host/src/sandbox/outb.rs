@@ -122,7 +122,9 @@ fn outb_abort(
     mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
     data: u32,
 ) -> Result<(), HandleOutbError> {
-    let buffer = mem_mgr.get_abort_buffer_mut();
+    let buffer = mem_mgr
+        .get_abort_buffer_mut()
+        .map_err(|e| HandleOutbError::ReadHostFunctionCall(e.to_string()))?;
 
     let bytes = data.to_le_bytes(); // [len, b1, b2, b3]
     let len = bytes[0].min(3);
@@ -224,17 +226,47 @@ fn outb_virtq_call(
     mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
     host_funcs: &FunctionRegistry,
 ) -> Result<(), HandleOutbError> {
-    let max_recv_len = mem_mgr.layout.get_g2h_queue_dims().pool_len();
-
-    let Some(consumer) = mem_mgr.g2h_consumer.as_mut() else {
+    let dims = mem_mgr.layout.get_g2h_queue_dims();
+    let SandboxMemoryManager {
+        transports,
+        mux,
+        encode_buffer,
+        ..
+    } = mem_mgr;
+    let consumer = transports.first_mut().and_then(|t| t.g2h_consumer.as_mut());
+    let Some(consumer) = consumer else {
         return Err(HandleOutbError::ReadHostFunctionCall(
             "G2H consumer is not attached".into(),
         ));
     };
 
-    // Drain entries, processing logs and stream messages, until we find one call.
-    let (mut message, reply) = loop {
-        let maybe_next = consumer.poll(max_recv_len).map_err(|error| {
+    handle_g2h(consumer, dims, host_funcs, mux, encode_buffer, true, || {
+        Ok(())
+    })
+}
+
+pub(crate) fn handle_g2h<G>(
+    consumer: &mut virtq::G2hConsumer,
+    dims: hyperlight_common::layout::QueueDims,
+    host_funcs: &FunctionRegistry,
+    mux: &mut hyperlight_common::stream::Mux,
+    encode_buffer: &mut Vec<u8>,
+    allow_streams: bool,
+    mut access: impl FnMut() -> Result<G, HandleOutbError>,
+) -> Result<(), HandleOutbError> {
+    use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueType};
+
+    // Drain entries, processing logs (and stream messages on 1-vCPU), until we find one call.
+    let mut budget = dims.size().get();
+    let (mut message, reply, guard) = loop {
+        if !allow_streams {
+            if budget == 0 {
+                return Ok(());
+            }
+            budget -= 1;
+        }
+        let guard = access()?;
+        let maybe_next = consumer.poll(dims.pool_len()).map_err(|error| {
             HandleOutbError::ReadHostFunctionCall(format!("G2H poll failed: {error}"))
         })?;
 
@@ -246,12 +278,19 @@ fn outb_virtq_call(
         let message = virtq::RecvMessage::new(request)
             .map_err(|error| HandleOutbError::ReadHostFunctionCall(error.to_string()))?;
 
-        if message.kind() == MsgKind::Request {
-            break (message, reply);
+        match message.kind() {
+            MsgKind::Request => break (message, reply, guard),
+            MsgKind::Stream if !allow_streams => {
+                return Err(HandleOutbError::ReadHostFunctionCall(
+                    "SMP G2H does not support stream messages".into(),
+                ));
+            }
+            _ => {
+                virtq::recv_one_way(consumer, mux, message, reply)
+                    .map_err(|error| HandleOutbError::ReadHostFunctionCall(format!("{error:#}")))?;
+                drop(guard);
+            }
         }
-
-        virtq::recv_one_way(consumer, &mut mem_mgr.mux, message, reply)
-            .map_err(|error| HandleOutbError::ReadHostFunctionCall(format!("{error:#}")))?;
     };
 
     let cid = message.cid();
@@ -268,7 +307,7 @@ fn outb_virtq_call(
     })?;
 
     let call = message
-        .decode_call(&mut mem_mgr.mux)
+        .decode_call(mux)
         .map_err(|error| HandleOutbError::ReadHostFunctionCall(error.to_string()))?;
 
     if call.function_call_type() != FunctionCallType::Host {
@@ -277,40 +316,61 @@ fn outb_virtq_call(
         ));
     }
 
+    if !allow_streams
+        && (call
+            .parameters
+            .iter()
+            .any(|v| matches!(v, Value::StreamReader(_)))
+            || call.return_types.contains(&ValueType::StreamReader))
+    {
+        return Err(HandleOutbError::ReadHostFunctionCall(
+            "SMP host function calls do not support byte streams".into(),
+        ));
+    }
+
     let name = call.function_name;
     let args = call.parameters;
 
+    drop(guard);
     let result = invoke_host_function(host_funcs, &name, args)?
         .map_err(|err| GuestError::new(ErrorCode::HostFunctionError, err.to_string()));
 
-    let result = FunctionCallResult::new(result);
+    let mut result = FunctionCallResult::new(result);
+    if !allow_streams && result.readers().next().is_some() {
+        result = FunctionCallResult::new(Err(GuestError::new(
+            ErrorCode::HostFunctionError,
+            "SMP host functions do not support byte streams".into(),
+        )));
+    }
     let resp_capacity = resp.capacity();
 
     // A reader that cannot transfer fails the call like a host function error. Dropping the
     // result closes the reader. Only a failed Mux fails the error result too.
-    let mut pending = match PendingMessage::new_result(result, cid, &mut mem_mgr.mux) {
+    let mut pending = match PendingMessage::new_result(result, cid, mux) {
         Ok(pending) => pending,
         Err(err) => {
             let inner = GuestError::new(ErrorCode::HostFunctionError, err.to_string());
             let error = FunctionCallResult::new(Err(inner));
 
-            PendingMessage::new_result(error, cid, &mut mem_mgr.mux)
+            PendingMessage::new_result(error, cid, mux)
                 .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?
         }
     };
 
     // Capacity is checked before writing, so an oversized result leaves the
     // chain untouched and can be replaced with a bounded transport error.
-    let published = {
+    let guard = {
         let encoded = pending
-            .encode(&mut mem_mgr.encode_buffer)
+            .encode(encode_buffer)
             .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?;
 
-        virtq::try_write_response(&mut resp, &encoded)
+        virtq::try_write_response(&mut resp, &encoded, dims.pool_len(), || Ok(access()?))
             .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?
     };
 
-    if !published {
+    let _guard = if let Some(guard) = guard {
+        guard
+    } else {
         drop(pending);
 
         let fallback = FunctionCallResult::new(Err(GuestError::new(
@@ -318,23 +378,23 @@ fn outb_virtq_call(
             "Host response exceeds virtqueue capacity".into(),
         )));
 
-        pending = PendingMessage::new_result(fallback, cid, &mut mem_mgr.mux)
+        pending = PendingMessage::new_result(fallback, cid, mux)
             .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?;
 
         let encoded = pending
-            .encode(&mut mem_mgr.encode_buffer)
+            .encode(encode_buffer)
             .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?;
 
         // The guest must receive a response for this correlation id. Failure
         // to fit even this small error makes the transport unusable.
-        if !virtq::try_write_response(&mut resp, &encoded)
+        virtq::try_write_response(&mut resp, &encoded, dims.pool_len(), || Ok(access()?))
             .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?
-        {
-            return Err(HandleOutbError::WriteHostFunctionResponse(format!(
-                "Writable response capacity {resp_capacity} cannot hold a transport error"
-            )));
-        }
-    }
+            .ok_or_else(|| {
+                HandleOutbError::WriteHostFunctionResponse(format!(
+                    "Writable response capacity {resp_capacity} cannot hold a transport error"
+                ))
+            })?
+    };
 
     pending
         .settle(consumer.complete(message.into_chain(), resp))
@@ -512,6 +572,8 @@ mod tests {
 
         #[test]
         fn concurrent_function_runs_eight_calls_at_once() {
+            // Every call blocks until all eight are inside the function. A bounded
+            // wait turns a serialized implementation into a failure, not a hang.
             let arrived = Arc::new((Mutex::new(0usize), Condvar::new()));
             let mut funcs = HostFunctions::empty();
             let shared = arrived.clone();

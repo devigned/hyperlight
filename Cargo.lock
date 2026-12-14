@@ -1786,6 +1786,7 @@ dependencies = [
  "libc",
  "libtest-mimic",
  "log",
+ "loom",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util",

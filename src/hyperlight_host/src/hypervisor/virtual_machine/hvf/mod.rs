@@ -79,6 +79,7 @@ use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionTyp
 use crate::mem::shared_mem::{ReadonlySharedMemory, SharedMemoryError};
 
 #[allow(
+    clippy::all,
     dead_code,
     non_snake_case,
     non_upper_case_globals,

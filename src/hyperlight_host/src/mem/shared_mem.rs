@@ -4,12 +4,16 @@
 use std::ffi::c_void;
 use std::io::Error;
 use std::mem::{align_of, size_of};
+use std::ops::Range;
 #[cfg(unix)]
 use std::ptr::null_mut;
-use std::sync::atomic::Ordering;
+#[cfg(not(loom))]
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
 use bytemuck::Pod;
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use thiserror::Error;
 use tracing::{Span, instrument};
 #[cfg(target_os = "windows")]
@@ -119,6 +123,18 @@ pub enum SharedMemoryError {
     /// Calling code attempted to freeze memory that still has writable aliases.
     #[error("Cannot freeze shared memory that still has other owners")]
     SharedMemoryNotExclusive,
+
+    /// The scratch of this mapping is already leased.
+    #[error("Scratch is already leased")]
+    ScratchLeaseHeld,
+
+    /// Scratch access crosses a reserved window.
+    #[error("Invalid scratch window")]
+    InvalidScratchWindow,
+
+    /// Guest execution and host window access cannot overlap.
+    #[error("Guest execution conflicts with host scratch access")]
+    ScratchAccessConflict,
 
     /// An error was encountered when trying to convert a slice of raw
     /// bytes into some logical data
@@ -243,6 +259,8 @@ pub struct HostMapping {
     len: usize,
     #[cfg(target_os = "windows")]
     mapping: WindowsMapping,
+    /// Set while a scratch lease is live. Every handle to this mapping shares it.
+    lease: Arc<AtomicU8>,
 }
 
 /// Windows-side flavors of a [`HostMapping`].
@@ -278,6 +296,13 @@ enum WindowsMapping {
 }
 
 impl HostMapping {
+    fn allow_unrestricted_access(&self) -> Result<()> {
+        if self.lease.load(Ordering::Acquire) == PARTITIONED {
+            return Err(SharedMemoryError::ScratchLeaseHeld);
+        }
+        Ok(())
+    }
+
     /// Base address of the host mapping, including the surrounding guard pages.
     pub(crate) fn ptr(&self) -> *mut u8 {
         #[cfg(not(target_os = "windows"))]
@@ -602,15 +627,9 @@ pub trait SharedMemory {
         <HostGuestMemoryRegion as MemoryRegionKind>::add(self.host_region_base(), self.mem_size())
     }
 
-    /// Run some code with exclusive access to the SharedMemory
-    /// underlying this.  If the SharedMemory is not an
-    /// ExclusiveSharedMemory, any concurrent accesses to the relevant
-    /// HostSharedMemory/GuestSharedMemory may make this fail, or be
-    /// made to fail by this, and should be avoided.
-    fn with_exclusivity<T, F: FnOnce(&mut ExclusiveSharedMemory) -> T>(
-        &mut self,
-        f: F,
-    ) -> Result<T>;
+    /// Lend the usable bytes to `f`. Shared handles exclude other accesses
+    /// for the duration of the callback and fail if the mapping is busy.
+    fn with_exclusivity<T, F: FnOnce(&mut [u8]) -> T>(&mut self, f: F) -> Result<T>;
 
     /// Run some code that is allowed to access the contents of the
     /// SharedMemory as if it is a normal slice.  By default, this is
@@ -618,7 +637,7 @@ pub trait SharedMemory {
     /// the correct implementation for a memory that can be mutated,
     /// but a [`ReadonlySharedMemory`], can support this.
     fn with_contents<T, F: FnOnce(&[u8]) -> T>(&mut self, f: F) -> Result<T> {
-        self.with_exclusivity(|m| f(m.as_slice()))
+        self.with_exclusivity(|bytes| f(bytes))
     }
 }
 
@@ -838,6 +857,7 @@ impl ExclusiveSharedMemory {
                 _reservation: mmap,
                 base: base as *mut u8,
                 len: total_size,
+                lease: Arc::new(AtomicU8::new(FREE)),
             }),
         })
     }
@@ -937,6 +957,7 @@ impl ExclusiveSharedMemory {
             #[allow(clippy::arc_with_non_send_sync)]
             region: Arc::new(HostMapping {
                 mapping: WindowsMapping::Anonymous { view, file_mapping },
+                lease: Arc::new(AtomicU8::new(FREE)),
             }),
         })
     }
@@ -1047,6 +1068,7 @@ impl ExclusiveSharedMemory {
         let hshm = HostSharedMemory {
             region: self.region.clone(),
             lock: lock.clone(),
+            window: None,
         };
         (
             hshm,
@@ -1094,11 +1116,8 @@ impl SharedMemory for ExclusiveSharedMemory {
     fn region(&self) -> &HostMapping {
         &self.region
     }
-    fn with_exclusivity<T, F: FnOnce(&mut ExclusiveSharedMemory) -> T>(
-        &mut self,
-        f: F,
-    ) -> Result<T> {
-        Ok(f(self))
+    fn with_exclusivity<T, F: FnOnce(&mut [u8]) -> T>(&mut self, f: F) -> Result<T> {
+        Ok(f(self.as_mut_slice()))
     }
 }
 
@@ -1123,11 +1142,16 @@ pub struct GuestSharedMemory {
     ///
     /// We cannot enforce this in the type system, because the memory
     /// is mapped in to the VM at VM creation time.
-    pub lock: Arc<RwLock<()>>,
+    lock: Arc<RwLock<()>>,
 }
 unsafe impl Send for GuestSharedMemory {}
 
 impl GuestSharedMemory {
+    /// Hold a read guard during guest execution to exclude slice access.
+    pub fn execution_lock(&self) -> &RwLock<()> {
+        &self.lock
+    }
+
     /// Create a [`super::memory_region::MemoryRegion`] structure
     /// suitable for mapping this region into a VM
     pub(crate) fn mapping_at(
@@ -1164,18 +1188,13 @@ impl SharedMemory for GuestSharedMemory {
     fn region(&self) -> &HostMapping {
         &self.region
     }
-    fn with_exclusivity<T, F: FnOnce(&mut ExclusiveSharedMemory) -> T>(
-        &mut self,
-        f: F,
-    ) -> Result<T> {
-        let guard = self.lock.try_write()?;
-        let mut excl = ExclusiveSharedMemory {
-            region: self.region.clone(),
-        };
-        let ret = f(&mut excl);
-        drop(excl);
-        drop(guard);
-        Ok(ret)
+    fn with_exclusivity<T, F: FnOnce(&mut [u8]) -> T>(&mut self, f: F) -> Result<T> {
+        let _guard = self.lock.try_write()?;
+        self.region.allow_unrestricted_access()?;
+        // SAFETY: The guard excludes guest execution and all shared accesses.
+        Ok(f(unsafe {
+            std::slice::from_raw_parts_mut(self.base_ptr(), self.mem_size())
+        }))
     }
 }
 
@@ -1337,10 +1356,282 @@ impl SharedMemory for GuestSharedMemory {
 pub struct HostSharedMemory {
     region: Arc<HostMapping>,
     lock: Arc<RwLock<()>>,
+    window: Option<Arc<HostWindow>>,
 }
 unsafe impl Send for HostSharedMemory {}
 
+/// Proof that this mapping's scratch is leased. Dropping it ends the lease.
+#[derive(Debug)]
+pub(crate) struct ScratchLeaseToken(Arc<AtomicU8>);
+
+/// Reservation authority without byte access to the mapping.
+#[cfg(test)]
+pub(crate) struct ScratchReservation(Arc<AtomicU8>);
+
+#[cfg(test)]
+impl ScratchReservation {
+    pub(crate) fn acquire(&self) -> Result<ScratchLeaseToken> {
+        ScratchLeaseToken::acquire(&self.0)
+    }
+}
+
+impl ScratchLeaseToken {
+    fn acquire(phase: &Arc<AtomicU8>) -> Result<Self> {
+        phase
+            .compare_exchange(FREE, RESERVED, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| SharedMemoryError::ScratchLeaseHeld)?;
+        Ok(Self(phase.clone()))
+    }
+}
+
+const FREE: u8 = 0;
+const RESERVED: u8 = 1;
+const PARTITIONED: u8 = 2;
+
+#[derive(Debug)]
+struct WindowMutex(
+    #[cfg(loom)] loom::sync::Mutex<()>,
+    #[cfg(not(loom))] parking_lot::Mutex<()>,
+);
+
+#[cfg(loom)]
+type WindowMutexGuard<'a> = loom::sync::MutexGuard<'a, ()>;
+#[cfg(not(loom))]
+type WindowMutexGuard<'a> = parking_lot::MutexGuard<'a, ()>;
+
+impl WindowMutex {
+    fn new() -> Self {
+        #[cfg(loom)]
+        {
+            Self(loom::sync::Mutex::new(()))
+        }
+        #[cfg(not(loom))]
+        {
+            Self(parking_lot::Mutex::new(()))
+        }
+    }
+
+    fn lock(&self) -> WindowMutexGuard<'_> {
+        #[cfg(loom)]
+        {
+            self.0.lock().unwrap()
+        }
+        #[cfg(not(loom))]
+        {
+            self.0.lock()
+        }
+    }
+
+    #[cfg(all(test, not(loom)))]
+    fn try_lock(&self) -> Option<WindowMutexGuard<'_>> {
+        self.0.try_lock()
+    }
+}
+
+#[derive(Debug)]
+struct HostWindow {
+    bytes: Range<usize>,
+    access: WindowMutex,
+    runs: Arc<ScratchRuns>,
+    _reservation: Arc<ScratchLeaseToken>,
+}
+
+/// Positive counts are guest entries. Negative counts are host copies.
+#[derive(Debug)]
+struct ScratchRuns(AtomicIsize);
+
+const FROZEN: isize = isize::MIN;
+
+struct ScratchUse<'a>(&'a ScratchRuns, isize);
+
+impl Drop for ScratchUse<'_> {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(self.1, Ordering::AcqRel);
+    }
+}
+
+impl ScratchRuns {
+    fn new() -> Self {
+        Self(AtomicIsize::new(0))
+    }
+
+    fn enter(&self, delta: isize) -> Result<ScratchUse<'_>> {
+        let mut n = self.0.load(Ordering::Acquire);
+        loop {
+            if n == FROZEN || (n != 0 && n.signum() != delta) {
+                return Err(SharedMemoryError::ScratchAccessConflict);
+            }
+            let next = n
+                .checked_add(delta)
+                .filter(|&count| count != FROZEN)
+                .ok_or(SharedMemoryError::ScratchAccessConflict)?;
+            match self
+                .0
+                .compare_exchange_weak(n, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(current) => n = current,
+            }
+        }
+        Ok(ScratchUse(self, delta))
+    }
+}
+
+/// Read authority over a stopped partition. Existing windows keep their reservation.
+#[cfg(test)]
+pub(crate) struct FrozenScratch {
+    owner: HostSharedMemory,
+    window: Arc<HostWindow>,
+    retired: bool,
+}
+
+#[cfg(test)]
+impl FrozenScratch {
+    pub(crate) fn copy_to_slice(&self, dst: &mut [u8], offset: usize) -> Result<()> {
+        bounds_check!(offset, dst.len(), self.owner.mem_size());
+        // SAFETY: PARTITIONED excludes unrestricted access. FROZEN excludes
+        // every window copy and guest run. The guard owns the mapping and lease.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.owner.base_ptr().add(offset),
+                dst.as_mut_ptr(),
+                dst.len(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Stale windows may outlive their VM but cannot access the retired partition.
+    pub(crate) fn retire(mut self) {
+        self.retired = true;
+    }
+}
+
+#[cfg(test)]
+impl Drop for FrozenScratch {
+    fn drop(&mut self) {
+        if !self.retired {
+            self.window.runs.0.store(0, Ordering::Release);
+        }
+    }
+}
+
+enum AccessGuard<'a> {
+    Shared {
+        _guard: std::sync::RwLockReadGuard<'a, ()>,
+    },
+    Window {
+        _guard: WindowMutexGuard<'a>,
+        _host: ScratchUse<'a>,
+    },
+}
+
+impl ScratchLeaseToken {
+    /// Whether this token reserves the scratch of `mem`.
+    pub(crate) fn guards(&self, mem: &HostSharedMemory) -> bool {
+        Arc::ptr_eq(&self.0, &mem.region.lease)
+    }
+}
+
+impl Drop for ScratchLeaseToken {
+    fn drop(&mut self) {
+        self.0.store(FREE, Ordering::Release);
+    }
+}
+
 impl HostSharedMemory {
+    #[cfg(test)]
+    pub(crate) fn freeze_partition(&self, control: &Self) -> Result<FrozenScratch> {
+        let window = control
+            .window
+            .as_ref()
+            .ok_or(SharedMemoryError::InvalidScratchWindow)?;
+        if self.window.is_some() || !window._reservation.guards(self) {
+            return Err(SharedMemoryError::InvalidScratchWindow);
+        }
+        window
+            .runs
+            .0
+            .compare_exchange(0, FROZEN, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| SharedMemoryError::ScratchAccessConflict)?;
+        Ok(FrozenScratch {
+            owner: self.clone(),
+            window: window.clone(),
+            retired: false,
+        })
+    }
+
+    /// Authorize VM entry on the mapping reserved by this window.
+    #[cfg(test)]
+    pub(crate) fn with_partition_run<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
+        let window = self
+            .window
+            .as_ref()
+            .ok_or(SharedMemoryError::InvalidScratchWindow)?;
+        let _guest = window.runs.enter(1)?;
+        Ok(f())
+    }
+
+    /// Partition the mapping once. Each window and its clones share one lock.
+    pub(crate) fn partition(
+        &self,
+        token: ScratchLeaseToken,
+        windows: &[Range<usize>],
+    ) -> Result<Vec<Self>> {
+        if !token.guards(self) || self.window.is_some() {
+            return Err(SharedMemoryError::ScratchLeaseHeld);
+        }
+        if windows.is_empty() {
+            return Err(SharedMemoryError::InvalidScratchWindow);
+        }
+        let mut ordered: Vec<_> = windows.iter().collect();
+        ordered.sort_unstable_by_key(|r| r.start);
+        let mut previous_end = 0;
+        for r in ordered {
+            if r.start >= r.end || r.start < previous_end || r.end > self.mem_size() {
+                return Err(SharedMemoryError::InvalidScratchWindow);
+            }
+            previous_end = r.end;
+        }
+        // Drain operations that observed RESERVED before publishing PARTITIONED.
+        let _guard = self.lock.try_write()?;
+        token.0.store(PARTITIONED, Ordering::Release);
+        let token = Arc::new(token);
+        let runs = Arc::new(ScratchRuns::new());
+        Ok(windows
+            .iter()
+            .map(|bytes| Self {
+                region: self.region.clone(),
+                lock: self.lock.clone(),
+                window: Some(Arc::new(HostWindow {
+                    bytes: bytes.clone(),
+                    access: WindowMutex::new(),
+                    runs: runs.clone(),
+                    _reservation: token.clone(),
+                })),
+            })
+            .collect())
+    }
+
+    fn access(&self, offset: usize, len: usize) -> Result<AccessGuard<'_>> {
+        if let Some(window) = &self.window {
+            if offset < window.bytes.start
+                || offset
+                    .checked_add(len)
+                    .is_none_or(|end| end > window.bytes.end)
+            {
+                return Err(SharedMemoryError::InvalidScratchWindow);
+            }
+            return Ok(AccessGuard::Window {
+                _guard: window.access.lock(),
+                _host: window.runs.enter(-1)?,
+            });
+        }
+        let guard = self.lock.try_read()?;
+        self.region.allow_unrestricted_access()?;
+        Ok(AccessGuard::Shared { _guard: guard })
+    }
+
     /// Read a [`Pod`] value of type `T`, whose representation is the same
     /// between the sandbox and the host.
     pub fn read<T: Pod>(&self, offset: usize) -> Result<T> {
@@ -1376,7 +1667,7 @@ impl HostSharedMemory {
             ));
         }
 
-        let _guard = self.lock.try_read()?;
+        let _guard = self.access(offset, size_of::<A>())?;
 
         // SAFETY: The bounds and alignment checks cover an A within the mapping.
         // AtomicAccess is sealed to integer atomics, whose bit patterns are valid.
@@ -1404,7 +1695,7 @@ impl HostSharedMemory {
             ));
         }
 
-        let _guard = self.lock.try_read()?;
+        let _guard = self.access(offset, size_of::<A>())?;
 
         // SAFETY: The bounds and alignment checks cover an A within the mapping.
         // AtomicAccess is sealed to integer atomics, whose bit patterns are valid.
@@ -1417,6 +1708,7 @@ impl HostSharedMemory {
     /// other host access to this memory out until `f` returns.
     pub(crate) fn with_exclusive_contents<T>(&self, f: impl FnOnce(&[u8]) -> T) -> Result<T> {
         let guard = self.lock.try_write()?;
+        self.region.allow_unrestricted_access()?;
         let exclusive = ExclusiveSharedMemory {
             region: self.region.clone(),
         };
@@ -1431,7 +1723,7 @@ impl HostSharedMemory {
     pub fn copy_to_slice(&self, slice: &mut [u8], offset: usize) -> Result<()> {
         bounds_check!(offset, slice.len(), self.mem_size());
         let base = self.base_ptr().wrapping_add(offset);
-        let guard = self.lock.try_read()?;
+        let guard = self.access(offset, slice.len())?;
 
         const CHUNK: usize = size_of::<u128>();
         let len = slice.len();
@@ -1479,7 +1771,7 @@ impl HostSharedMemory {
     pub fn copy_from_slice(&self, slice: &[u8], offset: usize) -> Result<()> {
         bounds_check!(offset, slice.len(), self.mem_size());
         let base = self.base_ptr().wrapping_add(offset);
-        let guard = self.lock.try_read()?;
+        let guard = self.access(offset, slice.len())?;
 
         const CHUNK: usize = size_of::<u128>();
         let len = slice.len();
@@ -1527,7 +1819,7 @@ impl HostSharedMemory {
     pub fn fill(&mut self, value: u8, offset: usize, len: usize) -> Result<()> {
         bounds_check!(offset, len, self.mem_size());
         let base = self.base_ptr().wrapping_add(offset);
-        let guard = self.lock.try_read()?;
+        let guard = self.access(offset, len)?;
 
         const CHUNK: usize = size_of::<u128>();
         let value_u128 = u128::from_ne_bytes([value; CHUNK]);
@@ -1569,28 +1861,38 @@ impl HostSharedMemory {
 }
 
 impl HostSharedMemory {
+    /// Take the single scratch lease of this mapping and all its clones.
+    pub(crate) fn acquire_scratch_lease(&self) -> Result<ScratchLeaseToken> {
+        ScratchLeaseToken::acquire(&self.region.lease)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scratch_reservation(&self) -> ScratchReservation {
+        ScratchReservation(self.region.lease.clone())
+    }
+
     pub(crate) fn zero_in_place(&mut self) -> Result<()> {
-        self.with_exclusivity(|e| e.as_mut_slice().fill(0))
+        self.with_exclusivity(|bytes| bytes.fill(0))
     }
 
     /// `MADV_DONTNEED` keeps the mapping and supplies zeroed pages on next access.
     /// The caller must use KVM, whose MMU notifiers invalidate guest mappings.
     #[cfg(kvm)]
     pub(crate) fn discard_pages(&mut self) -> Result<()> {
-        self.with_exclusivity(|e| {
-            // SAFETY: The write lock covers this private anonymous mapping.
-            let ret = unsafe {
-                libc::madvise(
-                    e.region.ptr() as *mut libc::c_void,
-                    e.region.size(),
-                    libc::MADV_DONTNEED,
-                )
-            };
-            if ret != 0 {
-                return Err(SharedMemoryError::MadviseFailed(Error::last_os_error()));
-            }
-            Ok(())
-        })?
+        let _guard = self.lock.try_write()?;
+        self.region.allow_unrestricted_access()?;
+        // SAFETY: The write lock covers this private anonymous mapping.
+        let ret = unsafe {
+            libc::madvise(
+                self.region.ptr() as *mut libc::c_void,
+                self.region.size(),
+                libc::MADV_DONTNEED,
+            )
+        };
+        if ret != 0 {
+            return Err(SharedMemoryError::MadviseFailed(Error::last_os_error()));
+        }
+        Ok(())
     }
 }
 
@@ -1598,19 +1900,107 @@ impl SharedMemory for HostSharedMemory {
     fn region(&self) -> &HostMapping {
         &self.region
     }
-    fn with_exclusivity<T, F: FnOnce(&mut ExclusiveSharedMemory) -> T>(
-        &mut self,
-        f: F,
-    ) -> Result<T> {
-        let guard = self.lock.try_write()?;
-        let mut excl = ExclusiveSharedMemory {
-            region: self.region.clone(),
-        };
-        let ret = f(&mut excl);
-        drop(excl);
-        drop(guard);
-        Ok(ret)
+    fn with_exclusivity<T, F: FnOnce(&mut [u8]) -> T>(&mut self, f: F) -> Result<T> {
+        let _guard = self.lock.try_write()?;
+        self.region.allow_unrestricted_access()?;
+        // SAFETY: The guard excludes guest execution and all shared accesses.
+        Ok(f(unsafe {
+            std::slice::from_raw_parts_mut(self.base_ptr(), self.mem_size())
+        }))
     }
+}
+
+/// Map `len` bytes of `file` at `offset` between two guard pages.
+#[cfg(unix)]
+fn map_file_range(
+    file: &std::fs::File,
+    offset: usize,
+    len: usize,
+    prot: libc::c_int,
+) -> Result<Arc<HostMapping>> {
+    use std::os::unix::io::AsRawFd;
+
+    use libc::{
+        MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, PROT_NONE, mmap, off_t,
+        size_t,
+    };
+
+    let offset = off_t::try_from(offset).map_err(|_| {
+        SharedMemoryError::MemoryRequest(offset, 0, off_t::MAX as usize, page_size::get())
+    })?;
+    let total_size =
+        len.checked_add(2 * page_size::get())
+            .ok_or(SharedMemoryError::MemoryRequest(
+                len,
+                0,
+                usize::MAX - 2 * page_size::get(),
+                1,
+            ))?;
+
+    let fd = file.as_raw_fd();
+
+    // 1. Reserve the full `[guard][blob][guard]` address range as
+    //    one anonymous `PROT_NONE` mapping. This pins the layout
+    //    and gives us a single RAII owner for the whole region.
+    // SAFETY: anonymous `mmap` with a null address has no
+    // preconditions; the kernel picks the address.
+    let base = unsafe {
+        mmap(
+            null_mut(),
+            total_size as size_t,
+            PROT_NONE,
+            MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE,
+            -1,
+            0 as off_t,
+        )
+    };
+    if base == MAP_FAILED {
+        return Err(SharedMemoryError::MmapFailed(
+            std::io::Error::last_os_error().raw_os_error(),
+        ));
+    }
+    let reservation = Mmap {
+        base,
+        len: total_size,
+    };
+
+    // 2. Overlay the file content on the middle slot with
+    //    `MAP_FIXED`. `MAP_PRIVATE` keeps the mapping detached
+    //    from the underlying file.
+    // SAFETY: `total_size = len + 2 * PAGE_SIZE_USIZE`, so
+    // `base + PAGE_SIZE_USIZE` is in-bounds of the reservation.
+    let usable_ptr = unsafe { (base as *mut u8).add(page_size::get()) };
+    // SAFETY: `usable_ptr..usable_ptr + len` lies entirely within
+    // the reservation owned by `reservation`. `MAP_FIXED`
+    // replaces that sub-range in place; on failure the
+    // surrounding anonymous mapping is unaffected and
+    // `reservation` releases it on drop.
+    let mapped = unsafe {
+        mmap(
+            usable_ptr as *mut c_void,
+            len as size_t,
+            prot,
+            MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE,
+            fd,
+            offset,
+        )
+    };
+    if mapped == MAP_FAILED {
+        return Err(SharedMemoryError::MmapFailed(
+            std::io::Error::last_os_error().raw_os_error(),
+        ));
+    }
+
+    // 3. The first and last pages keep their `PROT_NONE` from the
+    //    anonymous reservation, so no extra `mprotect` is needed.
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    Ok(Arc::new(HostMapping {
+        base: reservation.base as *mut u8,
+        len: total_size,
+        _reservation: reservation,
+        lease: Arc::new(AtomicU8::new(FREE)),
+    }))
 }
 
 /// A ReadonlySharedMemory is a different kind of shared memory,
@@ -1708,96 +2098,15 @@ impl ReadonlySharedMemory {
     /// middle slot.
     #[cfg(unix)]
     fn map_file(file: &std::fs::File, len: usize) -> Result<Arc<HostMapping>> {
-        use std::os::unix::io::AsRawFd;
-
-        #[cfg(mshv3)]
-        use libc::PROT_WRITE;
-        use libc::{
-            MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, PROT_NONE, PROT_READ,
-            mmap, off_t, size_t,
-        };
-
-        let total_size =
-            len.checked_add(2 * page_size::get())
-                .ok_or(SharedMemoryError::MemoryRequest(
-                    len,
-                    0,
-                    usize::MAX - 2 * page_size::get(),
-                    1,
-                ))?;
-
-        let fd = file.as_raw_fd();
-
-        // 1. Reserve the full `[guard][blob][guard]` address range as
-        //    one anonymous `PROT_NONE` mapping. This pins the layout
-        //    and gives us a single RAII owner for the whole region.
-        // SAFETY: anonymous `mmap` with a null address has no
-        // preconditions; the kernel picks the address.
-        let base = unsafe {
-            mmap(
-                null_mut(),
-                total_size as size_t,
-                PROT_NONE,
-                MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE,
-                -1,
-                0 as off_t,
-            )
-        };
-        if base == MAP_FAILED {
-            return Err(SharedMemoryError::MmapFailed(
-                std::io::Error::last_os_error().raw_os_error(),
-            ));
-        }
-        let reservation = Mmap {
-            base,
-            len: total_size,
-        };
-
-        // 2. Overlay the file content on the middle slot with
-        //    `MAP_FIXED`. `MAP_PRIVATE` keeps the mapping detached
-        //    from the underlying file.
-        //
         //    MSHV's map_user_memory requires host-writable pages
         //    (the kernel module calls `pin_user_pages(FOLL_PIN|FOLL_WRITE)`
         //    on the region when it is mapped into the partition).
         //    KVM accepts read-only host pages for read-only guest slots.
         #[cfg(mshv3)]
-        let file_prot = PROT_READ | PROT_WRITE;
+        let file_prot = libc::PROT_READ | libc::PROT_WRITE;
         #[cfg(not(mshv3))]
-        let file_prot = PROT_READ;
-        // SAFETY: `total_size = len + 2 * PAGE_SIZE_USIZE`, so
-        // `base + PAGE_SIZE_USIZE` is in-bounds of the reservation.
-        let usable_ptr = unsafe { (base as *mut u8).add(page_size::get()) };
-        // SAFETY: `usable_ptr..usable_ptr + len` lies entirely within
-        // the reservation owned by `reservation`. `MAP_FIXED`
-        // replaces that sub-range in place; on failure the
-        // surrounding anonymous mapping is unaffected and
-        // `reservation` releases it on drop.
-        let mapped = unsafe {
-            mmap(
-                usable_ptr as *mut c_void,
-                len as size_t,
-                file_prot,
-                MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE,
-                fd,
-                0 as off_t,
-            )
-        };
-        if mapped == MAP_FAILED {
-            return Err(SharedMemoryError::MmapFailed(
-                std::io::Error::last_os_error().raw_os_error(),
-            ));
-        }
-
-        // 3. The first and last pages keep their `PROT_NONE` from the
-        //    anonymous reservation, so no extra `mprotect` is needed.
-
-        #[allow(clippy::arc_with_non_send_sync)]
-        Ok(Arc::new(HostMapping {
-            base: reservation.base as *mut u8,
-            len: total_size,
-            _reservation: reservation,
-        }))
+        let file_prot = libc::PROT_READ;
+        map_file_range(file, 0, len, file_prot)
     }
 
     /// Windows: reserve `[guard][blob][guard]` as one
@@ -1858,6 +2167,7 @@ impl ReadonlySharedMemory {
                 trailing,
                 file_mapping,
             },
+            lease: Arc::new(AtomicU8::new(FREE)),
         }))
     }
 
@@ -1936,10 +2246,7 @@ impl SharedMemory for ReadonlySharedMemory {
     }
     // There's no way to get exclusive (and therefore writable) access
     // to a ReadonlySharedMemory.
-    fn with_exclusivity<T, F: FnOnce(&mut ExclusiveSharedMemory) -> T>(
-        &mut self,
-        _: F,
-    ) -> Result<T> {
+    fn with_exclusivity<T, F: FnOnce(&mut [u8]) -> T>(&mut self, _: F) -> Result<T> {
         Err(SharedMemoryError::ReadonlySharedMemoryExclusiveRequest)
     }
     // However, just access to the contents as a slice is doable
@@ -1978,9 +2285,7 @@ mod tests {
         hshm.fill(3, 2048, 1024).unwrap();
         hshm.fill(4, 3072, 1024).unwrap();
 
-        let vec = hshm
-            .with_exclusivity(|e| e.copy_all_to_vec().unwrap())
-            .unwrap();
+        let vec = hshm.with_contents(<[u8]>::to_vec).unwrap();
 
         assert!(vec[0..1024].iter().all(|&x| x == 1));
         assert!(vec[1024..2048].iter().all(|&x| x == 2));
@@ -1989,9 +2294,7 @@ mod tests {
 
         hshm.fill(5, 0, mem_size).unwrap();
 
-        let vec2 = hshm
-            .with_exclusivity(|e| e.copy_all_to_vec().unwrap())
-            .unwrap();
+        let vec2 = hshm.with_contents(<[u8]>::to_vec).unwrap();
         assert!(vec2.iter().all(|&x| x == 5));
 
         assert!(hshm.fill(0, 0, mem_size + 1).is_err());
@@ -2058,20 +2361,19 @@ mod tests {
                 for pattern in [0x55, 0xaa] {
                     let memory = ExclusiveSharedMemory::new(size).unwrap();
                     let (mut host, mut guest) = memory.build();
-                    host.with_exclusivity(|e| e.as_mut_slice().fill(pattern))
-                        .unwrap();
+                    host.with_exclusivity(|bytes| bytes.fill(pattern)).unwrap();
                     let base = host.base_addr();
 
                     reset(&mut host).unwrap();
 
                     assert!(
-                        host.with_exclusivity(|e| e.as_slice().iter().all(|&b| b == 0))
+                        host.with_contents(|bytes| bytes.iter().all(|&b| b == 0))
                             .unwrap()
                     );
                     assert_eq!(host.base_addr(), base);
                     assert!(
                         guest
-                            .with_exclusivity(|e| e.as_slice().iter().all(|&b| b == 0))
+                            .with_contents(|bytes| bytes.iter().all(|&b| b == 0))
                             .unwrap()
                     );
                 }
@@ -2137,6 +2439,172 @@ mod tests {
             hshm.store_atomic::<AtomicU16>(0, 0, Ordering::Acquire)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn retained_windows_freeze_thaw_and_retire_together() {
+        let (host, _) = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build();
+        let windows = host
+            .partition(host.acquire_scratch_lease().unwrap(), &[0..8, 8..16])
+            .unwrap();
+        let retained = windows[1].clone();
+        retained.write(8, 19u64).unwrap();
+        let in_use = retained.access(8, 8).unwrap();
+        assert!(host.freeze_partition(&windows[0]).is_err());
+        drop(in_use);
+        let frozen = host.freeze_partition(&windows[0]).unwrap();
+        assert!(retained.write(8, 20u64).is_err());
+        assert!(windows[0].with_partition_run(|| ()).is_err());
+        assert!(host.write(0, 20u64).is_err());
+        let mut bytes = [0; 8];
+        frozen.copy_to_slice(&mut bytes, 8).unwrap();
+        assert_eq!(u64::from_ne_bytes(bytes), 19);
+        assert!(frozen.copy_to_slice(&mut bytes, usize::MAX).is_err());
+        drop(frozen);
+        retained.write(8, 20u64).unwrap();
+        host.freeze_partition(&windows[0]).unwrap().retire();
+        assert!(retained.read::<u64>(8).is_err());
+        assert!(windows[0].with_partition_run(|| ()).is_err());
+    }
+
+    #[test]
+    fn failed_partition_preserves_mapping_access() {
+        let (host, mut guest) = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build();
+        let other = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let ranges = [0..8, 8..16];
+        assert!(
+            host.partition(other.acquire_scratch_lease().unwrap(), &ranges)
+                .is_err()
+        );
+        assert!(other.acquire_scratch_lease().is_ok());
+        for invalid in [[0..8, 7..9], [0..8, 9..9], [0..8, 8..usize::MAX]] {
+            assert!(matches!(
+                host.partition(host.acquire_scratch_lease().unwrap(), &invalid),
+                Err(SharedMemoryError::InvalidScratchWindow)
+            ));
+        }
+        guest
+            .with_exclusivity(|bytes| {
+                assert!(
+                    host.partition(host.acquire_scratch_lease().unwrap(), &ranges)
+                        .is_err()
+                );
+                bytes[0] = 5;
+            })
+            .unwrap();
+        let windows = host
+            .partition(host.scratch_reservation().acquire().unwrap(), &ranges)
+            .unwrap();
+        assert_eq!(windows[0].read::<u8>(0).unwrap(), 5);
+    }
+
+    #[test]
+    fn peer_guest_runs_exclude_host_window_access() {
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let windows = host
+            .partition(host.acquire_scratch_lease().unwrap(), &[0..16, 16..32])
+            .unwrap();
+        windows[0]
+            .with_partition_run(|| {
+                windows[1]
+                    .with_partition_run(|| {
+                        assert!(matches!(
+                            windows[0].read::<u16>(0),
+                            Err(SharedMemoryError::ScratchAccessConflict)
+                        ));
+                    })
+                    .unwrap();
+                assert!(matches!(
+                    windows[1].write(16, 7u32),
+                    Err(SharedMemoryError::ScratchAccessConflict)
+                ));
+            })
+            .unwrap();
+        let _copy = windows[0].access(0, 4).unwrap();
+        assert!(matches!(
+            windows[1].with_partition_run(|| ()),
+            Err(SharedMemoryError::ScratchAccessConflict)
+        ));
+        windows[1].write(16, 7u32).unwrap();
+    }
+
+    #[test]
+    fn partition_clones_copy_complete_messages() {
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let windows = host
+            .partition(host.acquire_scratch_lease().unwrap(), &[0..512, 512..1024])
+            .unwrap();
+        let start = std::sync::Barrier::new(4);
+        let iters = if cfg!(miri) { 4 } else { 128 };
+        std::thread::scope(|scope| {
+            for byte in 1..=4 {
+                let window = windows[0].clone();
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..iters {
+                        window.copy_from_slice(&[byte; 512], 0).unwrap();
+                        let mut copy = [0; 512];
+                        window.copy_to_slice(&mut copy, 0).unwrap();
+                        assert!(copy.iter().all(|&b| b == copy[0]));
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn partition_excludes_other_handles_until_last_window_drops() {
+        let (mut host, mut guest) = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build();
+        let raw = host.clone();
+        let mut windows = host
+            .partition(host.acquire_scratch_lease().unwrap(), &[0..16, 16..32])
+            .unwrap();
+        let first = windows.remove(0);
+        let second = windows.remove(0);
+        let mut retained = first.clone();
+        let guard = first.access(0, 8).unwrap();
+        assert!(
+            retained
+                .window
+                .as_ref()
+                .unwrap()
+                .access
+                .try_lock()
+                .is_none()
+        );
+        second.write(16, 17u32).unwrap();
+        drop(guard);
+        assert!(second.write(15, 2u16).is_err());
+        first.write(0, 23u32).unwrap();
+        assert_eq!(retained.read::<u32>(0).unwrap(), 23);
+        drop(first);
+        drop(second);
+        assert!(raw.read::<u32>(0).is_err());
+        assert!(raw.write(0, 1u32).is_err());
+        assert!(raw.load_atomic::<AtomicU16>(0, Ordering::Acquire).is_err());
+        assert!(host.zero_in_place().is_err());
+        assert!(guest.with_exclusivity(|_| ()).is_err());
+        assert!(retained.with_contents(|_| ()).is_err());
+        drop(retained);
+        assert_eq!(raw.read::<u32>(0).unwrap(), 23);
+        assert_eq!(raw.read::<u32>(16).unwrap(), 17);
     }
 
     #[test]
@@ -2895,5 +3363,94 @@ mod tests {
                 run_guard_page_subprocess(&exe, path);
             }
         }
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use std::sync::Arc;
+
+    use loom::sync::atomic::{AtomicUsize, Ordering};
+    use loom::thread;
+
+    use super::ExclusiveSharedMemory;
+
+    #[test]
+    fn scratch_runs_exclusivity() {
+        loom::model(|| {
+            let (host, _) = ExclusiveSharedMemory::new(page_size::get())
+                .unwrap()
+                .build();
+            let windows = host
+                .partition(
+                    host.scratch_reservation().acquire().unwrap(),
+                    &[0..8, 8..16],
+                )
+                .unwrap();
+            let w0 = windows[0].clone();
+            let w1 = windows[1].clone();
+
+            let active_guest = Arc::new(AtomicUsize::new(0));
+            let active_host = Arc::new(AtomicUsize::new(0));
+            let active_freeze = Arc::new(AtomicUsize::new(0));
+
+            let (g_guest, g_host, g_freeze) = (
+                active_guest.clone(),
+                active_host.clone(),
+                active_freeze.clone(),
+            );
+            let t_guest = thread::spawn(move || {
+                if w0
+                    .with_partition_run(|| {
+                        g_guest.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(g_host.load(Ordering::SeqCst), 0);
+                        assert_eq!(g_freeze.load(Ordering::SeqCst), 0);
+                        thread::yield_now();
+                        assert_eq!(g_host.load(Ordering::SeqCst), 0);
+                        assert_eq!(g_freeze.load(Ordering::SeqCst), 0);
+                        g_guest.fetch_sub(1, Ordering::SeqCst);
+                    })
+                    .is_err()
+                {
+                    // Conflicted with either host window access or freeze.
+                }
+            });
+
+            let (h_guest, h_host, h_freeze) = (
+                active_guest.clone(),
+                active_host.clone(),
+                active_freeze.clone(),
+            );
+            let t_host = thread::spawn(move || {
+                if let Ok(_guard) = w1.access(8, 8) {
+                    h_host.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(h_guest.load(Ordering::SeqCst), 0);
+                    assert_eq!(h_freeze.load(Ordering::SeqCst), 0);
+                    thread::yield_now();
+                    assert_eq!(h_guest.load(Ordering::SeqCst), 0);
+                    assert_eq!(h_freeze.load(Ordering::SeqCst), 0);
+                    h_host.fetch_sub(1, Ordering::SeqCst);
+                }
+            });
+
+            if let Ok(frozen) = host.freeze_partition(&windows[0]) {
+                active_freeze.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(active_guest.load(Ordering::SeqCst), 0);
+                assert_eq!(active_host.load(Ordering::SeqCst), 0);
+                thread::yield_now();
+                assert_eq!(active_guest.load(Ordering::SeqCst), 0);
+                assert_eq!(active_host.load(Ordering::SeqCst), 0);
+                active_freeze.fetch_sub(1, Ordering::SeqCst);
+                drop(frozen);
+            }
+
+            t_guest.join().unwrap();
+            t_host.join().unwrap();
+
+            let frozen = host.freeze_partition(&windows[0]).unwrap();
+            assert!(windows[1].write(8, 9u64).is_err());
+            frozen.retire();
+            assert!(windows[0].with_partition_run(|| ()).is_err());
+        });
     }
 }

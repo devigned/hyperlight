@@ -10,10 +10,10 @@ use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
 use hyperlight_common::stream::Mux;
 use hyperlight_common::transport::{EncodedMessage, MsgHeader, MsgKind};
-use hyperlight_common::virtq::{RecvChain, ReplyChain, WritableChain};
+use hyperlight_common::virtq::{MemOps, RecvChain, ReplyChain, WritableChain};
 
 use super::G2hConsumer;
-use super::mem::HostMemOps;
+use super::mem::SubSliceMemOps;
 
 /// One received G2H message with a validated header.
 ///
@@ -21,12 +21,12 @@ use super::mem::HostMemOps;
 /// Unconsumed trailing bytes are rejected.
 pub(crate) struct RecvMessage {
     header: MsgHeader,
-    chain: RecvChain<HostMemOps>,
+    chain: RecvChain<SubSliceMemOps>,
 }
 
 impl RecvMessage {
     /// Read the header and check its payload length against the chain.
-    pub(crate) fn new(mut chain: RecvChain<HostMemOps>) -> anyhow::Result<Self> {
+    pub(crate) fn new(mut chain: RecvChain<SubSliceMemOps>) -> anyhow::Result<Self> {
         let mut bytes = [0u8; MsgHeader::SIZE];
         chain.read_exact(&mut bytes)?;
 
@@ -77,7 +77,7 @@ impl RecvMessage {
     }
 
     /// Return the chain for completion.
-    pub(crate) fn into_chain(self) -> RecvChain<HostMemOps> {
+    pub(crate) fn into_chain(self) -> RecvChain<SubSliceMemOps> {
         self.chain
     }
 
@@ -94,7 +94,7 @@ pub(crate) fn recv_one_way(
     consumer: &mut G2hConsumer,
     mux: &mut Mux,
     mut message: RecvMessage,
-    reply: ReplyChain<HostMemOps>,
+    reply: ReplyChain<SubSliceMemOps>,
 ) -> anyhow::Result<()> {
     let kind = message.kind();
 
@@ -130,22 +130,26 @@ pub(crate) fn recv_one_way(
     Ok(())
 }
 
-/// Append a complete response when it fits the remaining writable space.
+/// Append a complete response when it fits `limit` and the remaining writable space.
 ///
-/// `false` leaves the chain unchanged. The caller settles the message after completing the chain.
-pub(crate) fn try_write_response(
-    reply: &mut WritableChain<HostMemOps>,
+/// `None` leaves the chain unchanged. The returned permit covers the write and
+/// subsequent ring completion before the caller settles the message.
+pub(crate) fn try_write_response<M: MemOps, G>(
+    reply: &mut WritableChain<M>,
     message: &EncodedMessage<'_>,
-) -> anyhow::Result<bool> {
-    if message.total_len() > reply.remaining() {
-        return Ok(false);
+    limit: usize,
+    access: impl FnOnce() -> anyhow::Result<G>,
+) -> anyhow::Result<Option<G>> {
+    if message.total_len() > limit.min(reply.remaining()) {
+        return Ok(None);
     }
 
+    let guard = access()?;
     for chunk in message.chunks() {
         reply.write_all(chunk)?;
     }
 
-    Ok(true)
+    Ok(Some(guard))
 }
 
 /// Allocate zeroed host-owned storage without panicking on reserve failure.
@@ -170,7 +174,7 @@ mod tests {
     use crate::mem::virtq::tests::TestCase;
 
     /// Submit `message` as readable descriptors of `lens` bytes and poll it.
-    fn with_message(message: &[u8], lens: &[u32], test: impl FnOnce(RecvChain<HostMemOps>)) {
+    fn with_message(message: &[u8], lens: &[u32], test: impl FnOnce(RecvChain<SubSliceMemOps>)) {
         let case = TestCase::new();
 
         let mut producer = RingProducer::new(case.g2h_layout, case.mem.clone());
@@ -316,7 +320,16 @@ mod tests {
         let addr = queue.h2g_desc(0).addr;
         let before = queue.h2g_buffer(0, addr);
 
-        assert!(!try_write_response(&mut reply, &pending.encode(&mut buffer).unwrap()).unwrap());
+        assert!(
+            try_write_response::<_, ()>(
+                &mut reply,
+                &pending.encode(&mut buffer).unwrap(),
+                usize::MAX,
+                || unreachable!()
+            )
+            .unwrap()
+            .is_none()
+        );
         assert_eq!(reply.written(), prefix.len());
         assert_eq!(queue.h2g_buffer(0, addr), before);
 
@@ -340,7 +353,16 @@ mod tests {
         let prefix = vec![0xa5; reply.capacity() - expected.len()];
         reply.write_all(&prefix).unwrap();
 
-        assert!(try_write_response(&mut reply, &pending.encode(&mut buffer).unwrap()).unwrap());
+        assert!(
+            try_write_response(
+                &mut reply,
+                &pending.encode(&mut buffer).unwrap(),
+                usize::MAX,
+                || Ok(())
+            )
+            .unwrap()
+            .is_some()
+        );
         assert_eq!(reply.remaining(), 0);
 
         let actual = queue.h2g_buffer(0, queue.h2g_desc(0).addr);
@@ -372,7 +394,16 @@ mod tests {
         let result = FunctionCallResult::new(Ok(reader.into_value()));
         let pending = PendingMessage::new_result(result, 7, &mut mux).unwrap();
 
-        assert!(try_write_response(&mut reply, &pending.encode(&mut buffer).unwrap()).unwrap());
+        assert!(
+            try_write_response(
+                &mut reply,
+                &pending.encode(&mut buffer).unwrap(),
+                usize::MAX,
+                || Ok(())
+            )
+            .unwrap()
+            .is_some()
+        );
         drop(pending);
 
         let mut cx = Context::from_waker(Waker::noop());
