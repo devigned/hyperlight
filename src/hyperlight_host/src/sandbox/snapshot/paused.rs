@@ -140,6 +140,60 @@ pub enum FrozenContinuation {
     CompletedBspHalt,
 }
 
+/// Cumulative host call, VM exit, and IPI counters for an x86-64 KVM SMP sandbox.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KvmSmpExitStats {
+    /// Host-initiated guest function calls (`Sandbox::call`) executed after boot.
+    pub host_calls: u64,
+    /// Guest `KVM_RUN` exits across all vCPUs (excluding scalar-`OUT` completion runs).
+    pub vm_exits: u64,
+    /// `OutBAction::VirtqNotify` (`109`) exits across all vCPUs.
+    pub virtq_notify_exits: u64,
+    /// `VmAction::Halt` (`108`) exits on BSP 0.
+    pub halt_exits: u64,
+    /// `VmAction::StartVcpu` (`110`) exits on BSP 0.
+    pub start_vcpu_exits: u64,
+    /// `VmAction::SendIpi` (`111`) exits across all vCPUs.
+    pub send_ipi_exits: u64,
+    /// `VmAction::ParkVcpu` (`112`) exits across APs.
+    pub park_vcpu_exits: u64,
+    /// Signal-interrupted (`EINTR`) `KVM_RUN` exits after guest entry.
+    pub kick_eintr_exits: u64,
+    /// `immediate_exit = 1` scalar-`OUT` retirement `KVM_RUN`s across all vCPUs.
+    pub scalar_out_retirements: u64,
+    /// Physical xAPIC MSIs injected via `KVM_SIGNAL_MSI`.
+    pub signal_msis: u64,
+    /// Duplicate parked-AP IPIs coalesced without a redundant `KVM_SIGNAL_MSI` ioctl.
+    pub coalesced_ipis: u64,
+    /// Epochs where an online untimed-parked AP stayed dormant with zero thread wakeups.
+    pub dormant_ap_epochs: u64,
+}
+
+impl std::ops::Sub for KvmSmpExitStats {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            host_calls: self.host_calls.saturating_sub(rhs.host_calls),
+            vm_exits: self.vm_exits.saturating_sub(rhs.vm_exits),
+            virtq_notify_exits: self
+                .virtq_notify_exits
+                .saturating_sub(rhs.virtq_notify_exits),
+            halt_exits: self.halt_exits.saturating_sub(rhs.halt_exits),
+            start_vcpu_exits: self.start_vcpu_exits.saturating_sub(rhs.start_vcpu_exits),
+            send_ipi_exits: self.send_ipi_exits.saturating_sub(rhs.send_ipi_exits),
+            park_vcpu_exits: self.park_vcpu_exits.saturating_sub(rhs.park_vcpu_exits),
+            kick_eintr_exits: self.kick_eintr_exits.saturating_sub(rhs.kick_eintr_exits),
+            scalar_out_retirements: self
+                .scalar_out_retirements
+                .saturating_sub(rhs.scalar_out_retirements),
+            signal_msis: self.signal_msis.saturating_sub(rhs.signal_msis),
+            coalesced_ipis: self.coalesced_ipis.saturating_sub(rhs.coalesced_ipis),
+            dormant_ap_epochs: self.dormant_ap_epochs.saturating_sub(rhs.dormant_ap_epochs),
+        }
+    }
+}
+
 /// Serializable tag for [`FrozenContinuation`] stored inside [`PausedMachineConfig`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

@@ -260,6 +260,71 @@ pub(super) fn paused_to_regs(r: &PausedGprs) -> kvm_regs {
     }
 }
 
+const IPI_REFILL_INTERVAL: std::time::Duration = std::time::Duration::from_micros(2);
+const IPI_BURST_CAPACITY: u64 = 256;
+const IPI_BURST_TOLERANCE: std::time::Duration =
+    std::time::Duration::from_micros(2 * (IPI_BURST_CAPACITY - 1));
+
+/// Per-target GCRA token bucket (`256`-IPI burst at `0 ns` delay, `500,000 IPIs/s` sustained).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct IpiPacer {
+    tat: Option<std::time::Instant>,
+}
+
+const _: () = assert!(size_of::<Mutex<IpiPacer>>() <= 32);
+
+impl IpiPacer {
+    pub(super) fn reset(&mut self) {
+        self.tat = None;
+    }
+
+    pub(super) fn acquire(
+        &mut self,
+        now: std::time::Instant,
+        deadline: std::time::Instant,
+    ) -> Result<Option<std::time::Instant>> {
+        let base = self.tat.map_or(now, |tat| tat.max(now));
+        let due = base.checked_sub(IPI_BURST_TOLERANCE).unwrap_or(now);
+        if due >= deadline {
+            return Err(new_error!("SMP IPI deadline expired"));
+        }
+        self.tat = Some(
+            base.checked_add(IPI_REFILL_INTERVAL)
+                .ok_or_else(|| new_error!("SMP IPI pacer timestamp overflows"))?,
+        );
+        Ok((due > now).then_some(due))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct VcpuExitStats {
+    pub(super) vm_exits: u64,
+    pub(super) virtq_notify_exits: u64,
+    pub(super) halt_exits: u64,
+    pub(super) start_vcpu_exits: u64,
+    pub(super) send_ipi_exits: u64,
+    pub(super) park_vcpu_exits: u64,
+    pub(super) kick_eintr_exits: u64,
+    pub(super) scalar_out_retirements: u64,
+    pub(super) signal_msis: u64,
+    pub(super) coalesced_ipis: u64,
+}
+
+impl VcpuExitStats {
+    pub(super) fn fold_into(&self, dst: &mut crate::sandbox::snapshot::KvmSmpExitStats) {
+        dst.vm_exits += self.vm_exits;
+        dst.virtq_notify_exits += self.virtq_notify_exits;
+        dst.halt_exits += self.halt_exits;
+        dst.start_vcpu_exits += self.start_vcpu_exits;
+        dst.send_ipi_exits += self.send_ipi_exits;
+        dst.park_vcpu_exits += self.park_vcpu_exits;
+        dst.kick_eintr_exits += self.kick_eintr_exits;
+        dst.scalar_out_retirements += self.scalar_out_retirements;
+        dst.signal_msis += self.signal_msis;
+        dst.coalesced_ipis += self.coalesced_ipis;
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OwedOut {
     pub(super) port: u16,
@@ -280,9 +345,9 @@ impl Drop for ResetKvmRunControls<'_> {
 }
 
 pub(super) struct Partition {
-    vm: VmFd,
+    vm: std::sync::Arc<VmFd>,
     #[cfg(test)]
-    pub(super) msi_count: std::sync::atomic::AtomicUsize,
+    pub(super) msi_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     image: Option<image::Backing>,
     initrd: Option<crate::mem::shared_mem::ReadonlySharedMemory>,
     scratch_gpa: u64,
@@ -292,6 +357,7 @@ pub(super) struct Partition {
     disabled_quirks2: u64,
     apicv_disabled: bool,
     vcpu_mmap_size: usize,
+    ipi_pacers: std::sync::Arc<[Mutex<IpiPacer>]>,
     kicks: std::sync::Arc<Kicks>,
     epoch: std::sync::Arc<Epoch>,
 }
@@ -414,13 +480,20 @@ impl Partition {
         }
     }
 
+    pub(super) fn reset_ipi_pacers(&self) {
+        for pacer in &*self.ipi_pacers {
+            pacer.lock().reset();
+        }
+    }
+
     fn send_ipi(
         vm: &VmFd,
-        epoch: &Epoch,
+        epoch: &std::sync::Arc<Epoch>,
         count: usize,
         payload: u32,
+        stats: &mut VcpuExitStats,
         #[cfg(test)] msi_count: &std::sync::atomic::AtomicUsize,
-    ) -> Result<()> {
+    ) -> Result<Option<(usize, crate::hypervisor::epoch::Worker<'static, ()>)>> {
         let target = payload & 0xffff;
         let vector = payload >> 16;
         if target >= count as u32 || !(32..=255).contains(&vector) {
@@ -428,6 +501,17 @@ impl Partition {
                 "invalid physical IPI target {target} or vector {vector}"
             ));
         }
+        let pre_gen = if target != 0 {
+            match epoch.prepare_ipi(target as usize, vector as u8)? {
+                crate::hypervisor::epoch::IpiPrep::Coalesced(activated) => {
+                    stats.coalesced_ipis += 1;
+                    return Ok(activated.map(|w| (target as usize, w)));
+                }
+                crate::hypervisor::epoch::IpiPrep::Send { pre_gen } => pre_gen,
+            }
+        } else {
+            None
+        };
         let delivered = vm
             .signal_msi(kvm_bindings::kvm_msi {
                 address_lo: hyperlight_common::layout::XAPIC_BASE_GPA as u32 | (target << 12),
@@ -438,12 +522,15 @@ impl Partition {
         if delivered == 0 {
             return Err(new_error!("KVM blocked physical IPI"));
         }
+        stats.signal_msis += 1;
         #[cfg(test)]
         msi_count.fetch_add(1, Ordering::Relaxed);
         if target != 0 {
-            epoch.wake(target as usize)?;
+            let activated =
+                epoch.wake_or_activate(target as usize, Some((vector as u8, pre_gen)))?;
+            return Ok(activated.map(|w| (target as usize, w)));
         }
-        Ok(())
+        Ok(None)
     }
 
     #[allow(deprecated)]
@@ -590,9 +677,9 @@ impl Partition {
         let _ = vm.as_raw_fd();
         Ok(Self {
             epoch,
-            vm,
+            vm: std::sync::Arc::new(vm),
             #[cfg(test)]
-            msi_count: std::sync::atomic::AtomicUsize::new(0),
+            msi_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             image: None,
             initrd: None,
             scratch_gpa: gpa,
@@ -602,6 +689,10 @@ impl Partition {
             disabled_quirks2,
             apicv_disabled,
             vcpu_mmap_size,
+            ipi_pacers: (0..count)
+                .map(|_| Mutex::new(IpiPacer::default()))
+                .collect::<Vec<_>>()
+                .into(),
             kicks: std::sync::Arc::new(Kicks {
                 signal: libc::SIGRTMIN() + i32::from(config.get_interrupt_vcpu_sigrtmin_offset()),
                 non_kill_fenced: AtomicBool::new(false),
@@ -611,41 +702,45 @@ impl Partition {
         })
     }
 
-    fn cpu(&self, id: u8) -> Result<Cpu<'_>> {
+    fn create_vcpu(&self, id: u8) -> Result<VcpuFd> {
         if usize::from(id) >= self.count {
             return Err(new_error!("invalid vCPU id {id}"));
         }
-        let fd = self
-            .vm
+        self.vm
             .create_vcpu(id.into())
-            .map_err(|e| new_error!("create vCPU {id}: {e}"))?;
-        Ok(self.bind(id, fd))
-    }
-
-    fn bind(&self, id: u8, fd: VcpuFd) -> Cpu<'_> {
-        Cpu {
-            fd,
-            scratch: self.scratch.clone(),
-            _vm: &self.vm,
-            target: &self.kicks.targets[usize::from(id)],
-            kicks: &self.kicks,
-            epoch: &self.epoch,
-            id,
-        }
+            .map_err(|e| new_error!("create vCPU {id}: {e}"))
     }
 }
 
 struct Cpu<'a> {
     epoch: &'a Epoch,
     id: u8,
-    fd: VcpuFd,
+    fd: &'a mut VcpuFd,
     scratch: HostSharedMemory,
     _vm: &'a VmFd,
     target: &'a Mutex<Option<usize>>,
     kicks: &'a Kicks,
 }
 
-impl Cpu<'_> {
+impl<'a> Cpu<'a> {
+    fn from_parts(
+        epoch: &'a Epoch,
+        id: u8,
+        fd: &'a mut VcpuFd,
+        scratch: HostSharedMemory,
+        vm: &'a VmFd,
+        kicks: &'a Kicks,
+    ) -> Self {
+        Self {
+            epoch,
+            id,
+            fd,
+            scratch,
+            _vm: vm,
+            target: &kicks.targets[usize::from(id)],
+            kicks,
+        }
+    }
     fn topology(kvm: &Kvm, id: u32, count: u32) -> Result<kvm_bindings::CpuId> {
         use kvm_bindings::{CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, kvm_cpuid_entry2};
         let base =
@@ -787,6 +882,7 @@ impl Cpu<'_> {
         image: &image::Image,
         owed: OwedOut,
         startup: bool,
+        stats: &mut VcpuExitStats,
     ) -> Result<kvm_regs> {
         // SAFETY: `pthread_self` has no preconditions and identifies this OS thread.
         let tid = unsafe { libc::pthread_self() } as usize;
@@ -812,7 +908,7 @@ impl Cpu<'_> {
                 reason: "scalar OUT completion requires KVM_MP_STATE_RUNNABLE",
             });
         }
-        let sregs2 = get_sregs2(&self.fd)?;
+        let sregs2 = get_sregs2(self.fd)?;
         if (sregs2.cr0 & X86_CR0_PE_PG) != X86_CR0_PE_PG
             || (sregs2.efer & X86_EFER_LME_LMA) != X86_EFER_LME_LMA
             || sregs2.cs.base != 0
@@ -880,6 +976,7 @@ impl Cpu<'_> {
                 (run_err, synced)
             };
             run_err?;
+            stats.scalar_out_retirements += 1;
             verify_scalar_out_completion(
                 &regs_to_paused(&owed.old_regs),
                 &regs_to_paused(&new_regs),
@@ -915,6 +1012,48 @@ mod tests {
         assert_eq!(KVM_SET_DEVICE_ATTR_IOCTL() as u32, 0x4018_aee1);
         assert_eq!(KVM_GET_DEVICE_ATTR_IOCTL() as u32, 0x4018_aee2);
         assert_eq!(KVM_HAS_DEVICE_ATTR_IOCTL() as u32, 0x4018_aee3);
+    }
+
+    #[test]
+    fn ipi_pacer_allows_256_zero_delay_burst_refills_and_enforces_deadline() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(1);
+        let mut pacer = IpiPacer::default();
+
+        for _ in 0..IPI_BURST_CAPACITY {
+            assert_eq!(pacer.acquire(t0, deadline).unwrap(), None);
+        }
+        assert_eq!(
+            pacer.acquire(t0, deadline).unwrap(),
+            Some(t0 + Duration::from_micros(2))
+        );
+        assert_eq!(
+            pacer.acquire(t0, deadline).unwrap(),
+            Some(t0 + Duration::from_micros(4))
+        );
+
+        // Advancing 200 us refills 100 zero-delay tokens (minus the 2 paced above = 98).
+        let t1 = t0 + Duration::from_micros(200);
+        for _ in 0..98 {
+            assert_eq!(pacer.acquire(t1, deadline).unwrap(), None);
+        }
+        assert_eq!(
+            pacer.acquire(t1, deadline).unwrap(),
+            Some(t1 + Duration::from_micros(2))
+        );
+
+        // Idle period caps refill back at IPI_BURST_CAPACITY (never unbounded).
+        let t2 = t1 + Duration::from_millis(20);
+        for _ in 0..IPI_BURST_CAPACITY {
+            assert_eq!(pacer.acquire(t2, deadline).unwrap(), None);
+        }
+        let tight_deadline = t2 + Duration::from_micros(2);
+        assert!(pacer.acquire(t2, tight_deadline).is_err());
+
+        pacer.reset();
+        assert_eq!(pacer.acquire(t2, tight_deadline).unwrap(), None);
     }
 
     #[test]

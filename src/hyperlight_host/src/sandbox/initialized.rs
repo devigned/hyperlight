@@ -336,6 +336,17 @@ impl Sandbox {
         }
     }
 
+    /// Return cumulative host call, VM exit, and IPI counters for an x86-64 KVM SMP sandbox.
+    pub fn kvm_smp_exit_stats(&self) -> Result<super::snapshot::KvmSmpExitStats> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        if let Backend::Smp(cpu, _) = &self.backend {
+            return Ok(cpu.exit_stats());
+        }
+        Err(HyperlightError::NotSupported {
+            reason: "KVM SMP exit counters require an x86-64 KVM SMP sandbox",
+        })
+    }
+
     #[cfg(all(kvm, target_arch = "x86_64"))]
     #[allow(deprecated)]
     pub(crate) fn from_smp(

@@ -392,7 +392,7 @@ miri-tests: (ensure-cargo-nextest) (ensure-nightly-miri)
     @# use more than one core. Nextest spawns one Miri process per test.
     # We can add more as needed
     cargo +{{nightly-toolchain}} miri nextest run -p hyperlight-common -F trace_guest -j {{miri-jobs}}
-    cargo +{{nightly-toolchain}} miri nextest run -p hyperlight-host --lib -E 'test(/mem::shared_mem::tests|mem::virtq|sandbox::snapshot::paused::tests/)' -j {{miri-jobs}}
+    cargo +{{nightly-toolchain}} miri nextest run -p hyperlight-host --lib -E 'test(/mem::shared_mem::tests|mem::virtq|sandbox::snapshot::paused::tests|hypervisor::epoch::tests::dormant_park_coalescing_and_persistent_ap_pool_lifecycle/)' -j {{miri-jobs}}
 
 ################
 ### LINTING ####

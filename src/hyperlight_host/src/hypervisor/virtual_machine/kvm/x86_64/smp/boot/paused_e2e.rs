@@ -41,12 +41,13 @@ const CMD_AP_SPIN_FOR_INTERRUPT: u64 = 4;
 const CMD_RELEASE_SPIN_PARK_AND_WAKE: u64 = 5;
 const CMD_READ_TSC: u64 = 6;
 const CMD_INFINITE_SPIN: u64 = 7;
+const CMD_BSP_ONLY_ROUNDTRIP: u64 = 8;
 
 const UNIKRAFT_ELFLOADER_SHA256: &str =
-    "084f73dc903b4405415349b44254a3eeee7cc889be6f11a9cbcc08853a9a54fd";
+    "687bc9ea142fb1f549216711969c002846a7e5524a3a48b1a5289977b68b4875";
 const UNIKRAFT_INITRD_SHA256: &str =
     "c355a2cf5d2eeb83fa278c288090c9520843d2f28224d9260f7c9eb93b3a5330";
-const UNIKRAFT_AP_RESUME_RIP: u64 = 0x17da0;
+const UNIKRAFT_AP_RESUME_RIP: u64 = 0x17e00;
 const UNIKRAFT_AP1_RESUME_RSP: u64 = 0x2061c0;
 
 fn host_tsc_hz() -> u64 {
@@ -402,6 +403,21 @@ fn paused_retired_park_unclaimed_irr_f3_and_wake_latch_cold_restore() {
     }
     assert_eq!(dest_echoes.load(Ordering::SeqCst), 12);
 
+    // BSP-only Step with AP1 untimed-parked must leave AP1 dormant (0 AP exits, 2 BSP exits).
+    let stats_before = dest_sb.kvm_smp_exit_stats().unwrap();
+    assert_eq!(
+        call_sandbox_pair(&mut dest_sb, CMD_BSP_ONLY_ROUNDTRIP, 0),
+        (8, 7)
+    );
+    let delta = dest_sb.kvm_smp_exit_stats().unwrap() - stats_before;
+    assert_eq!(delta.host_calls, 1);
+    assert_eq!(delta.dormant_ap_epochs, 1);
+    assert_eq!(delta.vm_exits, 2);
+    assert_eq!(delta.virtq_notify_exits, 1);
+    assert_eq!(delta.halt_exits, 1);
+    assert_eq!(delta.signal_msis, 0);
+    assert_eq!(delta.kick_eintr_exits, 0);
+
     let token = dest_sb.pause_kvm_smp().unwrap();
     assert!(dest_sb.status().is_unrecoverable());
     drop(dest_sb);
@@ -414,7 +430,7 @@ fn paused_retired_park_unclaimed_irr_f3_and_wake_latch_cold_restore() {
         .host_functions(register_paused_guest_host_funcs(restored_echoes.clone()))
         .restore_paused_kvm_smp(token, timeout, None, false)
         .unwrap();
-    assert_eq!(call_sandbox_pair(&mut cold, CMD_ROUNDTRIP, 0), (8, 8));
+    assert_eq!(call_sandbox_pair(&mut cold, CMD_ROUNDTRIP, 0), (9, 8));
     assert_eq!(restored_echoes.load(Ordering::SeqCst), 2);
 }
 
@@ -1374,15 +1390,18 @@ def step_work(raw):
     };
     assert!(
         gen_post > gen_pre && ack1_post > ack1_pre && ack1_post == gen_post,
-        "AP1 must execute hl_smp_ap_resume (0x17da0) -> ukplat_smp_poll on cold-restored VM: \
+        "AP1 must execute hl_smp_ap_resume (0x17e00) -> ukplat_smp_poll on cold-restored VM: \
          pre=({ack1_pre}/{gen_pre}) post=({ack1_post}/{gen_post})"
     );
     drop(paused_final);
 
+    let exit_stats = cold.kvm_smp_exit_stats().unwrap();
     eprintln!(
         "PAUSED_E2E_UNIKRAFT startup_ms={:.3} capture_ms={:.3} restore_ms={:.3} inplace_move_ms={:.3} \
          post_restore_call_ms={:.3} meta_bytes={} image_bytes={} scratch_bytes={} total_bytes={} \
-         nonzero_image_pages={} nonzero_scratch_pages={} smp_ack1_pre={} smp_ack1_post={} ap1_cont={:?}",
+         nonzero_image_pages={} nonzero_scratch_pages={} smp_ack1_pre={} smp_ack1_post={} ap1_cont={:?} \
+         cold_host_calls={} cold_vm_exits={} cold_virtq_exits={} cold_ipi_exits={} cold_park_exits={} \
+         cold_dormant_ap_epochs={}",
         startup_dur.as_secs_f64() * 1e3,
         capture_dur.as_secs_f64() * 1e3,
         restore_dur.as_secs_f64() * 1e3,
@@ -1397,5 +1416,11 @@ def step_work(raw):
         ack1_pre,
         ack1_post,
         ap1_cont,
+        exit_stats.host_calls,
+        exit_stats.vm_exits,
+        exit_stats.virtq_notify_exits,
+        exit_stats.send_ipi_exits,
+        exit_stats.park_vcpu_exits,
+        exit_stats.dormant_ap_epochs,
     );
 }

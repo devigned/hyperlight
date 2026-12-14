@@ -329,5 +329,12 @@ void handle_bsp_step(void) {
             __asm__ volatile("pause");
     }
 
+    if (op == 8) {
+        run_echo(0);
+        uint64_t bsp_rt = ++bsp_roundtrips;
+        publish_bsp_reply(cid, bsp_rt, __atomic_load_n(&ap_roundtrips, __ATOMIC_ACQUIRE));
+        return;
+    }
+
     __builtin_trap();
 }

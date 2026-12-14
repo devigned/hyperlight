@@ -113,13 +113,21 @@ other GPRs.
   copies.
 * Port `110` (`VmAction::StartVcpu`, BSP startup only): starts AP `eax`
   from `VcpuStartBlock[eax]` (`entry`, `resume`, `stack`, `gs`,
-  `argument`).
+  `argument`) on a persistent resident OS worker thread.
 * Port `111` (`VmAction::SendIpi`): injects a physical xAPIC MSI vector
   (`32..=255`) to one online vCPU or an online target mask via
-  `KVM_SIGNAL_MSI`, latching `epoch.wake(target)` for AP targets.
+  `KVM_SIGNAL_MSI`, paced per target by a 256-IPI zero-delay token
+  bucket (`500,000` IPIs/s sustained), coalescing duplicate vectors to
+  already-woken parked APs, and waking dormant APs on demand.
 * Port `112` (`VmAction::ParkVcpu`, AP only): parks the AP until a wake
-  or relative `VcpuIpiControl.park_deadline_ns` expires. Port `0x7e` is
-  rejected.
+  or relative `VcpuIpiControl.park_deadline_ns` expires. Untimed-parked
+  APs with no pending wake remain dormant across calls without waking
+  their resident OS thread. Port `0x7e` is rejected.
+
+BSP 0 runs inline on the caller thread under a persistent deadline
+watchdog, and `Sandbox::kvm_smp_exit_stats` (`KvmSmpExitStats`) reports
+host call counts separately from per-port `KVM_RUN` exit, scalar-`OUT`
+retirement, MSI, and dormant-AP epoch counters.
 
 When BSP exits on `Halt(108)`, the host enters `Finishing`, kicks any
 in-run APs, waits for all admitted exit callbacks, IPIs, and queue
