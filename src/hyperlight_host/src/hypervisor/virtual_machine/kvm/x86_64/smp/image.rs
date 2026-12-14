@@ -45,31 +45,174 @@ pub(super) struct Image {
     tables: Box<[u8]>,
 }
 
+/// Immutable page-padded initrd archive sealed once into a read-only `memfd`
+/// with a precomputed SHA-256 digest for zero-copy reuse across KVM SMP sandboxes.
+#[derive(Clone, Debug)]
+pub struct SealedKvmSmpInitrd {
+    memory: ReadonlySharedMemory,
+    orig_len: usize,
+    padded_sha256: [u8; 32],
+}
+
+const _: () = {
+    fn assert_traits<T: Clone + Send + Sync + std::fmt::Debug>() {}
+    let _ = assert_traits::<SealedKvmSmpInitrd>;
+};
+
+impl SealedKvmSmpInitrd {
+    fn check_lengths(orig_len: usize) -> Result<usize> {
+        use crate::mem::layout::KVM_SMP_HIGH_INITRD_LIMIT;
+
+        if orig_len == 0 {
+            return Err(new_error!("SMP initrd must not be empty"));
+        }
+        orig_len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .filter(|&padded| {
+                padded.is_multiple_of(page_size::get())
+                    && padded as u64 <= KVM_SMP_HIGH_INITRD_LIMIT
+            })
+            .ok_or_else(|| {
+                new_error!(
+                    "SMP initrd of {orig_len:#x} bytes exceeds {KVM_SMP_HIGH_INITRD_LIMIT:#x}"
+                )
+            })
+    }
+
+    /// Seal `bytes` once into an immutable page-padded `memfd` and cache its SHA-256 digest.
+    pub fn new(bytes: &[u8]) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+
+        let orig_len = bytes.len();
+        let padded_len = Self::check_lengths(orig_len)?;
+        let (memory, _) = ReadonlySharedMemory::sealed_padded(bytes, padded_len)?;
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let pad = padded_len - orig_len;
+        if pad != 0 {
+            hasher.update(&[0u8; PAGE_SIZE][..pad]);
+        }
+        Ok(Self {
+            memory,
+            orig_len,
+            padded_sha256: hasher.finalize().into(),
+        })
+    }
+
+    /// Stream `path` into an immutable page-padded `memfd` and cache its SHA-256 digest
+    /// without buffering the entire archive on the host heap.
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        use std::io::Read;
+        use std::os::unix::fs::FileExt;
+
+        use sha2::{Digest, Sha256};
+
+        let mut src = std::fs::File::open(path.as_ref())?;
+        let orig_len = usize::try_from(src.metadata()?.len())
+            .map_err(|_| new_error!("SMP initrd file exceeds addressable range"))?;
+        let padded_len = Self::check_lengths(orig_len)?;
+        let page = page_size::get();
+        let mut hasher = Sha256::new();
+        let (memory, _) = ReadonlySharedMemory::sealed_with_writer(padded_len, |dst| {
+            let mut buf = vec![0u8; 16 * page];
+            let mut tail = vec![0u8; page];
+            let mut written = 0usize;
+            while written < orig_len {
+                let want = (orig_len - written).min(buf.len());
+                let mut filled = 0usize;
+                while filled < want {
+                    let n = src.read(&mut buf[filled..want])?;
+                    if n == 0 {
+                        return Err(new_error!("SMP initrd file truncated during seal"));
+                    }
+                    filled += n;
+                }
+                hasher.update(&buf[..filled]);
+                for (i, chunk) in buf[..filled].chunks(page).enumerate() {
+                    if !chunk.iter().any(|&b| b != 0) {
+                        continue;
+                    }
+                    let off = (written + i * page) as u64;
+                    if chunk.len() == page {
+                        dst.write_all_at(chunk, off)?;
+                    } else {
+                        tail[..chunk.len()].copy_from_slice(chunk);
+                        tail[chunk.len()..].fill(0);
+                        dst.write_all_at(&tail, off)?;
+                    }
+                }
+                written += filled;
+            }
+            if src.read(&mut [0u8; 1])? != 0 {
+                return Err(new_error!("SMP initrd file grew during seal"));
+            }
+            Ok(())
+        })?;
+        let pad = padded_len - orig_len;
+        if pad != 0 {
+            hasher.update(&[0u8; PAGE_SIZE][..pad]);
+        }
+        Ok(Self {
+            memory,
+            orig_len,
+            padded_sha256: hasher.finalize().into(),
+        })
+    }
+
+    /// Unpadded archive byte length supplied by the caller.
+    pub const fn orig_len(&self) -> usize {
+        self.orig_len
+    }
+
+    /// Page-aligned memslot byte length mapped into the guest.
+    pub fn padded_len(&self) -> usize {
+        self.memory.mem_size()
+    }
+
+    /// SHA-256 digest of the zero-padded `padded_len` memslot bytes.
+    pub const fn padded_sha256(&self) -> [u8; 32] {
+        self.padded_sha256
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_padded_slice(&self) -> &[u8] {
+        self.memory.as_slice()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Initrd {
     gpa: u64,
     memory: ReadonlySharedMemory,
+    sha256: [u8; 32],
 }
 
 impl Initrd {
-    pub(super) fn gpa_and_sha256(&self) -> (u64, [u8; 32]) {
-        use sha2::{Digest, Sha256};
-        (self.gpa, Sha256::digest(self.memory.as_slice()).into())
+    pub(super) const fn gpa_and_sha256(&self) -> (u64, [u8; 32]) {
+        (self.gpa, self.sha256)
     }
 }
 
 impl Image {
-    pub(super) fn seal_initrd(&self, gpa: u64, mut bytes: Vec<u8>, slots: usize) -> Result<Initrd> {
-        let len = self.layout.smp_initrd_slot_size(gpa, bytes.len())?;
+    pub(super) fn attach_sealed_initrd(
+        &self,
+        gpa: u64,
+        sealed: SealedKvmSmpInitrd,
+        slots: usize,
+    ) -> Result<Initrd> {
+        let len = self.layout.smp_initrd_slot_size(gpa, sealed.orig_len())?;
+        if len != sealed.padded_len() {
+            return Err(new_error!("sealed SMP initrd slot length mismatch"));
+        }
         if self.segments.len() + 1 >= slots {
             return Err(new_error!(
                 "no KVM memory slot available for the SMP initrd"
             ));
         }
-        bytes.resize(len, 0);
         Ok(Initrd {
             gpa,
-            memory: ReadonlySharedMemory::sealed(&bytes)?.0,
+            sha256: sealed.padded_sha256,
+            memory: sealed.memory,
         })
     }
 

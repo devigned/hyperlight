@@ -53,12 +53,16 @@ sandboxes. Worker threads must leave the configured kick signal
 unblocked.
 
 `build_kvm_smp_with_initrd(timeout, gpa, bytes)` maps one non-empty
-read-only archive at a fixed GPA. At `0xFEF00000` the limit is
-`0x10BC000` bytes (below the KVM identity page). At `0x100000000` the
-limit is `0x441B000` bytes (71,413,760). Neither range may overlap the
-ELF's physical or virtual extent or scratch. The caller reports the GPA
-and unpadded length to the guest, and the guest maps those pages in its
-page tables with NX set. Trailing bytes in the final page read as zero.
+read-only archive at a fixed GPA. `SealedKvmSmpInitrd` (`new` or
+`from_file`) seals the page-padded archive and its SHA-256 digest once
+into a reusable `memfd` accepted by `build_kvm_smp_with_sealed_initrd`
+and `restore_paused_kvm_smp_with_sealed_initrd`. At `0xFEF00000` the
+limit is `0x10BC000` bytes (below the KVM identity page). At
+`0x100000000` the limit is `0x441B000` bytes (71,413,760). Neither range
+may overlap the ELF's physical or virtual extent or scratch. The caller
+reports the GPA and unpadded length to the guest, and the guest maps
+those pages in its page tables with NX set. Trailing bytes in the final
+page read as zero.
 
 `build_kvm_smp_with_cpl0_syscalls(timeout, initrd)` configures a
 same-privilege x86-64 `syscall` entry before first vCPU entry. The ELF
@@ -93,8 +97,9 @@ single-vCPU hosts.
 pools `G2H[0]`, `H2G[0]`, and `G2H[1..N]`.
 
 For 2 to 8 vCPUs the host partitions scratch into disjoint windows for
-each ring, each pool, the control blocks, and the mailbox. Only the BSP
-consumes H2G. Concurrent host functions registered with
+each ring, each pool, BSP `VcpuStartBlock[0..N]`, each per-vCPU
+`VcpuIpiControl[i]`, and the mailbox. Only the BSP consumes H2G.
+Concurrent host functions registered with
 `register_concurrent_host_function` or
 `SandboxBuilder::concurrent_host_function` run across vCPUs without a
 per-function lock, while `FnMut` registrations serialize on their own
@@ -109,8 +114,8 @@ host sets BSP `RIP` and `RSP` to that tuple, `RFLAGS = 2`, and zeroes
 other GPRs.
 
 * Port `109` (`OutBAction::VirtqNotify`): drains up to one ring of G2H
-  entries on the calling vCPU after pausing peer guest runs for queue
-  copies.
+  entries on the calling vCPU over its disjoint scratch window without
+  kicking running peers.
 * Port `110` (`VmAction::StartVcpu`, BSP startup only): starts AP `eax`
   from `VcpuStartBlock[eax]` (`entry`, `resume`, `stack`, `gs`,
   `argument`) on a persistent resident OS worker thread.

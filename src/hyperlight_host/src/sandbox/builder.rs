@@ -150,7 +150,10 @@ impl SandboxBuilder {
     #[cfg(all(kvm, target_arch = "x86_64"))]
     pub(crate) fn prepare_smp_reference(
         self,
-        initrd: Option<(u64, Vec<u8>)>,
+        initrd: Option<(
+            u64,
+            crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd,
+        )>,
         cpl0_syscalls: bool,
     ) -> Result<crate::hypervisor::virtual_machine::kvm::SmpSandbox> {
         use crate::hypervisor::virtual_machine::kvm::SmpSandbox;
@@ -201,6 +204,25 @@ impl SandboxBuilder {
         Ok(smp)
     }
 
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    fn seal_optional_initrd(
+        initrd: Option<(u64, Vec<u8>)>,
+    ) -> Result<
+        Option<(
+            u64,
+            crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd,
+        )>,
+    > {
+        initrd
+            .map(|(gpa, bytes)| {
+                Ok((
+                    gpa,
+                    crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd::new(&bytes)?,
+                ))
+            })
+            .transpose()
+    }
+
     /// Boot an SMP ELF on Linux x86-64 KVM with 2 to 8 vCPUs.
     ///
     /// The VM persists across [`Sandbox::call`] operations. `timeout` limits
@@ -235,11 +257,16 @@ impl SandboxBuilder {
         self.build_smp_boot(timeout, initrd, true)
     }
 
+    /// Boot an x86-64 KVM SMP ELF with an optional pre-sealed [`SealedKvmSmpInitrd`](crate::SealedKvmSmpInitrd)
+    /// and optional CPL0 syscall entry.
     #[cfg(all(kvm, target_arch = "x86_64"))]
-    fn build_smp_boot(
+    pub fn build_kvm_smp_with_sealed_initrd(
         self,
         timeout: std::time::Duration,
-        initrd: Option<(u64, Vec<u8>)>,
+        initrd: Option<(
+            u64,
+            crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd,
+        )>,
         cpl0_syscalls: bool,
     ) -> Result<Sandbox> {
         if timeout.is_zero() {
@@ -252,6 +279,27 @@ impl SandboxBuilder {
             .ok_or_else(|| crate::new_error!("SMP boot deadline overflows"))?;
         cpu.boot(deadline)?;
         Ok(Sandbox::from_smp(cpu, config, timeout))
+    }
+
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    fn build_smp_boot(
+        self,
+        timeout: std::time::Duration,
+        initrd: Option<(u64, Vec<u8>)>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+
+        if timeout.is_zero() {
+            return Err(crate::new_error!("SMP operation timeout must be positive"));
+        }
+        if !matches!(get_available_hypervisor(), Some(HypervisorType::Kvm)) {
+            return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                requested: self.cfg.get_num_vcpus(),
+            });
+        }
+        let sealed = Self::seal_optional_initrd(initrd)?;
+        self.build_kvm_smp_with_sealed_initrd(timeout, sealed, cpl0_syscalls)
     }
 
     /// SMP execution requires Linux x86-64 KVM. Other backends never fall back.
@@ -268,6 +316,29 @@ impl SandboxBuilder {
     }
 
     /// Consume a linear 1-to-1 [`PausedMachine`](super::snapshot::PausedMachine)
+    /// into a fresh x86-64 KVM SMP sandbox with an optional pre-sealed
+    /// [`SealedKvmSmpInitrd`](crate::SealedKvmSmpInitrd) without bumping `snapshot_generation`.
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    pub fn restore_paused_kvm_smp_with_sealed_initrd(
+        self,
+        paused: super::snapshot::PausedMachine,
+        timeout: std::time::Duration,
+        initrd: Option<(
+            u64,
+            crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd,
+        )>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        if timeout.is_zero() {
+            return Err(crate::new_error!("SMP operation timeout must be positive"));
+        }
+        let config = self.cfg;
+        let mut cpu = self.prepare_smp_reference(initrd, cpl0_syscalls)?;
+        cpu.resume_from_token(paused)?;
+        Ok(Sandbox::from_smp(cpu, config, timeout))
+    }
+
+    /// Consume a linear 1-to-1 [`PausedMachine`](super::snapshot::PausedMachine)
     /// into a fresh x86-64 KVM SMP sandbox without bumping `snapshot_generation`.
     pub fn restore_paused_kvm_smp(
         self,
@@ -278,13 +349,18 @@ impl SandboxBuilder {
     ) -> Result<Sandbox> {
         #[cfg(all(kvm, target_arch = "x86_64"))]
         {
+            use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+
             if timeout.is_zero() {
                 return Err(crate::new_error!("SMP operation timeout must be positive"));
             }
-            let config = self.cfg;
-            let mut cpu = self.prepare_smp_reference(initrd, cpl0_syscalls)?;
-            cpu.resume_from_token(paused)?;
-            Ok(Sandbox::from_smp(cpu, config, timeout))
+            if !matches!(get_available_hypervisor(), Some(HypervisorType::Kvm)) {
+                return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                    requested: self.cfg.get_num_vcpus(),
+                });
+            }
+            let sealed = Self::seal_optional_initrd(initrd)?;
+            self.restore_paused_kvm_smp_with_sealed_initrd(paused, timeout, sealed, cpl0_syscalls)
         }
         #[cfg(not(all(kvm, target_arch = "x86_64")))]
         {
@@ -702,10 +778,10 @@ mod tests {
             .unwrap()
             .write_rings(&layout, |src, off| Ok(host.copy_from_slice(src, off)?))
             .unwrap();
-        let (g2h, h2g, _c, _m) =
+        let (g2h, h2g, _sb, _ctls, _m) =
             bind_smp_queues(&layout, &host, host.acquire_scratch_lease().unwrap()).unwrap();
         let virtq = export_smp_queues(&layout, &h2g, g2h.iter()).unwrap();
-        drop((g2h, h2g, _c, _m));
+        drop((g2h, h2g, _sb, _ctls, _m));
         let scratch = SparsePageBlob::from_slice(&vec![0u8; size]).unwrap();
         let image = SparsePageBlob::from_slice(&vec![0u8; PAGE_SIZE]).unwrap();
         let paused = PausedMachine::new(PausedMachineInner {

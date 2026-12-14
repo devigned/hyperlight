@@ -92,10 +92,12 @@ type SmpQueues = (
     Vec<G2hConsumer>,
     H2gConsumer,
     HostSharedMemory,
+    Vec<HostSharedMemory>,
     HostSharedMemory,
 );
 
-/// Bind N G2H queues and one BSP H2G queue. Descriptors name pool bytes only.
+/// Bind N G2H queues, one BSP H2G queue, BSP `VcpuStartBlock[0..N]`, per-vCPU
+/// `VcpuIpiControl[0..N]` windows, and the initialization mailbox.
 pub(crate) fn bind_smp_queues(
     layout: &SandboxMemoryLayout,
     scratch: &HostSharedMemory,
@@ -108,7 +110,7 @@ pub(crate) fn bind_smp_queues(
         return Err(new_error!("invalid SMP queue count or scratch size"));
     }
 
-    let mut windows = Vec::with_capacity(2 * (n + 1) + 2);
+    let mut windows = Vec::with_capacity(2 * (n + 1) + n + 2);
     let mut rings = Vec::with_capacity(n + 1);
     let gva = |gpa: u64| {
         gpa.checked_sub(scratch_base_gpa(size))
@@ -146,16 +148,25 @@ pub(crate) fn bind_smp_queues(
         layout.get_h2g_queue_dims(),
     )?;
 
-    let start = arena
+    let start_blocks_start = arena
         .start_block_addr(0)
         .ok_or_else(|| new_error!("missing SMP start block"))?;
-    let end = arena
-        .ipi_control_addr(n - 1)
+    let start_blocks_end = arena
+        .start_block_addr(n - 1)
         .and_then(|addr| {
-            addr.checked_add(size_of::<hyperlight_common::layout::VcpuIpiControl>() as u64)
+            addr.checked_add(size_of::<hyperlight_common::layout::VcpuStartBlock>() as u64)
         })
-        .ok_or_else(|| new_error!("missing SMP IPI control"))?;
-    windows.push(gva(start)?..gva(end)?);
+        .ok_or_else(|| new_error!("missing SMP start block end"))?;
+    windows.push(gva(start_blocks_start)?..gva(start_blocks_end)?);
+    for id in 0..n {
+        let ctl_start = arena
+            .ipi_control_addr(id)
+            .ok_or_else(|| new_error!("missing SMP IPI control {id}"))?;
+        let ctl_end = ctl_start
+            .checked_add(size_of::<hyperlight_common::layout::VcpuIpiControl>() as u64)
+            .ok_or_else(|| new_error!("SMP IPI control {id} end overflow"))?;
+        windows.push(gva(ctl_start)?..gva(ctl_end)?);
+    }
     let mailbox = gva(arena.mbx_addr())?;
     windows.push(mailbox..mailbox + size_of::<u64>() as u64);
     let mut windows = SubSliceMemOps::partition(scratch, token, windows)?;
@@ -163,9 +174,18 @@ pub(crate) fn bind_smp_queues(
         .pop()
         .ok_or_else(|| new_error!("missing BSP mailbox window"))?
         .host_window();
-    let run_window = windows
+    let mut ipi_controls = (0..n)
+        .map(|_| {
+            Ok(windows
+                .pop()
+                .ok_or_else(|| new_error!("missing IPI control window"))?
+                .host_window())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ipi_controls.reverse();
+    let start_blocks = windows
         .pop()
-        .ok_or_else(|| new_error!("missing control window"))?
+        .ok_or_else(|| new_error!("missing start-block window"))?
         .host_window();
     let mut windows = windows.into_iter();
     let mut queues = Vec::with_capacity(n + 1);
@@ -187,7 +207,7 @@ pub(crate) fn bind_smp_queues(
     let h2g = queues
         .pop()
         .ok_or_else(|| new_error!("missing BSP H2G queue"))?;
-    Ok((queues, h2g, run_window, mailbox))
+    Ok((queues, h2g, start_blocks, ipi_controls, mailbox))
 }
 
 /// Serializable host consumer state for one stopped SMP partition (`H2G` and `G2H[0..N]`).

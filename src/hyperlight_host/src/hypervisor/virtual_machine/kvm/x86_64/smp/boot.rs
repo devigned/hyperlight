@@ -13,7 +13,7 @@ use hyperlight_common::outb::{OutBAction, VmAction};
 use kvm_bindings::kvm_regs;
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd};
 
-use super::image::{Image, Initrd, Privatization};
+use super::image::{Image, Initrd, Privatization, SealedKvmSmpInitrd};
 use super::{Cpu, Partition};
 use crate::hypervisor::InterruptHandle;
 use crate::hypervisor::epoch::{
@@ -327,6 +327,7 @@ impl EpochContext {
     fn step<'w, 'q>(
         &self,
         cpu: &mut Cpu<'_>,
+        start_blocks: Option<&HostSharedMemory>,
         worker: &mut Worker<'w, &'q mut G2hConsumer>,
         stats: &mut super::VcpuExitStats,
         owed_out: &mut Option<super::OwedOut>,
@@ -337,10 +338,7 @@ impl EpochContext {
         let layout = &self.image.layout;
         let arena = layout.get_transport_arena();
         let count = arena.num_vcpus();
-        let access = || {
-            self.epoch
-                .pause_for_copy(self.deadline, |mask| self.kicks.send(mask))
-        };
+        let access = || self.epoch.enter_window_copy();
         let offset = |addr: Option<u64>| -> Result<usize> {
             Ok(usize::try_from(
                 addr.and_then(|a| a.checked_sub(layout.get_pt_base_gpa()))
@@ -485,9 +483,11 @@ impl EpochContext {
                     stats.start_vcpu_exits += 1;
                     let target = value as usize;
                     let _guard = access()?;
+                    let sb = start_blocks
+                        .ok_or_else(|| new_error!("missing BSP start-block window"))?;
                     return Ok(Action::Start(
                         target,
-                        control.read(offset(arena.start_block_addr(target))?)?,
+                        sb.read(offset(arena.start_block_addr(target))?)?,
                     ));
                 }
                 if port == VmAction::ParkVcpu as u16 && id != 0 && value == 0 {
@@ -592,6 +592,7 @@ impl EpochContext {
             loop {
                 match self.step(
                     cpu,
+                    None,
                     &mut worker,
                     stats,
                     &mut owed_out,
@@ -691,21 +692,23 @@ impl Image {
     ) -> Result<Machine> {
         let size = self.layout.get_scratch_size();
         let count = self.layout.get_transport_arena().num_vcpus();
-        let mut scratch = ExclusiveSharedMemory::new(size)?;
+        let gpa = scratch_base_gpa(size);
+        let mut scratch = ExclusiveSharedMemory::new_for_gpa(size, gpa)?;
         self.initialize_scratch(&mut scratch)?;
         let host = scratch.build().0;
         let token = host.acquire_scratch_lease()?;
-        let (queues, h2g, control, mailbox) = bind_smp_queues(&self.layout, &host, token)?;
-        let gpa = scratch_base_gpa(size);
-        let partition = Partition::new(kvm, count, control, gpa, cfg)?;
+        let (queues, h2g, start_blocks, ipi_controls, mailbox) =
+            bind_smp_queues(&self.layout, &host, token)?;
+        let partition = Partition::new(kvm, count, start_blocks, gpa, cfg)?;
         let partition = self.attach(partition, reuse, initrd)?;
         let cpus = queues
             .into_iter()
+            .zip(ipi_controls)
             .enumerate()
-            .map(|(i, queue)| {
+            .map(|(i, (queue, ipi_ctl))| {
                 Ok(VcpuSlot {
                     fd: partition.create_vcpu(i as u8)?,
-                    scratch: partition.scratch.clone(),
+                    scratch: ipi_ctl,
                     queue,
                     ap: None,
                     stats: super::VcpuExitStats::default(),
@@ -1021,6 +1024,7 @@ impl Machine {
             loop {
                 match ctx.step(
                     &mut bsp_cpu,
+                    Some(&partition.scratch),
                     &mut worker,
                     &mut bsp_slot.stats,
                     &mut bsp_owed_out,
@@ -1162,7 +1166,7 @@ impl SmpSandbox {
         bytes: Vec<u8>,
         cfg: SandboxConfiguration,
         registry: FunctionRegistry,
-        initrd: Option<(u64, Vec<u8>)>,
+        initrd: Option<(u64, SealedKvmSmpInitrd)>,
         cpl0_syscalls: bool,
     ) -> Result<Self> {
         Self::with_privatization(
@@ -1180,13 +1184,13 @@ impl SmpSandbox {
         cfg: SandboxConfiguration,
         mode: Privatization,
         registry: FunctionRegistry,
-        initrd: Option<(u64, Vec<u8>)>,
+        initrd: Option<(u64, SealedKvmSmpInitrd)>,
         cpl0_syscalls: bool,
     ) -> Result<Self> {
         let image = Image::load(bytes, cfg, mode, cpl0_syscalls)?;
         let kvm = Kvm::new().map_err(|e| new_error!("open KVM: {e}"))?;
         let initrd = initrd
-            .map(|(gpa, bytes)| image.seal_initrd(gpa, bytes, kvm.get_nr_memslots()))
+            .map(|(gpa, sealed)| image.attach_sealed_initrd(gpa, sealed, kvm.get_nr_memslots()))
             .transpose()?;
         Ok(Self {
             initrd,
@@ -1903,13 +1907,14 @@ impl SmpSandbox {
         inner.scratch.validate_with_len(size)?;
         inner.image.validate_with_len(self.image.baseline_len())?;
         let count = self.image.layout.get_transport_arena().num_vcpus();
-        let mut scratch = ExclusiveSharedMemory::new(size)?;
+        let gpa = scratch_base_gpa(size);
+        let mut scratch = ExclusiveSharedMemory::new_for_gpa(size, gpa)?;
         inner
             .scratch
             .apply_to_fresh_zeroed(scratch.as_mut_slice())?;
         let host = scratch.build().0;
         let token = host.acquire_scratch_lease()?;
-        let (mut queues, mut h2g, control, mailbox) =
+        let (mut queues, mut h2g, start_blocks, ipi_controls, mailbox) =
             bind_smp_queues(&self.image.layout, &host, token)?;
         crate::mem::virtq::import_smp_queues(
             &self.image.layout,
@@ -1919,11 +1924,10 @@ impl SmpSandbox {
         )?;
 
         // Step 1: Create destination VM with matched capabilities and DISABLE_QUIRKS2.
-        let gpa = scratch_base_gpa(size);
         let partition = Partition::new_with_quirks(
             &self.kvm,
             count,
-            control,
+            start_blocks,
             gpa,
             &self.cfg,
             Some(inner.config.profile.disabled_quirks2),
@@ -2304,9 +2308,10 @@ impl SmpSandbox {
         }
 
         let mut cpus = Vec::with_capacity(count);
-        for (id, ((fd, queue), (&cont, vcpu_cfg))) in fds
+        for (id, (((fd, queue), ipi_ctl), (&cont, vcpu_cfg))) in fds
             .into_iter()
             .zip(queues)
+            .zip(ipi_controls)
             .zip(inner.continuations.iter().zip(&inner.config.vcpus))
             .enumerate()
         {
@@ -2342,7 +2347,7 @@ impl SmpSandbox {
             };
             cpus.push(VcpuSlot {
                 fd,
-                scratch: partition.scratch.clone(),
+                scratch: ipi_ctl,
                 queue,
                 ap,
                 stats: super::VcpuExitStats::default(),
