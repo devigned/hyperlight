@@ -190,6 +190,10 @@ pub trait AtomicAccess: atomic_access::Sealed {
     /// Store `value` with `ordering`.
     #[doc(hidden)]
     fn store(&self, value: Self::Value, ordering: Ordering);
+
+    /// Bitwise OR `value` into the atomic value with `ordering`, returning the previous value.
+    #[doc(hidden)]
+    fn fetch_or(&self, value: Self::Value, ordering: Ordering) -> Self::Value;
 }
 
 macro_rules! impl_atomic_access {
@@ -205,6 +209,10 @@ macro_rules! impl_atomic_access {
 
             fn store(&self, value: Self::Value, ordering: Ordering) {
                 <$atomic>::store(self, value, ordering);
+            }
+
+            fn fetch_or(&self, value: Self::Value, ordering: Ordering) -> Self::Value {
+                <$atomic>::fetch_or(self, value, ordering)
             }
         }
     };
@@ -1585,7 +1593,11 @@ impl HostSharedMemory {
     }
 
     /// Authorize VM entry on the mapping reserved by this window.
-    #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+    #[cfg(any(
+        test,
+        all(kvm, target_arch = "x86_64"),
+        all(hvf, target_arch = "aarch64")
+    ))]
     pub(crate) fn with_partition_run<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
         let window = self
             .window
@@ -1725,6 +1737,31 @@ impl HostSharedMemory {
         let atomic = unsafe { &*ptr.cast::<A>() };
         atomic.store(value, ordering);
         Ok(())
+    }
+
+    /// Atomically bitwise-OR `value` into an integer atomic at `offset` with `ordering`.
+    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+    pub fn fetch_or_atomic<A: AtomicAccess>(
+        &self,
+        offset: usize,
+        value: A::Value,
+        ordering: Ordering,
+    ) -> Result<A::Value> {
+        bounds_check!(offset, size_of::<A>(), self.mem_size());
+        let ptr = self.base_ptr().wrapping_add(offset);
+        if !(ptr as usize).is_multiple_of(align_of::<A>()) {
+            return Err(SharedMemoryError::AtomicAccessUnaligned(
+                offset,
+                align_of::<A>(),
+            ));
+        }
+
+        let _guard = self.access(offset, size_of::<A>())?;
+
+        // SAFETY: The bounds and alignment checks cover an A within the mapping.
+        // AtomicAccess is sealed to integer atomics, whose bit patterns are valid.
+        let atomic = unsafe { &*ptr.cast::<A>() };
+        Ok(atomic.fetch_or(value, ordering))
     }
 
     /// Run `f` with the contents as a plain slice. The write lock keeps every
@@ -2407,19 +2444,79 @@ impl ReadonlySharedMemory {
     }
 }
 
+#[cfg(all(hvf, target_arch = "aarch64"))]
+impl ReadonlySharedMemory {
+    /// Store `contents` zero-padded to host-page-aligned `padded_len` in an unlinked
+    /// backing file and map it read-only so `PrivateFileView` mappings share clean pages.
+    pub(crate) fn unlinked_file_padded(
+        contents: &[u8],
+        padded_len: usize,
+    ) -> crate::Result<(Self, std::fs::File)> {
+        use std::os::unix::fs::FileExt;
+
+        let page = page_size::get();
+        if padded_len == 0 || contents.len() > padded_len || !padded_len.is_multiple_of(page) {
+            return Err(SharedMemoryError::MemoryRequest(padded_len, 0, usize::MAX, page).into());
+        }
+        Self::unlinked_file_with_writer(padded_len, |file| {
+            let mut padded = vec![0u8; page];
+            for (i, chunk) in contents.chunks(page).enumerate() {
+                if !chunk.iter().any(|&b| b != 0) {
+                    continue;
+                }
+                let off = (i * page) as u64;
+                if chunk.len() == page {
+                    file.write_all_at(chunk, off)?;
+                } else {
+                    padded[..chunk.len()].copy_from_slice(chunk);
+                    padded[chunk.len()..].fill(0);
+                    file.write_all_at(&padded, off)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Create an unlinked backing file of `padded_len` bytes, populate it via `populate`,
+    /// and map it read-only with invalidated instruction caches.
+    pub(crate) fn unlinked_file_with_writer(
+        padded_len: usize,
+        populate: impl FnOnce(&std::fs::File) -> crate::Result<()>,
+    ) -> crate::Result<(Self, std::fs::File)> {
+        let page = page_size::get();
+        if padded_len == 0 || !padded_len.is_multiple_of(page) {
+            return Err(SharedMemoryError::MemoryRequest(padded_len, 0, usize::MAX, page).into());
+        }
+        let file = tempfile::tempfile()?;
+        file.set_len(padded_len as u64)?;
+        populate(&file)?;
+        let memory = Self {
+            region: map_file_range(&file, 0, padded_len, libc::PROT_READ)?,
+            guest_mapped_size: padded_len,
+        };
+        sync_instr_cache(&memory, padded_len)?;
+        Ok((memory, file))
+    }
+}
+
 /// Writable copy-on-write view of a file range. The first write to a page
 /// gives this view a private copy. The file never changes.
-#[cfg(all(kvm, target_arch = "x86_64"))]
+#[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
 #[derive(Debug)]
 pub(crate) struct PrivateFileView(Arc<HostMapping>);
 
 // SAFETY: The view lends no references to its bytes. Only its addresses
 // leave it, and dereferencing them requires `unsafe` code that upholds
 // its own synchronization.
-#[cfg(all(kvm, target_arch = "x86_64"))]
+#[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
 unsafe impl Send for PrivateFileView {}
 
-#[cfg(all(kvm, target_arch = "x86_64"))]
+// SAFETY: `PrivateFileView` exposes only address/size metadata in safe code;
+// dereferencing its mapping requires caller-synchronized `unsafe` preconditions.
+#[cfg(all(hvf, target_arch = "aarch64"))]
+unsafe impl Sync for PrivateFileView {}
+
+#[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
 impl PrivateFileView {
     pub(crate) fn new(file: &std::fs::File, offset: usize, len: usize) -> Result<Self> {
         let page = page_size::get();
@@ -2438,12 +2535,17 @@ impl PrivateFileView {
         self.0.ptr() as usize + page_size::get()
     }
 
+    #[cfg_attr(
+        not(any(all(test, not(loom)), all(kvm, target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
     pub(crate) fn mem_size(&self) -> usize {
         self.0.size() - 2 * page_size::get()
     }
 
     /// Drop private pages so the next access faults in file bytes.
     /// KVM MMU notifiers zap stage-2 entries for the dropped pages.
+    #[cfg(all(kvm, target_arch = "x86_64"))]
     pub(crate) fn discard(&mut self) -> Result<()> {
         // SAFETY: The range is this view's own private file mapping.
         let ret = unsafe {
@@ -2462,6 +2564,10 @@ impl PrivateFileView {
     /// # Safety
     ///
     /// No vCPU may write the view while the slice lives.
+    #[cfg_attr(
+        not(any(all(test, not(loom)), all(kvm, target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
     pub(crate) unsafe fn as_slice(&self) -> &[u8] {
         // SAFETY: The caller excludes concurrent writers. The range is mapped.
         unsafe { std::slice::from_raw_parts(self.base_addr() as *const u8, self.mem_size()) }
@@ -2472,6 +2578,7 @@ impl PrivateFileView {
     /// # Safety
     ///
     /// The caller must hold exclusive ownership of this view with no vCPU running.
+    #[cfg(all(kvm, target_arch = "x86_64"))]
     pub(crate) unsafe fn write_at(&mut self, offset: usize, src: &[u8]) -> Result<()> {
         bounds_check!(offset, src.len(), self.mem_size());
         // SAFETY: Bounds checked above. Caller guarantees no concurrent vCPU or host access.

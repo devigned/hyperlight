@@ -261,41 +261,9 @@ pub(super) fn paused_to_regs(r: &PausedGprs) -> kvm_regs {
     }
 }
 
-const IPI_REFILL_INTERVAL: std::time::Duration = std::time::Duration::from_micros(2);
-const IPI_BURST_CAPACITY: u64 = 256;
-const IPI_BURST_TOLERANCE: std::time::Duration =
-    std::time::Duration::from_micros(2 * (IPI_BURST_CAPACITY - 1));
-
-/// Per-target GCRA token bucket (`256`-IPI burst at `0 ns` delay, `500,000 IPIs/s` sustained).
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct IpiPacer {
-    tat: Option<std::time::Instant>,
-}
-
-const _: () = assert!(size_of::<Mutex<IpiPacer>>() <= 32);
-
-impl IpiPacer {
-    pub(super) fn reset(&mut self) {
-        self.tat = None;
-    }
-
-    pub(super) fn acquire(
-        &mut self,
-        now: std::time::Instant,
-        deadline: std::time::Instant,
-    ) -> Result<Option<std::time::Instant>> {
-        let base = self.tat.map_or(now, |tat| tat.max(now));
-        let due = base.checked_sub(IPI_BURST_TOLERANCE).unwrap_or(now);
-        if due >= deadline {
-            return Err(new_error!("SMP IPI deadline expired"));
-        }
-        self.tat = Some(
-            base.checked_add(IPI_REFILL_INTERVAL)
-                .ok_or_else(|| new_error!("SMP IPI pacer timestamp overflows"))?,
-        );
-        Ok((due > now).then_some(due))
-    }
-}
+#[cfg(test)]
+use crate::hypervisor::epoch::IPI_BURST_CAPACITY;
+pub(super) use crate::hypervisor::epoch::IpiPacer;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct VcpuExitStats {

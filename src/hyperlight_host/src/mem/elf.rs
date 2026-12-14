@@ -206,7 +206,11 @@ impl ElfInfo {
 
     /// Page ranges relative to the loaded image. SMP memslots cannot give
     /// two segments different permissions on the same physical page.
-    #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+    #[cfg(any(
+        test,
+        all(kvm, target_arch = "x86_64"),
+        all(hvf, target_arch = "aarch64")
+    ))]
     pub(crate) fn smp_segments(
         &self,
     ) -> Result<

@@ -56,14 +56,30 @@ use crate::error::HyperlightError::{MemoryRequestTooBig, MemoryRequestTooSmall};
 use crate::sandbox::SandboxConfiguration;
 use crate::{Result, new_error};
 
-#[cfg(any(all(kvm, target_arch = "x86_64"), test))]
+#[cfg(any(
+    all(kvm, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64"),
+    test
+))]
 pub(crate) const KVM_SMP_INITRD_GPA: u64 = 0xfef0_0000;
-#[cfg(any(all(kvm, target_arch = "x86_64"), test))]
+#[cfg(any(
+    all(kvm, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64"),
+    test
+))]
 pub(crate) const KVM_SMP_HIGH_INITRD_GPA: u64 = 1 << 32;
 /// Maximum byte extent of the high SMP initrd aperture (`256 MiB`).
-#[cfg(any(all(kvm, target_arch = "x86_64"), test))]
+#[cfg(any(
+    all(kvm, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64"),
+    test
+))]
 pub(crate) const KVM_SMP_HIGH_INITRD_LIMIT: u64 = 0x1000_0000;
-#[cfg(any(all(kvm, target_arch = "x86_64"), test))]
+#[cfg(any(
+    all(kvm, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64"),
+    test
+))]
 pub(crate) const KVM_IDENTITY_MAP_GPA: u64 = 0xfffb_c000;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -251,6 +267,21 @@ impl SandboxMemoryLayout {
     /// Validate the physical slot and the guest's identity mapping.
     #[cfg(any(all(kvm, target_arch = "x86_64"), test))]
     pub(crate) fn smp_initrd_slot_size(&self, gpa: u64, bytes: usize) -> Result<usize> {
+        self.smp_initrd_slot_size_aligned(gpa, bytes, PAGE_SIZE)
+    }
+
+    /// Validate the physical initrd slot rounded up to `align` bytes.
+    #[cfg(any(
+        all(kvm, target_arch = "x86_64"),
+        all(hvf, target_arch = "aarch64"),
+        test
+    ))]
+    pub(crate) fn smp_initrd_slot_size_aligned(
+        &self,
+        gpa: u64,
+        bytes: usize,
+        align: usize,
+    ) -> Result<usize> {
         let limit = match gpa {
             KVM_SMP_INITRD_GPA => KVM_IDENTITY_MAP_GPA - gpa,
             KVM_SMP_HIGH_INITRD_GPA => KVM_SMP_HIGH_INITRD_LIMIT,
@@ -260,7 +291,7 @@ impl SandboxMemoryLayout {
             return Err(new_error!("SMP initrd must not be empty"));
         }
         let len = bytes
-            .checked_next_multiple_of(PAGE_SIZE)
+            .checked_next_multiple_of(align)
             .filter(|&len| len as u64 <= limit)
             .ok_or_else(|| new_error!("SMP initrd exceeds {limit:#x} bytes at {gpa:#x}"))?;
         let end = gpa + len as u64;

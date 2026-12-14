@@ -313,7 +313,17 @@ impl Epoch {
         })
     }
 
+    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) fn is_finishing_or_settled(&self) -> bool {
+        let state = self.state.lock();
+        (state.finishing || state.all_settled)
+            && !state.killed
+            && !state.aborted
+            && !state.tombstoned
+    }
+
     /// The permit owns the worker's lease until the final exit handler returns.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     pub(crate) fn admit<L>(&self, id: usize, lease: L) -> Result<Worker<'_, L>> {
         let mut state = self.state.lock();
         if state.closed
@@ -884,6 +894,7 @@ impl Drop for CopyPermit<'_> {
 }
 
 enum EpochRef<'a> {
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     Borrowed(&'a Epoch),
     #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     Shared(std::sync::Arc<Epoch>),
@@ -1202,18 +1213,32 @@ struct ApWorkerEntry<S, C, T> {
     thread: Mutex<Option<sync::JoinHandle<()>>>,
 }
 
-struct ApPoolInner<S, C, T> {
+enum ApRunner<S, C, T, L> {
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    Stateless(fn(u8, &mut S, C, Worker<'static, ()>) -> Result<T>),
+    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+    Local(fn(u8, &mut L, &mut S, C, Worker<'static, ()>) -> Result<T>),
+}
+
+struct ApPoolInner<S, C, T, L = ()> {
     entries: Box<[ApWorkerEntry<S, C, T>]>,
-    runner: fn(u8, &mut S, C, Worker<'static, ()>) -> Result<T>,
+    runner: ApRunner<S, C, T, L>,
 }
 
 /// Cloneable epoch-scoped handle for activating dormant or offline APs in [`ApPool`].
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-pub(crate) struct ApPoolHandle<S, C, T> {
-    inner: std::sync::Arc<ApPoolInner<S, C, T>>,
+#[cfg_attr(
+    not(any(
+        test,
+        all(kvm, target_arch = "x86_64"),
+        all(hvf, target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+pub(crate) struct ApPoolHandle<S, C, T, L = ()> {
+    inner: std::sync::Arc<ApPoolInner<S, C, T, L>>,
 }
 
-impl<S, C, T> Clone for ApPoolHandle<S, C, T> {
+impl<S, C, T, L> Clone for ApPoolHandle<S, C, T, L> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -1223,22 +1248,30 @@ impl<S, C, T> Clone for ApPoolHandle<S, C, T> {
 
 /// Persistent resident OS worker pool for APs `1..count`, parked on a `Condvar`
 /// between epochs and joined deterministically on `Drop`.
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-pub(crate) struct ApPool<S, C, T>
+#[cfg_attr(
+    not(any(
+        test,
+        all(kvm, target_arch = "x86_64"),
+        all(hvf, target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+pub(crate) struct ApPool<S, C, T, L = ()>
 where
     S: Send + 'static,
     C: Send + 'static,
     T: Send + 'static,
+    L: 'static,
 {
-    inner: std::sync::Arc<ApPoolInner<S, C, T>>,
+    inner: std::sync::Arc<ApPoolInner<S, C, T, L>>,
 }
 
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-impl<S, C, T> ApPoolHandle<S, C, T>
+impl<S, C, T, L> ApPoolHandle<S, C, T, L>
 where
     S: Send + 'static,
     C: Send + 'static,
     T: Send + 'static,
+    L: 'static,
 {
     fn entry(&self, id: usize) -> Result<(usize, &ApWorkerEntry<S, C, T>)> {
         let idx = id
@@ -1246,20 +1279,6 @@ where
             .filter(|&i| i < self.inner.entries.len())
             .ok_or_else(|| new_error!("invalid AP worker id {id}"))?;
         Ok((idx, &self.inner.entries[idx]))
-    }
-
-    pub(crate) fn ensure_spawned(&self, id: usize) -> Result<()> {
-        let (idx, entry) = self.entry(id)?;
-        let mut thread = entry.thread.lock();
-        if thread.is_none() {
-            let inner = self.inner.clone();
-            let ap_id = id as u8;
-            let handle = sync::spawn_worker(&format!("hl-ap-{id}"), move || {
-                ap_worker_loop(inner, idx, ap_id);
-            })?;
-            *thread = Some(handle);
-        }
-        Ok(())
     }
 
     /// Promote a staged `Dormant` AP to `Running` after `Epoch::wake_or_activate`
@@ -1280,15 +1299,12 @@ where
         }
     }
 
-    /// Initialize and start an offline AP staged in `Dormant` without holding
-    /// the pool lock across `init`.
-    pub(crate) fn start_offline(
+    fn start_offline_spawned(
         &self,
         id: usize,
         is_offline: impl FnOnce(&S) -> bool,
         init: impl FnOnce(&mut S, &C) -> Result<Worker<'static, ()>>,
     ) -> Result<()> {
-        self.ensure_spawned(id)?;
         let (_, entry) = self.entry(id)?;
         let (slot, ctx) = {
             let mut state = entry.state.lock();
@@ -1341,7 +1357,66 @@ where
 }
 
 #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-impl<S, C, T> ApPool<S, C, T>
+impl<S, C, T> ApPoolHandle<S, C, T, ()>
+where
+    S: Send + 'static,
+    C: Send + 'static,
+    T: Send + 'static,
+{
+    pub(crate) fn ensure_spawned(&self, id: usize) -> Result<()> {
+        let (idx, entry) = self.entry(id)?;
+        let mut thread = entry.thread.lock();
+        if thread.is_none() {
+            let inner = self.inner.clone();
+            let ap_id = id as u8;
+            let handle = sync::spawn_worker(&format!("hl-ap-{id}"), move || {
+                ap_worker_loop(inner, idx, ap_id, ());
+            })?;
+            *thread = Some(handle);
+        }
+        Ok(())
+    }
+
+    /// Initialize and start an offline AP staged in `Dormant` without holding
+    /// the pool lock across `init`.
+    pub(crate) fn start_offline(
+        &self,
+        id: usize,
+        is_offline: impl FnOnce(&S) -> bool,
+        init: impl FnOnce(&mut S, &C) -> Result<Worker<'static, ()>>,
+    ) -> Result<()> {
+        self.ensure_spawned(id)?;
+        self.start_offline_spawned(id, is_offline, init)
+    }
+}
+
+#[cfg_attr(
+    not(any(all(test, loom), all(hvf, target_arch = "aarch64"))),
+    allow(dead_code)
+)]
+impl<S, C, T, L> ApPoolHandle<S, C, T, L>
+where
+    S: Send + 'static,
+    C: Send + 'static,
+    T: Send + 'static,
+    L: 'static,
+{
+    /// Initialize and start an offline AP whose resident owner thread was eagerly spawned.
+    pub(crate) fn start_offline_eager(
+        &self,
+        id: usize,
+        is_offline: impl FnOnce(&S) -> bool,
+        init: impl FnOnce(&mut S, &C) -> Result<Worker<'static, ()>>,
+    ) -> Result<()> {
+        if self.entry(id)?.1.thread.lock().is_none() {
+            return Err(new_error!("AP {id} owner thread is not spawned"));
+        }
+        self.start_offline_spawned(id, is_offline, init)
+    }
+}
+
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+impl<S, C, T> ApPool<S, C, T, ()>
 where
     S: Send + 'static,
     C: Send + 'static,
@@ -1360,18 +1435,130 @@ where
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
-            inner: std::sync::Arc::new(ApPoolInner { entries, runner }),
-        }
-    }
-
-    pub(crate) fn handle(&self) -> ApPoolHandle<S, C, T> {
-        ApPoolHandle {
-            inner: self.inner.clone(),
+            inner: std::sync::Arc::new(ApPoolInner {
+                entries,
+                runner: ApRunner::Stateless(runner),
+            }),
         }
     }
 
     pub(crate) fn ensure_spawned(&self, id: usize) -> Result<()> {
         self.handle().ensure_spawned(id)
+    }
+
+    /// Stage and immediately wake an active AP on its resident worker thread.
+    pub(crate) fn stage_running(
+        &self,
+        id: usize,
+        slot: S,
+        ctx: C,
+        worker: Worker<'static, ()>,
+    ) -> Result<()> {
+        let handle = self.handle();
+        handle.ensure_spawned(id)?;
+        self.stage_running_spawned(id, slot, ctx, worker)
+    }
+}
+
+#[cfg_attr(
+    not(any(all(test, loom), all(hvf, target_arch = "aarch64"))),
+    allow(dead_code)
+)]
+impl<S, C, T, L> ApPool<S, C, T, L>
+where
+    S: Send + 'static,
+    C: Send + 'static,
+    T: Send + 'static,
+    L: 'static,
+{
+    /// Eagerly spawn all `ap_count` resident AP owner threads, initializing
+    /// thread-bound state `L` on each owning thread before returning.
+    pub(crate) fn new_eager_local<R: Send + 'static>(
+        ap_count: usize,
+        init: impl Fn(u8) -> Result<(L, R)> + Send + Sync + 'static,
+        runner: fn(u8, &mut L, &mut S, C, Worker<'static, ()>) -> Result<T>,
+    ) -> Result<(Self, Vec<R>)> {
+        let init = std::sync::Arc::new(init);
+        let entries = (0..ap_count)
+            .map(|_| ApWorkerEntry {
+                state: Mutex::new(ApWorkerState::Idle),
+                cv: Condvar::new(),
+                thread: Mutex::new(None),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let pool = Self {
+            inner: std::sync::Arc::new(ApPoolInner {
+                entries,
+                runner: ApRunner::Local(runner),
+            }),
+        };
+        let mut out = Vec::with_capacity(ap_count);
+        for idx in 0..ap_count {
+            let id = idx + 1;
+            let ap_id = id as u8;
+            let inner = pool.inner.clone();
+            let init = init.clone();
+            let ready = std::sync::Arc::new((Mutex::new(None::<Result<R>>), Condvar::new()));
+            let ready_worker = ready.clone();
+            let handle =
+                sync::spawn_worker(&format!("hl-hvf-ap-{id}"), move || match init(ap_id) {
+                    Ok((local, meta)) => {
+                        *ready_worker.0.lock() = Some(Ok(meta));
+                        ready_worker.1.notify_all();
+                        ap_worker_loop(inner, idx, ap_id, local);
+                    }
+                    Err(e) => {
+                        *ready_worker.0.lock() = Some(Err(e));
+                        ready_worker.1.notify_all();
+                    }
+                })?;
+            *pool.inner.entries[idx].thread.lock() = Some(handle);
+            let mut guard = ready.0.lock();
+            ready.1.wait_while(&mut guard, |res| res.is_none());
+            let meta = guard
+                .take()
+                .ok_or_else(|| new_error!("AP {id} owner thread exited during startup"))??;
+            out.push(meta);
+        }
+        Ok((pool, out))
+    }
+
+    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) fn stage_running_eager(
+        &self,
+        id: usize,
+        slot: S,
+        ctx: C,
+        worker: Worker<'static, ()>,
+    ) -> Result<()> {
+        let handle = self.handle();
+        if handle.entry(id)?.1.thread.lock().is_none() {
+            return Err(new_error!("AP {id} owner thread is not spawned"));
+        }
+        self.stage_running_spawned(id, slot, ctx, worker)
+    }
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(kvm, target_arch = "x86_64"),
+        all(hvf, target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+impl<S, C, T, L> ApPool<S, C, T, L>
+where
+    S: Send + 'static,
+    C: Send + 'static,
+    T: Send + 'static,
+    L: 'static,
+{
+    pub(crate) fn handle(&self) -> ApPoolHandle<S, C, T, L> {
+        ApPoolHandle {
+            inner: self.inner.clone(),
+        }
     }
 
     /// Stage an offline or dormant-parked AP without waking its resident thread.
@@ -1389,8 +1576,7 @@ where
         Ok(())
     }
 
-    /// Stage and immediately wake an active AP on its resident worker thread.
-    pub(crate) fn stage_running(
+    fn stage_running_spawned(
         &self,
         id: usize,
         slot: S,
@@ -1398,7 +1584,6 @@ where
         worker: Worker<'static, ()>,
     ) -> Result<()> {
         let handle = self.handle();
-        handle.ensure_spawned(id)?;
         let (_, entry) = handle.entry(id)?;
         let mut state = entry.state.lock();
         if !matches!(*state, ApWorkerState::Idle) {
@@ -1447,11 +1632,12 @@ where
     }
 }
 
-impl<S, C, T> Drop for ApPool<S, C, T>
+impl<S, C, T, L> Drop for ApPool<S, C, T, L>
 where
     S: Send + 'static,
     C: Send + 'static,
     T: Send + 'static,
+    L: 'static,
 {
     fn drop(&mut self) {
         for entry in &self.inner.entries {
@@ -1467,11 +1653,16 @@ where
     }
 }
 
-fn ap_worker_loop<S, C, T>(inner: std::sync::Arc<ApPoolInner<S, C, T>>, idx: usize, ap_id: u8)
-where
+fn ap_worker_loop<S, C, T, L>(
+    inner: std::sync::Arc<ApPoolInner<S, C, T, L>>,
+    idx: usize,
+    ap_id: u8,
+    mut local: L,
+) where
     S: Send + 'static,
     C: Send + 'static,
     T: Send + 'static,
+    L: 'static,
 {
     let entry = &inner.entries[idx];
     loop {
@@ -1490,15 +1681,20 @@ where
             ctx,
             worker,
         } = job;
+        let run_once =
+            |local: &mut L, slot: &mut S, ctx: C, worker: Worker<'static, ()>| match inner.runner {
+                ApRunner::Stateless(f) => f(ap_id, slot, ctx, worker),
+                ApRunner::Local(f) => f(ap_id, local, slot, ctx, worker),
+            };
         #[cfg(not(loom))]
         let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (inner.runner)(ap_id, &mut slot, ctx, worker)
+            run_once(&mut local, &mut slot, ctx, worker)
         })) {
             Ok(res) => ApRunOutcome::Completed(res),
             Err(payload) => ApRunOutcome::Panicked(payload),
         };
         #[cfg(loom)]
-        let outcome = ApRunOutcome::Completed((inner.runner)(ap_id, &mut slot, ctx, worker));
+        let outcome = ApRunOutcome::Completed(run_once(&mut local, &mut slot, ctx, worker));
 
         let mut state = entry.state.lock();
         let shutting_down = matches!(*state, ApWorkerState::Shutdown);
@@ -1876,6 +2072,213 @@ impl crate::hypervisor::InterruptHandleInternal for SmpInterrupt {
 impl crate::hypervisor::InterruptHandle for SmpInterrupt {
     fn dropped(&self) -> bool {
         matches!(*self.slot.lock(), InterruptSlot::Dropped)
+    }
+}
+
+const IPI_REFILL_INTERVAL: Duration = Duration::from_micros(2);
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const IPI_BURST_CAPACITY: u64 = 256;
+const IPI_BURST_TOLERANCE: Duration = Duration::from_micros(2 * (IPI_BURST_CAPACITY - 1));
+
+/// Per-target GCRA token bucket (`256`-IPI burst at `0 ns` delay, `500,000 IPIs/s` sustained).
+#[cfg_attr(
+    not(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct IpiPacer {
+    tat: Option<Instant>,
+}
+
+impl IpiPacer {
+    #[cfg_attr(
+        not(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn reset(&mut self) {
+        self.tat = None;
+    }
+
+    #[cfg_attr(
+        not(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn acquire(&mut self, now: Instant, deadline: Instant) -> Result<Option<Instant>> {
+        let base = self.tat.map_or(now, |tat| tat.max(now));
+        let due = base.checked_sub(IPI_BURST_TOLERANCE).unwrap_or(now);
+        if due >= deadline {
+            return Err(new_error!("SMP IPI deadline expired"));
+        }
+        self.tat = Some(
+            base.checked_add(IPI_REFILL_INTERVAL)
+                .ok_or_else(|| new_error!("SMP IPI pacer timestamp overflows"))?,
+        );
+        Ok((due > now).then_some(due))
+    }
+}
+
+struct ArmedEpoch {
+    seq: u64,
+    deadline: Instant,
+    timed_out: bool,
+    epoch: std::sync::Weak<Epoch>,
+    kicks: std::sync::Weak<dyn EpochKicker>,
+}
+
+struct WatchdogState {
+    next_seq: u64,
+    armed: Option<ArmedEpoch>,
+    sleeping_until: Option<Instant>,
+    shutdown: bool,
+}
+
+struct WatchdogShared {
+    state: parking_lot::Mutex<WatchdogState>,
+    cv: parking_lot::Condvar,
+}
+
+/// Persistent deadline watchdog thread shared across all epochs of an SMP machine.
+#[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+pub(crate) struct DeadlineWatchdog {
+    shared: std::sync::Arc<WatchdogShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+pub(crate) struct WatchdogArmGuard {
+    shared: std::sync::Arc<WatchdogShared>,
+    seq: u64,
+    disarmed: bool,
+}
+
+impl WatchdogArmGuard {
+    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) fn disarm(&mut self) -> bool {
+        if self.disarmed {
+            return false;
+        }
+        self.disarmed = true;
+        let mut state = self.shared.state.lock();
+        if state.armed.as_ref().is_some_and(|a| a.seq == self.seq) {
+            return state.armed.take().is_some_and(|a| a.timed_out);
+        }
+        false
+    }
+}
+
+impl Drop for WatchdogArmGuard {
+    fn drop(&mut self) {
+        let _ = self.disarm();
+    }
+}
+
+#[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+impl DeadlineWatchdog {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: std::sync::Arc::new(WatchdogShared {
+                state: parking_lot::Mutex::new(WatchdogState {
+                    next_seq: 0,
+                    armed: None,
+                    sleeping_until: None,
+                    shutdown: false,
+                }),
+                cv: parking_lot::Condvar::new(),
+            }),
+            thread: None,
+        }
+    }
+
+    pub(crate) fn arm(
+        &mut self,
+        deadline: Instant,
+        epoch: &std::sync::Arc<Epoch>,
+        kicks: std::sync::Weak<dyn EpochKicker>,
+    ) -> Result<WatchdogArmGuard> {
+        if self.thread.is_none() {
+            let shared = self.shared.clone();
+            let handle = std::thread::Builder::new()
+                .name("hl-smp-wd".into())
+                .spawn(move || watchdog_loop(shared))
+                .map_err(|e| new_error!("spawn SMP deadline watchdog: {e}"))?;
+            self.thread = Some(handle);
+        }
+        let seq = {
+            let mut state = self.shared.state.lock();
+            state.next_seq = state.next_seq.wrapping_add(1);
+            let seq = state.next_seq;
+            state.armed = Some(ArmedEpoch {
+                seq,
+                deadline,
+                timed_out: false,
+                epoch: std::sync::Arc::downgrade(epoch),
+                kicks,
+            });
+            if state
+                .sleeping_until
+                .is_none_or(|wake_at| deadline < wake_at)
+            {
+                self.shared.cv.notify_one();
+            }
+            seq
+        };
+        Ok(WatchdogArmGuard {
+            shared: self.shared.clone(),
+            seq,
+            disarmed: false,
+        })
+    }
+}
+
+impl Drop for DeadlineWatchdog {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.state.lock();
+            state.armed = None;
+            state.shutdown = true;
+            self.shared.cv.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn watchdog_loop(shared: std::sync::Arc<WatchdogShared>) {
+    let mut state = shared.state.lock();
+    loop {
+        if state.shutdown {
+            return;
+        }
+        match &mut state.armed {
+            None => {
+                state.sleeping_until = None;
+                shared.cv.wait(&mut state);
+            }
+            Some(armed) if armed.timed_out => {
+                state.sleeping_until = None;
+                shared.cv.wait(&mut state);
+            }
+            Some(armed) => {
+                let deadline = armed.deadline;
+                if Instant::now() < deadline {
+                    state.sleeping_until = Some(deadline);
+                    let _ = shared.cv.wait_until(&mut state, deadline);
+                    state.sleeping_until = None;
+                    continue;
+                }
+                let epoch = armed.epoch.clone();
+                let kicks = armed.kicks.clone();
+                armed.timed_out = true;
+                state.sleeping_until = None;
+                drop(state);
+                if let (Some(epoch), Some(kicks)) = (epoch.upgrade(), kicks.upgrade()) {
+                    let _ = epoch.cancel_runs(Instant::now() + Duration::from_secs(2), |mask| {
+                        kicks.send_kick(mask)
+                    });
+                }
+                state = shared.state.lock();
+            }
+        }
     }
 }
 
@@ -3946,6 +4349,126 @@ mod loom_tests {
             t_ap.join().unwrap();
             assert_eq!(fence_count.load(Ordering::Acquire), 1);
             assert_eq!(epoch.verify_all_stopped().unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn eager_local_ap_pool_start_and_dormant_wake_interleavings() {
+        struct NotSendLocal {
+            id: u8,
+            runs: usize,
+            _not_send: std::marker::PhantomData<*mut ()>,
+        }
+
+        struct LocalSlot {
+            online: bool,
+            observed_local_runs: usize,
+        }
+
+        fn local_runner(
+            ap_id: u8,
+            local: &mut NotSendLocal,
+            slot: &mut LocalSlot,
+            epoch: Arc<Epoch>,
+            worker: Worker<'static, ()>,
+        ) -> Result<()> {
+            let abort = epoch.arm_abort_guard();
+            assert_eq!(local.id, ap_id);
+            local.runs += 1;
+            slot.observed_local_runs = local.runs;
+            let mut worker = worker.with_lease(());
+            let _ = worker.cycle(|| (), |(), _| ());
+            while worker.wait_parked(None)? != ParkExit::Closed {}
+            worker.settle_effects(|| {})?.mark_stopped()?;
+            abort.disarm();
+            Ok(())
+        }
+
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let host = ExclusiveSharedMemory::new(page_size::get())
+                .unwrap()
+                .build()
+                .0;
+            let (pool, metas) = ApPool::new_eager_local(
+                1,
+                |ap_id| {
+                    Ok((
+                        NotSendLocal {
+                            id: ap_id,
+                            runs: 0,
+                            _not_send: std::marker::PhantomData,
+                        },
+                        u64::from(ap_id) + 100,
+                    ))
+                },
+                local_runner,
+            )
+            .unwrap();
+            assert_eq!(metas, vec![101]);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            // Epoch 1: stage offline AP 1 dormant, start via `start_offline_eager`, finish cleanly.
+            let e1 = Arc::new(Epoch::new(2, &host).unwrap());
+            let bsp1 = e1.admit(0, ()).unwrap();
+            pool.stage_dormant(
+                1,
+                LocalSlot {
+                    online: false,
+                    observed_local_runs: 0,
+                },
+                e1.clone(),
+            )
+            .unwrap();
+            pool.handle()
+                .start_offline_eager(
+                    1,
+                    |s| !s.online,
+                    |s, ep| {
+                        s.online = true;
+                        ep.admit_arc(1, ())
+                    },
+                )
+                .unwrap();
+            e1.finish_runs(deadline, |_| Ok(())).unwrap();
+            bsp1.settle_effects(|| {}).unwrap().mark_stopped().unwrap();
+
+            let mut slot = None;
+            pool.reclaim_all(|id, reclaimed, outcome| {
+                assert_eq!(id, 1);
+                if let Some(ApRunOutcome::Completed(res)) = outcome {
+                    res.unwrap();
+                }
+                slot = Some(reclaimed);
+            });
+            let s = slot.take().unwrap();
+            assert!(s.online);
+            assert_eq!(s.observed_local_runs, 1);
+            assert_eq!(e1.verify_all_stopped().unwrap(), 0);
+
+            // Epoch 2: stage online AP 1 dormant, wake mid-epoch, verify same `!Send` local state persists.
+            let e2 = Arc::new(Epoch::new(2, &host).unwrap());
+            let bsp2 = e2.admit(0, ()).unwrap();
+            e2.register_dormant(1).unwrap();
+            pool.stage_dormant(1, s, e2.clone()).unwrap();
+            if let IpiPrep::Send { pre_gen } = e2.prepare_ipi(1, 33).unwrap()
+                && let Some(w1) = e2.wake_or_activate(1, Some((33, pre_gen))).unwrap()
+            {
+                pool.handle().activate_dormant(1, w1);
+            }
+            e2.finish_runs(deadline, |_| Ok(())).unwrap();
+            bsp2.settle_effects(|| {}).unwrap().mark_stopped().unwrap();
+
+            pool.reclaim_all(|_, reclaimed, outcome| {
+                if let Some(ApRunOutcome::Completed(res)) = outcome {
+                    res.unwrap();
+                }
+                slot = Some(reclaimed);
+            });
+            assert_eq!(slot.unwrap().observed_local_runs, 2);
+            let _ = e2.verify_all_stopped().unwrap();
         });
     }
 }

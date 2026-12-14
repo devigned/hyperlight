@@ -117,24 +117,26 @@ pub(crate) struct SingleCpu {
     vm: HyperlightVm,
 }
 
+#[cfg(all(kvm, target_arch = "x86_64"))]
+type SmpSandboxBackend = crate::hypervisor::virtual_machine::kvm::SmpSandbox;
+#[cfg(all(hvf, target_arch = "aarch64"))]
+type SmpSandboxBackend = crate::hypervisor::virtual_machine::hvf::smp::SmpSandbox;
+
 #[allow(
     clippy::large_enum_variant,
     reason = "Keep the single-vCPU VM and memory manager inline"
 )]
 enum Backend {
     Single(SingleCpu),
-    #[cfg(all(kvm, target_arch = "x86_64"))]
-    Smp(
-        Box<crate::hypervisor::virtual_machine::kvm::SmpSandbox>,
-        std::time::Duration,
-    ),
+    #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+    Smp(Box<SmpSandboxBackend>, std::time::Duration),
 }
 
 impl Backend {
     fn check_snapshot_support(&self) -> Result<()> {
         match self {
             Self::Single(_) => Ok(()),
-            #[cfg(all(kvm, target_arch = "x86_64"))]
+            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
             Self::Smp(..) => Err(HyperlightError::UnsupportedSmpOperation),
         }
     }
@@ -142,7 +144,7 @@ impl Backend {
     fn single(&self) -> Result<&SingleCpu> {
         match self {
             Self::Single(cpu) => Ok(cpu),
-            #[cfg(all(kvm, target_arch = "x86_64"))]
+            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
             Self::Smp(..) => Err(HyperlightError::UnsupportedSmpOperation),
         }
     }
@@ -150,7 +152,7 @@ impl Backend {
     fn single_mut(&mut self) -> Result<&mut SingleCpu> {
         match self {
             Self::Single(cpu) => Ok(cpu),
-            #[cfg(all(kvm, target_arch = "x86_64"))]
+            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
             Self::Smp(..) => Err(HyperlightError::UnsupportedSmpOperation),
         }
     }
@@ -347,10 +349,21 @@ impl Sandbox {
         })
     }
 
-    #[cfg(all(kvm, target_arch = "x86_64"))]
+    /// Return cumulative host call, VM exit, and IPI counters for a macOS HVF SMP sandbox.
+    pub fn hvf_smp_exit_stats(&self) -> Result<super::snapshot::KvmSmpExitStats> {
+        #[cfg(all(hvf, target_arch = "aarch64"))]
+        if let Backend::Smp(cpu, _) = &self.backend {
+            return Ok(cpu.exit_stats());
+        }
+        Err(HyperlightError::NotSupported {
+            reason: "HVF SMP exit counters require an aarch64 macOS HVF SMP sandbox",
+        })
+    }
+
+    #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
     #[allow(deprecated)]
     pub(crate) fn from_smp(
-        cpu: crate::hypervisor::virtual_machine::kvm::SmpSandbox,
+        cpu: SmpSandboxBackend,
         config: super::SandboxConfiguration,
         timeout: std::time::Duration,
     ) -> Self {
@@ -1139,7 +1152,7 @@ impl Sandbox {
         let old = std::mem::replace(self, recreated);
         match old.backend {
             Backend::Single(cpu) => self.backend.single_mut()?.vm.adopt_interrupt_handle(cpu.vm),
-            #[cfg(all(kvm, target_arch = "x86_64"))]
+            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
             Backend::Smp(..) => unreachable!("checked above"),
         }
         Ok(())
@@ -1504,7 +1517,7 @@ impl Sandbox {
         return_types: &[ValueType],
     ) -> Result<Values> {
         self.check_ready()?;
-        #[cfg(all(kvm, target_arch = "x86_64"))]
+        #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
         if let Backend::Smp(cpu, timeout) = &mut self.backend {
             let deadline = std::time::Instant::now()
                 .checked_add(*timeout)
@@ -1663,7 +1676,7 @@ impl Sandbox {
     pub fn interrupt_handle(&self) -> Arc<dyn InterruptHandle> {
         match &self.backend {
             Backend::Single(cpu) => cpu.vm.interrupt_handle(),
-            #[cfg(all(kvm, target_arch = "x86_64"))]
+            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
             Backend::Smp(cpu, _) => cpu.interrupt_handle(),
         }
     }

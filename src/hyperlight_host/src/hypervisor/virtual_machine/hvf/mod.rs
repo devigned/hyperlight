@@ -65,7 +65,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use hyperlight_common::outb::VmAction;
-use parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard};
+use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::{
     CreateVmError, HvfSyncError, HypervisorError, MapMemoryError, MemorySpaceInstallError,
@@ -77,6 +77,11 @@ use crate::hypervisor::regs::{
 };
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
 use crate::mem::shared_mem::{ReadonlySharedMemory, SharedMemoryError};
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod smp;
+#[cfg(target_arch = "aarch64")]
+pub use smp::SealedHvfSmpInitrd;
 
 #[allow(
     clippy::all,
@@ -161,10 +166,62 @@ static MAX_CPUS: LazyLock<u64> = LazyLock::new(|| {
 static CPUS_CREATED: Mutex<u64> = Mutex::new(0);
 static CPUS_NOTIFIER: Condvar = Condvar::new();
 
-struct HvfCpu {
-    id: bindings::hv_vcpu_t,
-    exit: *mut bindings::hv_vcpu_exit_t,
+#[derive(Debug)]
+pub(super) struct CpuReservation {
+    count: u64,
+    prev_created: u64,
+}
+
+impl CpuReservation {
+    fn should_keep_single(&self) -> bool {
+        self.prev_created < (*MAX_CPUS).saturating_sub(1)
+    }
+}
+
+impl Drop for CpuReservation {
+    fn drop(&mut self) {
+        if self.count != 0 {
+            let mut nr = CPUS_CREATED.lock();
+            *nr = nr.saturating_sub(self.count);
+            drop(nr);
+            CPUS_NOTIFIER.notify_all();
+        }
+    }
+}
+
+/// Reserve `count` HVF vCPU slots all-or-none from [`MAX_CPUS`].
+pub(super) fn reserve_cpus(
+    count: u64,
+    timeout: Duration,
+) -> Result<CpuReservation, VcpuCreateError> {
+    let max = *MAX_CPUS;
+    if count == 0 || count > max {
+        return Err(TimeoutableError::Error(HypervisorError::HvfError(
+            bindings::hv_return_t(bindings::mach_error_t(bindings::kern_return_t(
+                bindings::HV_NO_RESOURCES,
+            ))),
+        )));
+    }
+    let mut nr = CPUS_CREATED.lock();
+    if CPUS_NOTIFIER
+        .wait_while_for(&mut nr, |nr| nr.saturating_add(count) > max, timeout)
+        .timed_out()
+    {
+        return Err(TimeoutableError::Timeout);
+    }
+    let prev_created = *nr;
+    *nr += count;
+    Ok(CpuReservation {
+        count,
+        prev_created,
+    })
+}
+
+pub(super) struct HvfCpu {
+    pub(super) id: bindings::hv_vcpu_t,
+    pub(super) exit: *mut bindings::hv_vcpu_exit_t,
     current_loaded: Option<EpochStamped<SandboxId>>,
+    reservation: Option<CpuReservation>,
 
     // reset_vcpu() needs to destroy the current vcpu before it can
     // create the new one, but when it creates the new one and assigns
@@ -175,7 +232,7 @@ struct HvfCpu {
 }
 
 #[derive(Debug)]
-enum TimeoutableError<E> {
+pub(super) enum TimeoutableError<E> {
     Error(E),
     Timeout,
 }
@@ -193,14 +250,13 @@ impl<T, E1, E2: From<E1>> IntoTimeoutableError<T, E2> for Result<T, E1> {
     }
 }
 
-type VcpuCreateError = TimeoutableError<HypervisorError>;
+pub(super) type VcpuCreateError = TimeoutableError<HypervisorError>;
 
 impl HvfCpu {
     /// Do just the core FFI operations to create a new vcpu, without
-    /// checking or modifying [`CPUS_CREATED`]. Used in [`reset_vcpu`]
-    /// below, where the current thread's vcpu has already been
-    /// accounted for.
-    fn new_unconditional() -> Result<Self, HypervisorError> {
+    /// checking or modifying [`CPUS_CREATED`]. Used when slots have
+    /// already been reserved via [`reserve_cpus`] or in [`reset_vcpu`].
+    pub(super) fn new_unconditional() -> Result<Self, HypervisorError> {
         use core::mem::MaybeUninit;
         let mut vcpu: MaybeUninit<bindings::hv_vcpu_t> = MaybeUninit::zeroed();
         let mut exit: *mut bindings::hv_vcpu_exit_t = core::ptr::null_mut();
@@ -211,10 +267,12 @@ impl HvfCpu {
             ret
         }
         .is_success()?;
+        let id = unsafe { vcpu.assume_init() };
         Ok(Self {
-            id: unsafe { vcpu.assume_init() },
+            id,
             exit,
             current_loaded: None,
+            reservation: None,
             destroyed_in_reset_vcpu: false,
         })
     }
@@ -223,50 +281,32 @@ impl HvfCpu {
     /// Returns the cpu and a boolean indicating whether it's wise to
     /// keep this cpu around for a nontrivial amount of time.
     fn new() -> Result<(Self, bool), VcpuCreateError> {
-        let mut nr = CPUS_CREATED.lock();
-        let max = *MAX_CPUS;
-        if CPUS_NOTIFIER
-            .wait_while_for(&mut nr, |nr| *nr >= max, Duration::from_millis(10))
-            .timed_out()
-        {
-            return Err(TimeoutableError::Timeout);
-        }
-        let prev_nr = *nr;
-
-        // This doesn't really need to be serialised, and most of it
-        // could be moved outside of the lock if that becomes a
-        // performance problem. It's inside for now to avoid having to
-        // acquire the lock a second time to decrement the count if it
-        // fails.
-        let cpu = Self::new_unconditional()?;
-
-        *nr += 1;
-        drop(nr);
-
-        // This could be a lot smarter, but at least try to make sure
-        // that there is always at least 1 vcpu available.
-        let should_keep = prev_nr < max - 1;
+        let reservation = reserve_cpus(1, Duration::from_millis(10))?;
+        let should_keep = reservation.should_keep_single();
+        let mut cpu = Self::new_unconditional()?;
+        cpu.reservation = Some(reservation);
         Ok((cpu, should_keep))
     }
 
     fn reset_vcpu(&mut self) -> Result<(), HypervisorError> {
-        // TODO: figure out if there is a more efficient way to clear
-        // all the state
+        let reservation = self.reservation.take();
         if !self.destroyed_in_reset_vcpu {
             unsafe { bindings::hv_vcpu_destroy(self.id) }.is_success()?;
             self.destroyed_in_reset_vcpu = true;
         }
-        *self = HvfCpu::new_unconditional()?;
+        let mut fresh = HvfCpu::new_unconditional()?;
+        fresh.reservation = reservation;
+        *self = fresh;
         Ok(())
     }
 
-    fn hv_vcpu_get_reg(&self, reg: bindings::hv_reg_t) -> Result<u64, HypervisorError> {
+    pub(super) fn hv_vcpu_get_reg(&self, reg: bindings::hv_reg_t) -> Result<u64, HypervisorError> {
         let mut value: u64 = 0;
         unsafe { bindings::hv_vcpu_get_reg(self.id, reg, &raw mut value) }.is_success()?;
         Ok(value)
     }
 
-    fn hv_vcpu_set_reg(
+    pub(super) fn hv_vcpu_set_reg(
         &mut self,
         reg: bindings::hv_reg_t,
         value: u64,
@@ -298,13 +338,16 @@ impl HvfCpu {
         .is_success()
     }
 
-    fn hv_vcpu_get_sys_reg(&self, reg: bindings::hv_sys_reg_t) -> Result<u64, HypervisorError> {
+    pub(super) fn hv_vcpu_get_sys_reg(
+        &self,
+        reg: bindings::hv_sys_reg_t,
+    ) -> Result<u64, HypervisorError> {
         let mut value: u64 = 0;
         unsafe { bindings::hv_vcpu_get_sys_reg(self.id, reg, &raw mut value) }.is_success()?;
         Ok(value)
     }
 
-    fn hv_vcpu_set_sys_reg(
+    pub(super) fn hv_vcpu_set_sys_reg(
         &mut self,
         reg: bindings::hv_sys_reg_t,
         value: u64,
@@ -312,7 +355,7 @@ impl HvfCpu {
         unsafe { bindings::hv_vcpu_set_sys_reg(self.id, reg, value) }.is_success()
     }
 
-    fn set_vcpu_regs(&mut self, regs: &CommonRegisters) -> Result<(), HypervisorError> {
+    pub(super) fn set_vcpu_regs(&mut self, regs: &CommonRegisters) -> Result<(), HypervisorError> {
         use bindings::{hv_reg_t, hv_sys_reg_t};
         self.hv_vcpu_set_reg(hv_reg_t::HV_REG_X0, regs.x[0])?;
         self.hv_vcpu_set_reg(hv_reg_t::HV_REG_X1, regs.x[1])?;
@@ -356,7 +399,7 @@ impl HvfCpu {
         Ok(())
     }
 
-    fn get_vcpu_regs(&self) -> Result<CommonRegisters, HypervisorError> {
+    pub(super) fn get_vcpu_regs(&self) -> Result<CommonRegisters, HypervisorError> {
         use bindings::{hv_reg_t, hv_sys_reg_t};
         let pstate = self.hv_vcpu_get_reg(hv_reg_t::HV_REG_CPSR)?;
         Ok(CommonRegisters {
@@ -484,7 +527,10 @@ impl HvfCpu {
         })
     }
 
-    fn set_vcpu_sregs(&mut self, regs: &CommonSpecialRegisters) -> Result<(), HypervisorError> {
+    pub(super) fn set_vcpu_sregs(
+        &mut self,
+        regs: &CommonSpecialRegisters,
+    ) -> Result<(), HypervisorError> {
         use bindings::hv_sys_reg_t;
         self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_TTBR0_EL1, regs.ttbr0_el1)?;
         self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_TCR_EL1, regs.tcr_el1)?;
@@ -493,10 +539,16 @@ impl HvfCpu {
         self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_CPACR_EL1, regs.cpacr_el1)?;
         self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_VBAR_EL1, regs.vbar_el1)?;
         self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_SP_EL1, regs.sp_el1)?;
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_SP_EL0, regs.sp_el0)?;
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDR_EL0, regs.tpidr_el0)?;
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDR_EL1, regs.tpidr_el1)?;
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDRRO_EL0, regs.tpidrro_el0)?;
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_ELR_EL1, regs.elr_el1)?;
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_SPSR_EL1, regs.spsr_el1)?;
         Ok(())
     }
 
-    fn get_vcpu_sregs(&self) -> Result<CommonSpecialRegisters, HypervisorError> {
+    pub(super) fn get_vcpu_sregs(&self) -> Result<CommonSpecialRegisters, HypervisorError> {
         use bindings::hv_sys_reg_t;
         Ok(CommonSpecialRegisters {
             ttbr0_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TTBR0_EL1)?,
@@ -506,7 +558,24 @@ impl HvfCpu {
             cpacr_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_CPACR_EL1)?,
             vbar_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_VBAR_EL1)?,
             sp_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SP_EL1)?,
+            sp_el0: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SP_EL0)?,
+            tpidr_el0: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDR_EL0)?,
+            tpidr_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDR_EL1)?,
+            tpidrro_el0: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDRRO_EL0)?,
+            elr_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_ELR_EL1)?,
+            spsr_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SPSR_EL1)?,
         })
+    }
+
+    pub(super) fn set_pending_irq(&mut self, pending: bool) -> Result<(), HypervisorError> {
+        unsafe {
+            bindings::hv_vcpu_set_pending_interrupt(
+                self.id,
+                bindings::hv_interrupt_type_t_HV_INTERRUPT_TYPE_IRQ,
+                pending,
+            )
+        }
+        .is_success()
     }
 
     fn sync_state_from(
@@ -531,19 +600,25 @@ impl HvfCpu {
                 }
             }
         };
-        if regs_dirty {
-            self.set_vcpu_regs(&regs.value)
-                .map_err(RegisterError::SetRegs)?;
+        // Apply banked special registers (`SP_EL0`, `SP_EL1`) first so `set_vcpu_regs`
+        // updates the active stack pointer selected by `PSTATE.SPSel` without shadowing
+        // or clobbering the inactive banked stack pointer.
+        if sregs_dirty {
+            self.set_vcpu_sregs(&sregs.value)
+                .map_err(RegisterError::SetSregs)?;
         }
         if fpregs_dirty {
             self.set_vcpu_fpregs(&fpregs.value)
                 .map_err(RegisterError::SetFpu)?;
         }
-        if sregs_dirty {
-            self.set_vcpu_sregs(&sregs.value)
-                .map_err(RegisterError::SetSregs)?;
+        if regs_dirty {
+            self.set_vcpu_regs(&regs.value)
+                .map_err(RegisterError::SetRegs)?;
         }
-        let sync_epoch = core::cmp::max(sandbox_id.epoch, core::cmp::max(regs.epoch, sregs.epoch));
+        let sync_epoch = core::cmp::max(
+            sandbox_id.epoch,
+            core::cmp::max(regs.epoch, core::cmp::max(fpregs.epoch, sregs.epoch)),
+        );
         self.current_loaded = Some(EpochStamped {
             value: sandbox_id.value,
             epoch: sync_epoch,
@@ -601,14 +676,14 @@ impl HvfCpu {
         Ok(())
     }
 
-    fn advance_pc(&mut self) -> Result<(), HypervisorError> {
+    pub(super) fn advance_pc(&mut self) -> Result<(), HypervisorError> {
         use bindings::hv_reg_t;
         let old_pc = self.hv_vcpu_get_reg(hv_reg_t::HV_REG_PC)?;
         self.hv_vcpu_set_reg(hv_reg_t::HV_REG_PC, old_pc + 4)?;
         Ok(())
     }
 
-    fn run(&mut self) -> Result<VmExit, HypervisorError> {
+    pub(super) fn run(&mut self) -> Result<VmExit, HypervisorError> {
         let ret = unsafe { bindings::hv_vcpu_run(self.id) };
         if let Some(EpochStamped { ref mut epoch, .. }) = self.current_loaded {
             *epoch += 1;
@@ -621,6 +696,17 @@ impl HvfCpu {
             hv_exit_reason_t::HV_EXIT_REASON_CANCELED => VmExit::Cancelled(),
             hv_exit_reason_t::HV_EXIT_REASON_EXCEPTION => {
                 let esr = exit.exception.syndrome.0;
+                // Paravirtualized IRQ EOI (`hvc #0x484d`, 'HM'): exiting to EL2 clears
+                // HVF's virtual IRQ line (`HCR_EL2.VI`), and `HVC` already advanced `PC`.
+                if esr == 0x5a00_484d {
+                    return Ok(VmExit::Retry());
+                }
+                // Trapped WFI / WFE (`ESR_EL2.EC == 0b000001`): advance past the instruction
+                // and return `Retry` so the owner thread can yield or re-enter with pending IRQ.
+                if (esr >> 26) == 0b00_0001 {
+                    self.advance_pc()?;
+                    return Ok(VmExit::Retry());
+                }
                 let ipa = exit.exception.physical_address.0;
 
                 use hyperlight_common::arch::exn::{
@@ -657,7 +743,9 @@ impl HvfCpu {
                                     VmExit::Halt()
                                 } else {
                                     let data = if srt < 31 {
-                                        self.get_vcpu_regs()?.x[srt as usize]
+                                        self.hv_vcpu_get_reg(bindings::hv_reg_t(
+                                            bindings::hv_reg_t::HV_REG_X0.0 + u32::from(srt),
+                                        ))?
                                     } else {
                                         0
                                     };
@@ -684,12 +772,10 @@ impl HvfCpu {
 
 impl Drop for HvfCpu {
     fn drop(&mut self) {
-        unsafe {
-            if !self.destroyed_in_reset_vcpu {
+        if !self.destroyed_in_reset_vcpu {
+            unsafe {
                 bindings::hv_vcpu_destroy(self.id);
-                *CPUS_CREATED.lock() -= 1;
-                let _ = CPUS_NOTIFIER.notify_one();
-            };
+            }
         }
     }
 }
@@ -713,24 +799,27 @@ pub(crate) struct HvfVm {
 /// would probably provide the correct semantics, but is unstable :(
 static HV_VM_CREATED: Mutex<bool> = Mutex::new(false);
 
+pub(super) fn ensure_hv_vm_created() -> Result<(), CreateVmError> {
+    let mut created = HV_VM_CREATED.lock();
+    if !*created {
+        unsafe {
+            let cfg = bindings::hv_vm_config_create();
+            let ret = bindings::hv_vm_create(cfg);
+            bindings::os_release(cfg.0 as *mut core::ffi::c_void);
+            ret
+        }
+        .unless_success(CreateVmError::CreateVmFd)?;
+        *created = true;
+    }
+    Ok(())
+}
+
 impl HvfVm {
     pub(crate) fn new(
         interrupt_handle: Arc<dyn InterruptHandleImpl>,
     ) -> Result<Self, CreateVmError> {
         static NEXT_AVAILABLE_ID: AtomicU64 = AtomicU64::new(0);
-        // If the vm for this process has not yet been created, create it
-        let mut created = HV_VM_CREATED.lock();
-        if !*created {
-            unsafe {
-                let cfg = bindings::hv_vm_config_create();
-                let ret = bindings::hv_vm_create(cfg);
-                bindings::os_release(cfg.0 as *mut core::ffi::c_void);
-                ret
-            }
-            .unless_success(CreateVmError::CreateVmFd)?;
-            *created = true;
-        }
-        drop(created);
+        ensure_hv_vm_created()?;
         Ok(Self {
             id: EpochStamped {
                 value: SandboxId(NEXT_AVAILABLE_ID.fetch_add(1, Ordering::Relaxed)),
@@ -770,7 +859,7 @@ impl TlbiRegion {
         let mut bytes = vec![0; page_size::get()];
         bytes[0..20].copy_from_slice(&[
             0x9f, 0x3b, 0x03, 0xd5, // dsb ish
-            0x1f, 0x87, 0x08, 0xd5, // tlbi vmalle1
+            0x1f, 0x83, 0x08, 0xd5, // tlbi vmalle1is
             0x9f, 0x3b, 0x03, 0xd5, // dsb ish
             0xdf, 0x3f, 0x03, 0xd5, // isb sy
             0x82, 0x09, 0x09, 0xd4, // hvc #0x484c ('HL'), outside Apple's HVC #0 ABI
@@ -782,44 +871,17 @@ impl TlbiRegion {
 }
 impl From<&TlbiRegion> for MemoryRegion {
     fn from(t: &TlbiRegion) -> MemoryRegion {
-        t.insn_memory
-            .mapping_at(page_size::get() as u64, MemoryRegionType::Snapshot)
+        // IPA 0..BASE_ADDRESS (0..0x4000) is the reserved NULL guard range,
+        // disjoint from every guest code, initrd, scratch, and dynamic mapping.
+        t.insn_memory.mapping_at(0, MemoryRegionType::Snapshot)
     }
 }
 struct LoadedMemorySpace {
     space_id: Option<u64>,
     mappings: Vec<Option<MemoryRegion>>,
-    /// This needs to keep track of the last vcpu used, as well as the
-    /// space installed. Suppose that we have a flow like:
-    /// - vCPU 0 on CPU 0: Load memory space 0
-    /// - vCPU 1 on CPU 0: Load memory space 1
-    /// - vCPU 1 on CPU 1: Load memory space 0
-    /// - vCPU 0 on CPU 0: Load memory space 0
-    ///
-    /// then on the final operation we need a tlbi on vCPU 0, even
-    /// though the last-loaded-space matches, because the CPU TLB may
-    /// still contain incorrect values that it resolved from the wrong
-    /// memory space during an earlier and/or prefetching table walk.
-    ///
-    /// This means that we can only use the currently loaded space
-    /// without a tlb if we are running on a vcpu whose last
-    /// tlbi/creation operation was after the last change to the
-    /// loaded memory space.
-    ///
-    /// TODO[before push]: we should probably do the optimisation of
-    /// updating this to be a Vec and setting it when
-    /// creating/destroying vcpus.
-    valid_vcpu: Option<bindings::hv_vcpu_t>,
-    /// For the memory region with a TLBI in it used in tlbi_vmalle1
-    /// below, we really want the semantics of a global
-    /// [`OnceLock`]. Unfortunately, [`OnceLock::get_or_try_init`] is
-    /// not stable, so we can't use it, so we would have to use an
-    /// [`RwLock`] or [`Mutex`] instead.  However, the region is only
-    /// used from [`CURRENT_LOADED_MEMORY_SPACE`], which is also the
-    /// only [`LoadedMemorySpace`] object to exist, and which is
-    /// locked. So, we just carry it along inside the loaded memory
-    /// space singleton, even though it doesn't exactly conceptually
-    /// belong to it.
+    /// True once `tlbi vmalle1is` has broadcast Stage-1 TLB invalidation across
+    /// all inner-shareable cores since the last space switch or slot unmap.
+    tlb_synced: bool,
     tlbi_region: Option<TlbiRegion>,
 }
 impl LoadedMemorySpace {
@@ -827,7 +889,7 @@ impl LoadedMemorySpace {
         Self {
             space_id: None,
             mappings: Vec::new(),
-            valid_vcpu: None,
+            tlb_synced: false,
             tlbi_region: None,
         }
     }
@@ -859,8 +921,9 @@ impl LoadedMemorySpace {
         if self.mappings.len() <= slot {
             self.mappings.resize(slot + 1, None);
         }
-        if let Some(ref old_region) = self.mappings[slot] {
-            Self::do_unmap(old_region)?;
+        if let Some(old_region) = self.mappings[slot].take() {
+            self.tlb_synced = false;
+            Self::do_unmap(&old_region)?;
         }
         if let Some(ref new_region) = region {
             Self::do_map(new_region)?;
@@ -879,7 +942,6 @@ impl LoadedMemorySpace {
         &mut self,
         cpu: &mut HvfCpu,
     ) -> Result<(), TimeoutableError<MemorySpaceInstallError>> {
-        // Save some state that we will scribble over in a moment
         use bindings::{hv_reg_t, hv_sys_reg_t};
         let orig_pstate = cpu.hv_vcpu_get_reg(hv_reg_t::HV_REG_CPSR).itme()?;
         let orig_pc = cpu.hv_vcpu_get_reg(hv_reg_t::HV_REG_PC).itme()?;
@@ -888,34 +950,23 @@ impl LoadedMemorySpace {
             .itme()?;
 
         let rgn: MemoryRegion = self.get_tlbi_region().itme()?.into();
-        Self::do_map(&rgn).itme()?;
-        // Save the fact that we've done this mapping, in case
-        // we get interrupted
         let tlbi_pc = rgn.guest_region.start as u64;
-        self.mappings = vec![Some(rgn)];
+        Self::do_map(&rgn).itme()?;
 
         let ret: Result<
             Result<_, TimeoutableError<MemorySpaceInstallError>>,
             TimeoutableError<MemorySpaceInstallError>,
         > = (|| {
-            // Separate errors/cancellations in the tlbi process from
-            // errors in the state save/restore process
-            let ret = (|| {
-                // Make sure that interrupts are disabled and we're in EL1(t,
-                // but that part doesn't matter)
+            let run_ret = (|| {
                 cpu.hv_vcpu_set_reg(hv_reg_t::HV_REG_CPSR, 0b11 << 6 | 0b100)
                     .itme()?;
                 cpu.hv_vcpu_set_reg(hv_reg_t::HV_REG_PC, tlbi_pc).itme()?;
-                // Disable SCTLR_EL1.{M,C,I}
                 cpu.hv_vcpu_set_sys_reg(
                     hv_sys_reg_t::HV_SYS_REG_SCTLR_EL1,
                     crate::hypervisor::regs::SCTLR_EL1_RES1,
                 )
                 .itme()?;
 
-                // We don't use `HvfVcpu::run` because we don't need to update
-                // the vcpu epoch and we don't need its processing of
-                // Hyperlight vmexits---we use our own here.
                 unsafe { bindings::hv_vcpu_run(cpu.id) }
                     .is_success()
                     .itme()?;
@@ -924,91 +975,81 @@ impl LoadedMemorySpace {
                 use bindings::hv_exit_reason_t;
                 match exit.reason {
                     hv_exit_reason_t::HV_EXIT_REASON_EXCEPTION
-                        if exit.exception.syndrome.0 == 0x5a00484c => {} // hvc #0x484c is the success case
-                    hv_exit_reason_t::HV_EXIT_REASON_CANCELED => {
-                        return Err(TimeoutableError::Timeout);
+                        if exit.exception.syndrome.0 == 0x5a00484c =>
+                    {
+                        Ok(())
                     }
-                    _ => {
-                        return Err(TimeoutableError::Error(
-                            MemorySpaceInstallError::UnexpectedExit(exit),
-                        ));
-                    }
-                };
-
-                // The access/unwrap can't panic, since we just set it above.
-                Self::do_unmap(self.mappings[0].as_ref().unwrap()).itme()?;
-                self.mappings = Vec::new();
-                Ok(())
+                    hv_exit_reason_t::HV_EXIT_REASON_CANCELED => Err(TimeoutableError::Timeout),
+                    _ => Err(TimeoutableError::Error(
+                        MemorySpaceInstallError::UnexpectedExit(exit),
+                    )),
+                }
             })();
 
-            // Even if the actual tlbi failed or was cancelled,
-            // unconditionally try to restore the state that we saved
+            let unmap_ret = Self::do_unmap(&rgn).itme();
             cpu.hv_vcpu_set_reg(hv_reg_t::HV_REG_CPSR, orig_pstate)
                 .itme()?;
             cpu.hv_vcpu_set_reg(hv_reg_t::HV_REG_PC, orig_pc).itme()?;
             cpu.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_SCTLR_EL1, orig_sctlr_el1)
                 .itme()?;
-            Ok(ret)
+            unmap_ret?;
+            Ok(run_ret)
         })();
 
         if ret.is_err() {
-            // If there was a failure in state restoration, the vcpu
-            // isn't valid for this vm anymore
             cpu.current_loaded = None;
         }
         ret?
     }
-    fn valid_for_vcpu(&self, cpu: bindings::hv_vcpu_t) -> bool {
-        match self.valid_vcpu {
-            None => false,
-            Some(valid_cpu) => valid_cpu.0 == cpu.0,
-        }
-    }
-    #[allow(clippy::collapsible_if, clippy::manual_flatten)]
     fn sync_space(
         &mut self,
         space: &MemorySpace,
         cpu: &mut HvfCpu,
     ) -> Result<(), TimeoutableError<MemorySpaceInstallError>> {
-        if self.space_id == Some(space.id) && self.valid_for_vcpu(cpu.id) {
+        if self.space_id == Some(space.id) {
+            if self.tlb_synced {
+                return Ok(());
+            }
+            self.tlbi_vmalle1(cpu)?;
+            self.tlb_synced = true;
             return Ok(());
         }
         self.space_id = None;
-        self.valid_vcpu = None;
+        self.tlb_synced = false;
         for mapping in &mut self.mappings {
-            if let Some(region) = mapping {
-                Self::do_unmap(region).itme()?;
-                *mapping = None;
+            if let Some(region) = mapping.take() {
+                Self::do_unmap(&region).itme()?;
             }
         }
-        self.mappings = Vec::new();
+        self.mappings.clear();
         self.tlbi_vmalle1(cpu)?;
         for mapping in &space.mappings {
             if let Some(region) = mapping {
-                Self::do_map(region).itme()?
+                Self::do_map(region).itme()?;
             }
             self.mappings.push(mapping.clone());
         }
-        self.valid_vcpu = Some(cpu.id);
         self.space_id = Some(space.id);
+        self.tlb_synced = true;
         Ok(())
     }
 }
-// This is an RwLock because we use a writable lock when actually
-// using the space to run a VM, and a readable lock when checking if
-// anyone else is using it.
+
+/// Shared across vCPUs running the same [`MemorySpace`] (`RwLock` read lease);
+/// acquired exclusively only when switching spaces, flushing an invalidated
+/// vCPU's TLB, or updating mappings on the currently loaded space.
 static CURRENT_LOADED_MEMORY_SPACE: RwLock<LoadedMemorySpace> =
     RwLock::new(LoadedMemorySpace::new());
 #[derive(Debug)]
-struct MemorySpace {
+pub(super) struct MemorySpace {
     id: u64,
     mappings: Vec<Option<MemoryRegion>>,
 }
-struct MemorySpaceInstalledGuard<'a> {
-    _loaded_mutex_guard: RwLockWriteGuard<'a, LoadedMemorySpace>,
+pub(super) struct MemorySpaceInstalledGuard<'a> {
+    _loaded_guard: RwLockReadGuard<'a, LoadedMemorySpace>,
 }
 impl MemorySpace {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT_AVAILABLE_ID: AtomicU64 = AtomicU64::new(0);
         Self {
             id: NEXT_AVAILABLE_ID.fetch_add(1, Ordering::Relaxed),
@@ -1016,58 +1057,45 @@ impl MemorySpace {
         }
     }
 
-    /// This function is used both as a performance optimisation when
-    /// this space is not being swapped out) and in order to allow
-    /// [`unmap_memory`] to guarantee that the region is no longer in
-    /// use in the kernel when it returns.
     fn update_slot_and_opportunistically_sync(
         &mut self,
         slot: usize,
         mapping: Option<MemoryRegion>,
     ) -> Result<(), HypervisorError> {
-        // If the lock is currently being held exclusively, then it
-        // must be held by a different memory space (since we have an
-        // &mut self reference, and the write-side of the lock is only
-        // taken here and by a codepath that also uses an &mut self
-        // reference and does not cover any calls to us), so we only
-        // need to opportunistically try to take it.
-        //
-        // Unlike pthread_mutex_trylock,
-        // ParkingLot::RwLock::try_read() does not guarantee that a
-        // failure to lock is due to a write lock being already
-        // held. This event is rare in practice, and we only hold the
-        // read side of the lock for an extremely short amount of
-        // time, so in practice we spin until we either get the read
-        // lock or see an exclusive write lock appear.
-        //
-        // (Even Mutex, which one really might expect to have that
-        // property, does not: it uses a `compare_exchange_weak` test
-        // to attempt to take the lock, which is allowed to spuriously
-        // fail (due to e.g. concurrent accesses) even if the value in
-        // memory is indeed the same. This means that it is possible
-        // for `parking_lot::Mutex::try_lock()` to fail, but for the
-        // lock to never have been acquired.)
-        if let Some(mut current) = loop {
-            match CURRENT_LOADED_MEMORY_SPACE.try_upgradable_read() {
-                Some(guard) => break Some(guard),
-                None if CURRENT_LOADED_MEMORY_SPACE.is_locked_exclusive() => break None,
-                _ => continue,
+        // `&mut self` guarantees no vCPU of `self` is running. A shared read
+        // check completes immediately alongside another sandbox's running vCPUs
+        // while waiting out any in-progress space switch unmapping `self`.
+        let is_loaded = CURRENT_LOADED_MEMORY_SPACE
+            .try_read()
+            .is_none_or(|g| g.space_id == Some(self.id));
+        if is_loaded {
+            loop {
+                if let Some(mut current) = CURRENT_LOADED_MEMORY_SPACE.try_write() {
+                    if current.space_id == Some(self.id)
+                        && let Err(err) = current.update_mapping(slot, mapping.clone())
+                    {
+                        self.mappings[slot] = current.mappings[slot].clone();
+                        return Err(err);
+                    }
+                    break;
+                }
+                if CURRENT_LOADED_MEMORY_SPACE
+                    .try_read()
+                    .is_some_and(|g| g.space_id != Some(self.id))
+                {
+                    break;
+                }
+                std::thread::yield_now();
             }
-        } && current.space_id == Some(self.id)
-        {
-            // This can't block for long: the only place that read
-            // locks are taken is here, and every other reader will
-            // bail out quickly when it sees that its id does not
-            // match. Given parking_lot's fairness guarantees, it
-            // should be impossible for this to block for long enough
-            // to need to have a timeout.
-            current.with_upgraded(|current| current.update_mapping(slot, mapping.clone()))?;
         }
         self.mappings[slot] = mapping;
         Ok(())
     }
 
-    fn map_memory(&mut self, region: (u32, &MemoryRegion)) -> Result<(), HypervisorError> {
+    pub(super) fn map_memory(
+        &mut self,
+        region: (u32, &MemoryRegion),
+    ) -> Result<(), HypervisorError> {
         let slot = region.0 as usize;
         if self.mappings.len() <= slot {
             self.mappings.resize(slot + 1, None);
@@ -1075,7 +1103,10 @@ impl MemorySpace {
         self.update_slot_and_opportunistically_sync(slot, Some(region.1.clone()))
     }
 
-    fn unmap_memory(&mut self, region: (u32, &MemoryRegion)) -> Result<(), HypervisorError> {
+    pub(super) fn unmap_memory(
+        &mut self,
+        region: (u32, &MemoryRegion),
+    ) -> Result<(), HypervisorError> {
         let slot = region.0 as usize;
         if self.mappings.len() <= slot {
             self.mappings.resize(slot + 1, None);
@@ -1083,17 +1114,65 @@ impl MemorySpace {
         self.update_slot_and_opportunistically_sync(slot, None)
     }
 
-    fn install_in_cpu(
-        &mut self,
+    pub(super) fn install_in_cpu(
+        &self,
         cpu: &mut HvfCpu,
     ) -> Result<MemorySpaceInstalledGuard<'_>, TimeoutableError<MemorySpaceInstallError>> {
-        let mut guard = CURRENT_LOADED_MEMORY_SPACE
-            .try_write_for(Duration::from_millis(10))
-            .ok_or(TimeoutableError::Timeout)?;
-        guard.sync_space(self, cpu)?;
+        // Every writer on `CURRENT_LOADED_MEMORY_SPACE` uses non-blocking `try_write()`, so
+        // `WRITER_BIT` is never queued while readers hold the lock; peer vCPUs of the active
+        // `MemorySpace` always join via `try_read()` without gang-vs-writer inversion.
+        {
+            if let Some(guard) = CURRENT_LOADED_MEMORY_SPACE.try_read()
+                && guard.space_id == Some(self.id)
+                && guard.tlb_synced
+            {
+                return Ok(MemorySpaceInstalledGuard {
+                    _loaded_guard: guard,
+                });
+            }
+        }
+
+        let Some(mut wguard) = CURRENT_LOADED_MEMORY_SPACE.try_write() else {
+            std::thread::yield_now();
+            return Err(TimeoutableError::Timeout);
+        };
+        wguard.sync_space(self, cpu)?;
         Ok(MemorySpaceInstalledGuard {
-            _loaded_mutex_guard: guard,
+            _loaded_guard: RwLockWriteGuard::downgrade(wguard),
         })
+    }
+}
+
+impl Drop for MemorySpace {
+    fn drop(&mut self) {
+        // Unmap Stage-2 IPA ranges from the process-wide `hv_vm` before the caller drops
+        // its host memory backings (`PrivateFileView` / `HostSharedMemory`), using only
+        // non-blocking `try_read` / `try_write` so `WRITER_BIT` is never queued ahead of
+        // another sandbox's active vCPU read leases.
+        let is_loaded = CURRENT_LOADED_MEMORY_SPACE
+            .try_read()
+            .is_none_or(|g| g.space_id == Some(self.id));
+        if is_loaded {
+            loop {
+                if let Some(mut current) = CURRENT_LOADED_MEMORY_SPACE.try_write() {
+                    if current.space_id == Some(self.id) {
+                        current.space_id = None;
+                        current.tlb_synced = false;
+                        for region in current.mappings.drain(..).flatten() {
+                            let _ = LoadedMemorySpace::do_unmap(&region);
+                        }
+                    }
+                    break;
+                }
+                if CURRENT_LOADED_MEMORY_SPACE
+                    .try_read()
+                    .is_some_and(|g| g.space_id != Some(self.id))
+                {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
     }
 }
 
@@ -1165,7 +1244,12 @@ impl Vcpu for HvfVm {
                         .map_err(HvfSyncError::MemorySpace)
                         .map_err(RunVcpuError::HvfSync)?;
 
-                let exit = vcpu.run().map_err(RunVcpuError::Unknown);
+                let exit = loop {
+                    match vcpu.run().map_err(RunVcpuError::Unknown) {
+                        Ok(VmExit::Retry()) => continue,
+                        other => break other,
+                    }
+                };
                 drop(space_installed_guard);
                 // Do a little dance to make sure that we call
                 // sync_state_to_vm even if vcpu.run() has reported an
@@ -1278,7 +1362,16 @@ mod tests {
             cpu.hv_vcpu_set_reg(bindings::hv_reg_t::HV_REG_X0, x0)
                 .unwrap();
             let space = MemorySpace::new();
-            let mut loaded = CURRENT_LOADED_MEMORY_SPACE.write();
+            let mut loaded = loop {
+                if let Some(guard) = CURRENT_LOADED_MEMORY_SPACE.try_write() {
+                    break guard;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out acquiring HVF memory space"
+                );
+                std::thread::sleep(Duration::from_micros(50));
+            };
 
             loop {
                 match loaded.sync_space(&space, &mut cpu) {
@@ -1295,5 +1388,196 @@ mod tests {
                 x0
             );
         }
+    }
+
+    #[test]
+    fn banked_el1h_and_el1t_special_registers_round_trip_without_sp_shadowing() {
+        let config = SandboxConfiguration::default();
+        let interrupt_handle =
+            Arc::new(HvfInterruptHandle::new(config.get_interrupt_retry_delay()));
+        let mut vm = HvfVm::new(interrupt_handle).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut cpu = loop {
+            match HvfCpu::new() {
+                Ok((cpu, _)) => break cpu,
+                Err(TimeoutableError::Timeout) => {
+                    assert!(Instant::now() < deadline, "timed out waiting for HVF vCPU");
+                }
+                Err(TimeoutableError::Error(error)) => panic!("creating HVF vCPU: {error}"),
+            }
+        };
+
+        // EL1h (`SPSel == 1`): `regs.sp` targets `SP_EL1` while `sregs.sp_el0` stays distinct.
+        let mut sregs = CommonSpecialRegisters::defaults(0x20000);
+        sregs.sp_el0 = 0x1111_0010;
+        sregs.sp_el1 = 0x2222_0020;
+        sregs.tpidr_el0 = 0x3333_0030;
+        sregs.tpidr_el1 = 0x4444_0040;
+        sregs.tpidrro_el0 = 7;
+        sregs.elr_el1 = 0x5555_0050;
+        sregs.spsr_el1 = 0x3c5;
+        vm.set_sregs(&sregs).unwrap();
+
+        let regs_el1h = CommonRegisters {
+            pc: 0x4000,
+            sp: 0x7777_0080,
+            pstate: 0x3c5, // EL1h (`SPSel == 1`)
+            ..Default::default()
+        };
+        vm.set_regs(&regs_el1h).unwrap();
+        cpu.sync_state_from_vm(&mut vm).unwrap();
+        cpu.sync_state_to_vm(&mut vm).unwrap();
+        assert_eq!(vm.regs().unwrap().sp, 0x7777_0080);
+        let got = vm.sregs().unwrap();
+        assert_eq!(got.sp_el0, 0x1111_0010);
+        assert_eq!(got.sp_el1, 0x7777_0080);
+        assert_eq!(got.tpidr_el0, 0x3333_0030);
+        assert_eq!(got.tpidr_el1, 0x4444_0040);
+        assert_eq!(got.tpidrro_el0, 7);
+        assert_eq!(got.elr_el1, 0x5555_0050);
+
+        // Force `reset_vcpu` and verify EL1t (`SPSel == 0`) keeps `SP_EL1` distinct from `regs.sp`.
+        vm.reset_vcpu().unwrap();
+        let regs_el1t = CommonRegisters {
+            pc: 0x4004,
+            sp: 0x8888_0090,
+            pstate: 0x3c4, // EL1t (`SPSel == 0`)
+            ..Default::default()
+        };
+        vm.set_regs(&regs_el1t).unwrap();
+        cpu.sync_state_from_vm(&mut vm).unwrap();
+        cpu.sync_state_to_vm(&mut vm).unwrap();
+        assert_eq!(vm.regs().unwrap().sp, 0x8888_0090);
+        let got_el1t = vm.sregs().unwrap();
+        assert_eq!(got_el1t.sp_el0, 0x8888_0090);
+        assert_eq!(got_el1t.sp_el1, 0x7777_0080);
+        assert_eq!(got_el1t.tpidrro_el0, 7);
+    }
+
+    #[test]
+    fn shared_memory_space_lease_and_all_or_none_cpu_reservation() {
+        ensure_hv_vm_created().unwrap();
+        assert!(matches!(
+            reserve_cpus(0, Duration::from_millis(5)),
+            Err(TimeoutableError::Error(_))
+        ));
+        assert!(matches!(
+            reserve_cpus(*MAX_CPUS + 1, Duration::from_millis(5)),
+            Err(TimeoutableError::Error(_))
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let res = loop {
+            match reserve_cpus(2, Duration::from_millis(20)) {
+                Ok(r) => break r,
+                Err(TimeoutableError::Timeout) => {
+                    assert!(Instant::now() < deadline, "timed out reserving 2 HVF vCPUs");
+                }
+                Err(TimeoutableError::Error(e)) => panic!("reserve_cpus(2): {e}"),
+            }
+        };
+        // With `2` slots already held by `res`, requesting `*MAX_CPUS - 1` more slots
+        // (`2 + *MAX_CPUS - 1 > *MAX_CPUS`) must fail all-or-none without partial reservation.
+        let before = *CPUS_CREATED.lock();
+        assert!(before >= 2);
+        assert!(matches!(
+            reserve_cpus(*MAX_CPUS - 1, Duration::from_millis(5)),
+            Err(TimeoutableError::Timeout)
+        ));
+        assert!(
+            *CPUS_CREATED.lock() < *MAX_CPUS || before == *MAX_CPUS,
+            "failed all-or-none reservation must not leak partial slots"
+        );
+
+        let mut space = MemorySpace::new();
+        let mem = ReadonlySharedMemory::from_bytes(&vec![0u8; page_size::get()], page_size::get())
+            .unwrap();
+        let rgn = mem.mapping_at(0x4000, MemoryRegionType::Snapshot);
+        space.map_memory((0, &rgn)).unwrap();
+        let space = Arc::new(space);
+        let barrier = std::sync::Barrier::new(2);
+
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let space = space.clone();
+                let barrier = &barrier;
+                s.spawn(move || {
+                    let mut cpu = HvfCpu::new_unconditional().unwrap();
+                    let guard = loop {
+                        match space.install_in_cpu(&mut cpu) {
+                            Ok(g) => break g,
+                            Err(TimeoutableError::Timeout) => {
+                                assert!(Instant::now() < deadline, "install_in_cpu timed out");
+                            }
+                            Err(TimeoutableError::Error(e)) => panic!("install_in_cpu: {e}"),
+                        }
+                    };
+                    // Both owner threads hold `MemorySpaceInstalledGuard` simultaneously!
+                    barrier.wait();
+                    drop(guard);
+                });
+            }
+        });
+
+        // Verify `Drop for MemorySpace` unmaps active Stage-2 IPA slots in XNU's `hv_vm`
+        // before backing memory (`mem`) drops, and verify `LoadedMemorySpace::update_mapping`
+        // clears both `mappings[slot]` and `tlb_synced` before `do_unmap` so a rejected
+        // replacement never leaves an already-unmapped slot dangling.
+        let space = Arc::try_unwrap(space).expect("all worker threads exited");
+        let space_id = space.id;
+        let rgn2 = mem.mapping_at(0x4000 + page_size::get() as u64, MemoryRegionType::Snapshot);
+        drop(space);
+
+        {
+            let mut single = MemorySpace::new();
+            let single_id = single.id;
+            single.map_memory((0, &rgn)).unwrap();
+            let mut cpu = HvfCpu::new_unconditional().unwrap();
+            let guard = loop {
+                match single.install_in_cpu(&mut cpu) {
+                    Ok(g) => break g,
+                    Err(TimeoutableError::Timeout) => {
+                        assert!(Instant::now() < deadline, "install single space timed out");
+                    }
+                    Err(TimeoutableError::Error(e)) => panic!("install single space: {e}"),
+                }
+            };
+            assert_eq!(guard._loaded_guard.space_id, Some(single_id));
+            drop(guard);
+            drop(cpu);
+            drop(single);
+
+            loop {
+                if let Some(mut current) = CURRENT_LOADED_MEMORY_SPACE.try_write() {
+                    assert_ne!(current.space_id, Some(single_id));
+                    assert_ne!(current.space_id, Some(space_id));
+                    if current.space_id.is_none() {
+                        assert!(current.mappings.is_empty());
+                        assert!(!current.tlb_synced);
+                        // Prove `0x4000` was unmapped in XNU's `hv_vm` by `MemorySpace::drop`,
+                        // and exercise `update_mapping` failure rollback on slot 1 (`0x8000` -> `0x4000`).
+                        current.update_mapping(0, Some(rgn.clone())).unwrap();
+                        current.update_mapping(1, Some(rgn2.clone())).unwrap();
+                        current.tlb_synced = true;
+                        assert!(current.update_mapping(1, Some(rgn.clone())).is_err());
+                        assert!(current.mappings[1].is_none());
+                        assert!(!current.tlb_synced);
+                        LoadedMemorySpace::do_map(&rgn2).unwrap();
+                        LoadedMemorySpace::do_unmap(&rgn2).unwrap();
+                        current.update_mapping(0, None).unwrap();
+                        current.mappings.clear();
+                        current.tlb_synced = false;
+                    }
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out probing LoadedMemorySpace"
+                );
+                std::thread::yield_now();
+            }
+        }
+        drop(mem);
+        drop(res);
     }
 }
