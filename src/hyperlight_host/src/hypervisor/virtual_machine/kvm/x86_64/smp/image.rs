@@ -22,7 +22,7 @@ use crate::{Result, new_error};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Privatization {
     /// Copy every writable page into fresh anonymous memory per boot.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     Eager,
     /// Map a sealed baseline file privately. Pages are copied on first
     /// write and discarded on reset. Falls back to `Eager` when the host
@@ -552,6 +552,11 @@ impl Image {
         self.template.mem_size()
     }
 
+    #[cfg(test)]
+    pub(super) fn baseline(&self) -> Option<&std::fs::File> {
+        self.baseline.as_ref()
+    }
+
     /// Writable segments as `(slot, image range)`.
     fn writable_slots(&self) -> impl Iterator<Item = (u32, &Range<usize>)> {
         self.segments
@@ -586,6 +591,24 @@ impl Backing {
         }
         dirty.fill(0);
         Ok(())
+    }
+
+    /// Private views as `(image offset, bytes)`.
+    ///
+    /// # Safety
+    ///
+    /// No vCPU may run while the slices live.
+    #[cfg(test)]
+    pub(super) unsafe fn views<'a>(&'a self, image: &'a Image) -> Vec<(usize, &'a [u8])> {
+        let Writable::HostCow { views, .. } = &self.writable else {
+            return Vec::new();
+        };
+        image
+            .writable_slots()
+            .zip(views)
+            // SAFETY: The caller keeps vCPUs out.
+            .map(|((_, r), view)| (r.start, unsafe { view.as_slice() }))
+            .collect()
     }
 }
 
@@ -653,6 +676,34 @@ impl Partition {
             builder.push_slice(&template[cursor..])?;
         }
         builder.finish()
+    }
+
+    /// Image pages written since the backing was last reset, as page indices.
+    #[cfg(test)]
+    pub(super) fn dirty_pages(&mut self, image: &Image) -> Result<Vec<usize>> {
+        let Some(Backing {
+            writable: Writable::HostCow { dirty, .. },
+            ..
+        }) = &mut self.image
+        else {
+            return Err(new_error!("SMP image backing has no dirty log"));
+        };
+        for (slot, r) in image.writable_slots() {
+            let log = self
+                .vm
+                .get_dirty_log(slot, r.len())
+                .map_err(|e| new_error!("read SMP dirty log for slot {slot}: {e}"))?;
+            crate::sandbox::snapshot::paused::merge_slot_dirty_log(
+                dirty,
+                r.start / PAGE_SIZE,
+                r.len() / PAGE_SIZE,
+                &log,
+            )?;
+        }
+        Ok(crate::sandbox::snapshot::paused::dirty_page_indices(
+            dirty,
+            image.template.mem_size() / PAGE_SIZE,
+        ))
     }
 
     pub(super) fn into_backing(self) -> Option<Backing> {

@@ -278,6 +278,7 @@ test-unit target=default-target features="" runner="test":
 # runs loom concurrency tests
 test-loom:
     {{ set-env-command }}RUSTFLAGS='--cfg loom'; {{ cargo-cmd }} test --quiet -p hyperlight-common --lib {{ target-triple-flag }} virtq::concurrency::
+    {{ set-env-command }}RUSTFLAGS='--cfg loom'; {{ cargo-cmd }} test --quiet -p hyperlight-host --lib {{ target-triple-flag }} loom_tests
 
 # runs tests that requires being run separately, for example due to global state
 test-isolated target=default-target features="" :
@@ -391,7 +392,7 @@ miri-tests: (ensure-cargo-nextest) (ensure-nightly-miri)
     @# use more than one core. Nextest spawns one Miri process per test.
     # We can add more as needed
     cargo +{{nightly-toolchain}} miri nextest run -p hyperlight-common -F trace_guest -j {{miri-jobs}}
-    cargo +{{nightly-toolchain}} miri nextest run -p hyperlight-host --lib -E 'test(/mem::shared_mem::tests/)' -j {{miri-jobs}}
+    cargo +{{nightly-toolchain}} miri nextest run -p hyperlight-host --lib -E 'test(/mem::shared_mem::tests|mem::virtq|sandbox::snapshot::paused::tests/)' -j {{miri-jobs}}
 
 ################
 ### LINTING ####

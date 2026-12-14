@@ -281,6 +281,8 @@ impl Drop for ResetKvmRunControls<'_> {
 
 pub(super) struct Partition {
     vm: VmFd,
+    #[cfg(test)]
+    pub(super) msi_count: std::sync::atomic::AtomicUsize,
     image: Option<image::Backing>,
     initrd: Option<crate::mem::shared_mem::ReadonlySharedMemory>,
     scratch_gpa: u64,
@@ -412,7 +414,13 @@ impl Partition {
         }
     }
 
-    fn send_ipi(vm: &VmFd, epoch: &Epoch, count: usize, payload: u32) -> Result<()> {
+    fn send_ipi(
+        vm: &VmFd,
+        epoch: &Epoch,
+        count: usize,
+        payload: u32,
+        #[cfg(test)] msi_count: &std::sync::atomic::AtomicUsize,
+    ) -> Result<()> {
         let target = payload & 0xffff;
         let vector = payload >> 16;
         if target >= count as u32 || !(32..=255).contains(&vector) {
@@ -430,6 +438,8 @@ impl Partition {
         if delivered == 0 {
             return Err(new_error!("KVM blocked physical IPI"));
         }
+        #[cfg(test)]
+        msi_count.fetch_add(1, Ordering::Relaxed);
         if target != 0 {
             epoch.wake(target as usize)?;
         }
@@ -581,6 +591,8 @@ impl Partition {
         Ok(Self {
             epoch,
             vm,
+            #[cfg(test)]
+            msi_count: std::sync::atomic::AtomicUsize::new(0),
             image: None,
             initrd: None,
             scratch_gpa: gpa,
@@ -887,8 +899,12 @@ impl Cpu<'_> {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
+
+    const BULK_PAGES: usize = 7680;
+    const BULK_TAG: u64 = 0x5a5a_0000_0000_0000;
 
     #[test]
     fn uapi_sregs2_xsave2_and_device_attr_ioctl_numbers_match_kernel() {
@@ -899,5 +915,619 @@ mod tests {
         assert_eq!(KVM_SET_DEVICE_ATTR_IOCTL() as u32, 0x4018_aee1);
         assert_eq!(KVM_GET_DEVICE_ATTR_IOCTL() as u32, 0x4018_aee2);
         assert_eq!(KVM_HAS_DEVICE_ATTR_IOCTL() as u32, 0x4018_aee3);
+    }
+
+    #[test]
+    fn image_load_rejects_noncanonical_and_xapic_et_exec_gvas() {
+        use hyperlight_common::version_note::{
+            FEATURE_SMP, GuestFeatures, HYPERLIGHT_FEATURES_NOTE_TYPE,
+        };
+
+        let desc = GuestFeatures {
+            features: FEATURE_SMP,
+            cpu_maxcount: 4,
+        }
+        .to_desc();
+        let template = crate::mem::elf::tests::elf_with_features(&[(
+            "Hyperlight",
+            HYPERLIGHT_FEATURES_NOTE_TYPE,
+            &desc,
+        )]);
+        let patch_et_exec = |vaddr: u64, memsz: u64| {
+            let mut elf = template.clone();
+            elf[24..32].copy_from_slice(&vaddr.to_le_bytes());
+            elf[80..88].copy_from_slice(&vaddr.to_le_bytes());
+            elf[88..96].copy_from_slice(&vaddr.to_le_bytes());
+            elf[104..112].copy_from_slice(&memsz.to_le_bytes());
+            elf
+        };
+        let mut cfg = crate::sandbox::SandboxConfiguration::default();
+        cfg.set_num_vcpus(2).unwrap();
+        cfg.set_scratch_size(4 << 20);
+
+        assert!(
+            image::Image::load(
+                patch_et_exec(0x4000, 0x1000),
+                cfg,
+                image::Privatization::Eager,
+                false,
+            )
+            .is_ok()
+        );
+        for (vaddr, memsz) in [
+            (0xfee0_0000, 0x1000),
+            (0xfedf_f000, 0x2000),
+            (1u64 << 47, 0x1000),
+            ((1u64 << 47) - 0x1000, 0x2000),
+            (0xffff_8000_0000_0000, 0x1000),
+        ] {
+            let err = image::Image::load(
+                patch_et_exec(vaddr, memsz),
+                cfg,
+                image::Privatization::Eager,
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                err.to_string()
+                    .contains("SMP ELF overlaps a reserved address range"),
+                "unexpected error for ({vaddr:#x}, {memsz:#x}): {err}"
+            );
+        }
+    }
+
+    fn smp_step_call() -> hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall {
+        use hyperlight_common::flatbuffer_wrappers::function_call::{
+            FunctionCall, FunctionCallType,
+        };
+        use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueType, smallvec};
+
+        FunctionCall::new(
+            "step".into(),
+            smallvec![Value::UInt(7)],
+            FunctionCallType::Guest,
+            &[ValueType::UInt],
+        )
+    }
+
+    /// Compile the SMP test guest with extra sources and compiler arguments.
+    pub(super) fn smp_fixture(
+        extra: &[(&str, &str)],
+        args: &[String],
+    ) -> (
+        Vec<u8>,
+        fn() -> hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall,
+    ) {
+        use hyperlight_common::flatbuffer_wrappers::function_call::{
+            FunctionCall, FunctionCallType,
+        };
+        use hyperlight_common::flatbuffer_wrappers::function_types::{
+            FunctionCallResult, Value, ValueType, smallvec,
+        };
+        use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
+        use hyperlight_common::transport::PendingMessage;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in extra {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let path = dir.path().join("boot");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/smp_guest");
+        let mut buf = Vec::new();
+        let write_call = |name: &str, kind: FunctionCallType, out: &str, buf: &mut Vec<u8>| {
+            let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+            let call = FunctionCall::new(
+                name.into(),
+                smallvec![Value::UInt(7)],
+                kind,
+                &[ValueType::UInt],
+            );
+            let pending = PendingMessage::new_call(call, 1, &mut mux).unwrap();
+            let msg = pending.encode(buf).unwrap();
+            std::fs::write(
+                dir.path().join(out),
+                msg.chunks().flatten().copied().collect::<Vec<_>>(),
+            )
+            .unwrap();
+            drop(msg);
+            pending.settle(Ok(())).unwrap();
+        };
+        let write_reply = |val: u32, out: &str, buf: &mut Vec<u8>| {
+            let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+            let result = FunctionCallResult::new(Ok(smallvec![Value::UInt(val)]));
+            let pending = PendingMessage::new_result(result, 1, &mut mux).unwrap();
+            let msg = pending.encode(buf).unwrap();
+            std::fs::write(
+                dir.path().join(out),
+                msg.chunks().flatten().copied().collect::<Vec<_>>(),
+            )
+            .unwrap();
+            drop(msg);
+            pending.settle(Ok(())).unwrap();
+        };
+        write_call("echo", FunctionCallType::Host, "request.bin", &mut buf);
+        write_reply(17, "reply.bin", &mut buf);
+        write_call("step", FunctionCallType::Guest, "step.bin", &mut buf);
+        write_call("spin", FunctionCallType::Guest, "spin.bin", &mut buf);
+        write_reply(18, "reply2.bin", &mut buf);
+        let cc = std::process::Command::new("cc")
+            .current_dir(dir.path())
+            .args([
+                "-O2",
+                "-ffreestanding",
+                "-fno-pie",
+                "-fno-stack-protector",
+                "-mno-red-zone",
+                "-nostdlib",
+                "-static",
+                "-no-pie",
+                "-Wl,--build-id=none",
+                "-o",
+            ])
+            .arg(&path)
+            .arg(source.join("boot.S"))
+            .arg(source.join("queues.c"))
+            .args(extra.iter().map(|(name, _)| dir.path().join(name)))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            cc.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        (std::fs::read(path).unwrap(), smp_step_call)
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn parallel_elf_boot() {
+        use std::time::{Duration, Instant};
+
+        use hyperlight_common::flatbuffer_wrappers::function_types::Value;
+
+        let (bytes, step) = smp_fixture(&[], &[]);
+        {
+            use goblin::elf::program_header::PT_LOAD;
+            let elf = goblin::elf::Elf::parse(&bytes).unwrap();
+            let rw = elf
+                .program_headers
+                .iter()
+                .find(|p| p.p_type == PT_LOAD && p.is_write())
+                .unwrap();
+            let stack = (rw.p_vaddr + rw.p_memsz) & !15;
+            let valid = [elf.entry, elf.entry, stack, rw.p_vaddr, 0, 0, 0, 0];
+            let mut cfg = crate::sandbox::SandboxConfiguration::default();
+            cfg.set_num_vcpus(2).unwrap();
+            cfg.set_scratch_size(4 << 20);
+            let image =
+                image::Image::load(bytes.clone(), cfg, image::Privatization::HostCow, false)
+                    .unwrap();
+            assert!(image.ap_registers(1, valid).is_ok());
+            for index in 0..4 {
+                let mut block = valid;
+                block[index] = 1 << 48;
+                assert!(image.ap_registers(1, block).is_err());
+            }
+        }
+        for count in 2..=8 {
+            use std::sync::{Arc, OnceLock};
+            let handle_cell =
+                Arc::new(OnceLock::<Arc<dyn crate::hypervisor::InterruptHandle>>::new());
+            let callback_handle = handle_cell.clone();
+            let arrived = Arc::new((
+                std::sync::Mutex::new((0u32, false)),
+                std::sync::Condvar::new(),
+            ));
+            let callbacks = arrived.clone();
+            let mut funcs = crate::HostFunctions::empty();
+            funcs
+                .register_concurrent_host_function("echo", move |value: u32| {
+                    let mut n = callbacks.0.lock().unwrap();
+                    if n.0 == count {
+                        return Ok(value + 10);
+                    }
+                    n.0 += 1;
+                    if n.1 && n.0 == count {
+                        let killer = callback_handle.get().unwrap();
+                        assert!(killer.kill());
+                        assert!(!killer.dropped());
+                    }
+                    callbacks.1.notify_all();
+                    let (n, _) = callbacks
+                        .1
+                        .wait_timeout_while(n, Duration::from_secs(2), |n| n.0 < count)
+                        .unwrap();
+                    assert_eq!(n.0, count);
+                    Ok(value + 10)
+                })
+                .unwrap();
+            let mut sandbox = crate::SandboxBuilder::from_bytes(bytes.clone())
+                .num_vcpus(count)
+                .unwrap()
+                .scratch_size(4 << 20)
+                .host_functions(funcs)
+                .prepare_smp_reference(None, false)
+                .unwrap();
+            let handle = sandbox.interrupt_handle();
+            handle_cell.set(handle.clone()).unwrap();
+            for attempt in 0..if count == 2 { 3 } else { 2 } {
+                let cancel = count == 2 && attempt == 1;
+                *arrived.0.lock().unwrap() = (0, cancel);
+                assert!(!handle.kill());
+                let result = sandbox.boot(Instant::now() + Duration::from_secs(5));
+                assert!(!handle.dropped());
+                if cancel {
+                    assert!(matches!(
+                        result,
+                        Err(crate::HyperlightError::ExecutionCanceledByHost())
+                    ));
+                    continue;
+                }
+                let regs = result.unwrap();
+                assert_eq!(regs.rbx, u64::from(40 + count));
+                assert_eq!(regs.rcx, u64::from(count - 1));
+                for expected in [17, 18] {
+                    let result = sandbox
+                        .call(step(), Instant::now() + Duration::from_secs(5))
+                        .unwrap();
+                    assert_eq!(
+                        result.into_inner().unwrap().as_slice(),
+                        &[Value::UInt(expected)]
+                    );
+                }
+            }
+            drop(sandbox);
+            assert!(handle.dropped());
+            assert!(!handle.kill());
+        }
+        let timeout = Duration::from_secs(5);
+        let mut sandbox = crate::SandboxBuilder::from_bytes(bytes.clone())
+            .num_vcpus(2)
+            .unwrap()
+            .scratch_size(4 << 20)
+            .concurrent_host_function("echo", |n: u32| Ok(n + 10))
+            .build_kvm_smp(timeout)
+            .unwrap();
+        assert!(matches!(
+            sandbox.snapshot(),
+            Err(crate::HyperlightError::UnsupportedSmpOperation)
+        ));
+        assert!(sandbox.call::<u32>("step", "x".repeat(32 << 10)).is_err());
+        assert!(sandbox.status().is_ready());
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 18);
+        assert!(sandbox.status().is_ready());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut sandbox = crate::SandboxBuilder::from_bytes(bytes.clone())
+            .num_vcpus(2)
+            .unwrap()
+            .scratch_size(4 << 20)
+            .concurrent_host_function("echo", move |n: u32| {
+                assert_ne!(calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 2);
+                Ok(n + 10)
+            })
+            .build_kvm_smp(Duration::from_secs(30))
+            .unwrap();
+        let start = Instant::now();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sandbox.call::<u32>("step", 7u32)
+        }));
+        assert!(panic.is_err());
+        assert!(start.elapsed() < timeout);
+        assert!(sandbox.status().is_unrecoverable());
+        for cancel_callback in [true, false] {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::mpsc;
+            let (entered, ready) = mpsc::sync_channel(0);
+            let (release, hold) = mpsc::sync_channel(0);
+            let hold = parking_lot::Mutex::new(hold);
+            let calls = AtomicUsize::new(0);
+            let builder = crate::SandboxBuilder::from_bytes(bytes.clone())
+                .num_vcpus(2)
+                .unwrap()
+                .scratch_size(4 << 20)
+                .concurrent_host_function("echo", move |n: u32| {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 3 {
+                        entered.send(()).unwrap();
+                        if cancel_callback {
+                            hold.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                    }
+                    Ok(n + 10)
+                });
+            let mut cfg = crate::sandbox::SandboxConfiguration::default();
+            cfg.set_num_vcpus(2).unwrap();
+            cfg.set_scratch_size(4 << 20);
+            let mut cpu = builder.prepare_smp_reference(None, false).unwrap();
+            let running = cpu.cpu_in_run(0);
+            cpu.boot(Instant::now() + timeout).unwrap();
+            let mut sandbox = crate::Sandbox::from_smp(cpu, cfg, timeout);
+            let handle = sandbox.interrupt_handle();
+            assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
+            std::thread::scope(|scope| {
+                let join = scope.spawn(|| sandbox.call::<u32>("spin", 7u32));
+                ready.recv_timeout(timeout).unwrap();
+                if !cancel_callback {
+                    let deadline = Instant::now() + timeout;
+                    while !running() {
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                }
+                assert!(handle.kill());
+                if cancel_callback {
+                    assert!(!join.is_finished());
+                    release.send(()).unwrap();
+                }
+                assert!(matches!(
+                    join.join().unwrap(),
+                    Err(crate::HyperlightError::ExecutionCanceledByHost())
+                ));
+            });
+            assert!(sandbox.status().is_unrecoverable());
+            assert!(matches!(
+                sandbox.snapshot(),
+                Err(crate::HyperlightError::UnsupportedSmpOperation)
+            ));
+            assert!(matches!(
+                sandbox.call::<u32>("step", 7u32),
+                Err(crate::HyperlightError::UnrecoverableSandbox)
+            ));
+        }
+    }
+
+    fn echo_registry() -> crate::sandbox::host_funcs::FunctionRegistry {
+        let mut funcs = crate::HostFunctions::empty();
+        funcs
+            .register_concurrent_host_function("echo", |n: u32| Ok(n + 10))
+            .unwrap();
+        funcs.into_inner()
+    }
+
+    fn bulk_fixture(
+        touch: usize,
+        read: usize,
+    ) -> (
+        Vec<u8>,
+        usize,
+        fn() -> hyperlight_common::flatbuffer_wrappers::function_call::FunctionCall,
+    ) {
+        let bulk = format!(
+            ".data\n.balign 4096\n.global bulk\nbulk:\n.set i, 0\n.rept {BULK_PAGES}\n\
+             .quad {BULK_TAG:#x} + i\n.fill 4088, 1, 0xa5\n.set i, i + 1\n.endr\n"
+        );
+        let hook = format!(
+            "extern unsigned long bulk[];\n\
+             void touch_bulk(void) {{\n\
+             volatile unsigned long *b = bulk;\n\
+             for (unsigned long i = 0; i < {}UL; i++) {{\n\
+             volatile unsigned long *p = b + i * 512;\n\
+             if (p[0] != {BULK_TAG:#x}UL + i || p[511] != 0xa5a5a5a5a5a5a5a5UL)\n\
+             __builtin_trap();\n\
+             if (i < {touch}UL) p[0] = 0x1111000000000000UL + i;\n\
+             }}\n}}\n",
+            touch + read
+        );
+        let (bytes, step) = smp_fixture(&[("bulk.S", &bulk), ("hook.c", &hook)], &[]);
+        let elf = goblin::elf::Elf::parse(&bytes).unwrap();
+        let base = elf
+            .program_headers
+            .iter()
+            .filter(|p| p.p_type == goblin::elf::program_header::PT_LOAD)
+            .map(|p| p.p_vaddr & !0xfff)
+            .min()
+            .unwrap();
+        let bulk = elf
+            .syms
+            .iter()
+            .find(|s| elf.strtab.get_at(s.st_name) == Some("bulk"))
+            .unwrap()
+            .st_value;
+        (bytes, ((bulk - base) / 4096) as usize, step)
+    }
+
+    fn bulk_sandbox(bytes: &[u8], mode: image::Privatization) -> SmpSandbox {
+        let mut cfg = crate::sandbox::SandboxConfiguration::default();
+        cfg.set_num_vcpus(2).unwrap();
+        cfg.set_scratch_size(4 << 20);
+        SmpSandbox::with_privatization(bytes.to_vec(), cfg, mode, echo_registry(), None, false)
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn cpl0_syscall_on_bsp_and_ap() {
+        let timeout = std::time::Duration::from_secs(5);
+        let builder = |bytes| {
+            crate::SandboxBuilder::from_bytes(bytes)
+                .num_vcpus(2)
+                .unwrap()
+                .scratch_size(4 << 20)
+                .concurrent_host_function("echo", |n: u32| Ok(n + 10))
+        };
+        let (ordinary, _) = smp_fixture(&[], &[]);
+        assert!(
+            builder(ordinary)
+                .build_kvm_smp_with_cpl0_syscalls(timeout, None)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("invalid SMP CPL0 syscall entry")
+        );
+        let (elf, _) = smp_fixture(&[], &["-DTEST_CPL0_SYSCALL".into()]);
+        let mut sandbox = builder(elf)
+            .build_kvm_smp_with_cpl0_syscalls(timeout, None)
+            .unwrap();
+        assert!(matches!(
+            sandbox.snapshot(),
+            Err(crate::HyperlightError::UnsupportedSmpOperation)
+        ));
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn initrd_boot_retains_calls() {
+        check_initrd_boot(crate::mem::layout::KVM_SMP_INITRD_GPA, 4097);
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn high_initrd_boot_retains_calls() {
+        check_initrd_boot(crate::mem::layout::KVM_SMP_HIGH_INITRD_GPA, 71_412_736);
+    }
+
+    fn check_initrd_boot(gpa: u64, len: usize) {
+        let (elf, _) = smp_fixture(
+            &[],
+            &[
+                format!("-DTEST_INITRD_GPA={gpa:#x}ULL"),
+                format!("-DTEST_INITRD_LEN={len}"),
+            ],
+        );
+        let mut archive = vec![3; len];
+        archive[len - 1] = 7;
+        let mut sandbox = crate::SandboxBuilder::from_bytes(elf)
+            .num_vcpus(2)
+            .unwrap()
+            .scratch_size(4 << 20)
+            .concurrent_host_function("echo", |n: u32| Ok(n + 10))
+            .build_kvm_smp_with_initrd(std::time::Duration::from_secs(5), gpa, archive)
+            .unwrap();
+        assert!(matches!(
+            sandbox.snapshot(),
+            Err(crate::HyperlightError::UnsupportedSmpOperation)
+        ));
+        assert_eq!(sandbox.call::<u32>("step", 7u32).unwrap(), 17);
+    }
+
+    fn private_pages(sandbox: &SmpSandbox) -> Vec<usize> {
+        use std::os::unix::fs::FileExt;
+        let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
+        let mut pages = Vec::new();
+        for (offset, bytes) in sandbox.image_views() {
+            for page in 0..bytes.len() / 4096 {
+                let addr = bytes.as_ptr() as usize + page * 4096;
+                let mut entry = [0; 8];
+                pagemap
+                    .read_exact_at(&mut entry, (addr / 4096 * 8) as u64)
+                    .unwrap();
+                let entry = u64::from_le_bytes(entry);
+                if entry & (1 << 63) != 0 && entry & (1 << 61) == 0 {
+                    pages.push(offset / 4096 + page);
+                }
+            }
+        }
+        pages
+    }
+
+    fn page_tag(sandbox: &SmpSandbox, page: usize) -> u64 {
+        let (offset, bytes) = sandbox
+            .image_views()
+            .into_iter()
+            .find(|(o, b)| (o / 4096..(o + b.len()) / 4096).contains(&page))
+            .unwrap();
+        let at = page * 4096 - offset;
+        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+    fn host_cow_reset_and_isolation() {
+        use std::os::unix::fs::FileExt;
+        use std::time::{Duration, Instant};
+
+        use hyperlight_common::flatbuffer_wrappers::function_types::Value;
+
+        const TOUCH: usize = 64;
+        const READ: usize = 64;
+        let (bytes, bulk, step) = bulk_fixture(TOUCH, READ);
+        let deadline = || Instant::now() + Duration::from_secs(10);
+        let run = |sandbox: &mut SmpSandbox| {
+            let regs = sandbox.boot(deadline()).unwrap();
+            assert_eq!((regs.rbx, regs.rcx), (42, 1));
+            for expected in [17, 18] {
+                let result = sandbox.call(step(), deadline()).unwrap();
+                assert_eq!(
+                    result.into_inner().unwrap().as_slice(),
+                    &[Value::UInt(expected)]
+                );
+            }
+        };
+        let mut eager = bulk_sandbox(&bytes, image::Privatization::Eager);
+        run(&mut eager);
+        run(&mut eager);
+        assert!(eager.dirty_pages().is_err());
+
+        let mut a = bulk_sandbox(&bytes, image::Privatization::HostCow);
+        let in_bulk = |pages: &[usize]| -> Vec<usize> {
+            pages
+                .iter()
+                .copied()
+                .filter(|p| (bulk..bulk + BULK_PAGES).contains(p))
+                .map(|p| p - bulk)
+                .collect()
+        };
+        a.boot(deadline()).unwrap();
+        let booted = a.dirty_pages().unwrap();
+        assert_eq!(in_bulk(&booted), (0..TOUCH).collect::<Vec<_>>());
+        assert_eq!(private_pages(&a), booted);
+        for expected in [17, 18] {
+            let result = a.call(step(), deadline()).unwrap();
+            assert_eq!(
+                result.into_inner().unwrap().as_slice(),
+                &[Value::UInt(expected)]
+            );
+        }
+        let called = a.dirty_pages().unwrap();
+        assert!(booted.iter().all(|p| called.contains(p)));
+        assert_eq!(private_pages(&a), called);
+        for page in 0..TOUCH + READ {
+            let expected = if page < TOUCH { 0x1111 << 48 } else { BULK_TAG };
+            assert_eq!(page_tag(&a, bulk + page), expected + page as u64);
+        }
+
+        let mut b = a.sibling().unwrap();
+        run(&mut b);
+        assert_eq!(
+            in_bulk(&b.dirty_pages().unwrap()),
+            (0..TOUCH).collect::<Vec<_>>()
+        );
+        assert_eq!(page_tag(&a, bulk), 0x1111 << 48);
+        assert_eq!(private_pages(&a), called);
+
+        a.boot(deadline()).unwrap();
+        let rebooted = a.dirty_pages().unwrap();
+        assert_eq!(rebooted, booted);
+        assert_eq!(private_pages(&a), rebooted);
+        for expected in [17, 18] {
+            let result = a.call(step(), deadline()).unwrap();
+            assert_eq!(
+                result.into_inner().unwrap().as_slice(),
+                &[Value::UInt(expected)]
+            );
+        }
+
+        let file = a.image().baseline().unwrap();
+        let mut page = vec![0; 4096];
+        for i in 0..BULK_PAGES {
+            file.read_exact_at(&mut page, ((bulk + i) * 4096) as u64)
+                .unwrap();
+            assert_eq!(
+                u64::from_le_bytes(page[..8].try_into().unwrap()),
+                BULK_TAG + i as u64
+            );
+            assert!(page[8..].iter().all(|b| *b == 0xa5));
+        }
+        // SAFETY: The descriptor is live.
+        let seals =
+            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(file), libc::F_GET_SEALS) };
+        let required =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        assert!(seals >= 0);
+        assert_eq!(seals & required, required);
+        assert!(file.write_at(&[0], 0).is_err());
     }
 }

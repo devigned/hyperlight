@@ -1,0 +1,179 @@
+# SMP ABI
+
+## NAME
+
+smp-abi - multi-vCPU guest/host contract
+
+## DESCRIPTION
+
+This page describes the Linux x86-64 KVM contract for guests that
+declare SMP support. The single-vCPU layout and port behavior are
+unchanged when `num_vcpus == 1`.
+
+### Capability note
+
+A guest declares SMP support in `.note.hyperlight-features` (owner
+`Hyperlight`, type 2, 16-byte little-endian descriptor):
+
+    0..8    u64  features
+    8..12   u32  cpu_maxcount
+    12..16  u32  reserved, zero
+
+The host reads the first matching note. A descriptor shorter than 16
+bytes, a malformed note stream, a missing `FEATURE_SMP` bit, or a
+`cpu_maxcount` of zero means one vCPU only. Longer descriptors and
+unknown feature bits are ignored. The effective limit is
+`min(cpu_maxcount, 64)`.
+
+* Bit 0 (`FEATURE_SMP = 1 << 0`) permits fresh SMP boot and retained
+  calls.
+* Bit 2 (`FEATURE_SMP_STOPPED_MOVE = 1 << 2`) requires bit 0 and
+  declares that the guest's warm-entry assembly and page-table roots
+  satisfy 1-to-1 stopped-machine move invariants.
+
+### Configuration and boot
+
+`SandboxConfiguration::set_num_vcpus` and `SandboxBuilder::num_vcpus`
+accept `1..=64` (`MAX_VCPUS`, default 1). For counts above 1,
+single-vCPU paths reject the guest with:
+
+* `GuestNotSmpCapable`: no valid note or missing `FEATURE_SMP`.
+* `InvalidVcpuCount`: requested count exceeds `cpu_maxcount`.
+* `MultiVcpuUnsupported`: the selected builder or backend supports one
+  vCPU only.
+
+`SandboxBuilder::build_kvm_smp(timeout)` boots an SMP ELF with 2 to 8
+vCPUs on Linux x86-64 KVM (`KVM_CAP_SPLIT_IRQCHIP` with 24 routes,
+`KVM_CAP_SIGNAL_MSI`, `KVM_CAP_EXCEPTION_PAYLOAD`, `KVM_CAP_SREGS2`,
+`KVM_CAP_XSAVE2`, `KVM_CAP_SYNC_REGS`, `KVM_CAP_IMMEDIATE_EXIT`, and
+`KVM_CAP_X86_MSR_FILTER`). Other backends return `MultiVcpuUnsupported`.
+Dynamic external mappings, debuggers, custom guest MSRs, log-level
+overrides, core dumps, and 1-to-N clone snapshots are unsupported on SMP
+sandboxes. Worker threads must leave the configured kick signal
+unblocked.
+
+`build_kvm_smp_with_initrd(timeout, gpa, bytes)` maps one non-empty
+read-only archive at a fixed GPA. At `0xFEF00000` the limit is
+`0x10BC000` bytes (below the KVM identity page). At `0x100000000` the
+limit is `0x10000000` bytes (268,435,456). Neither range may overlap the
+ELF's physical or virtual extent or scratch. The caller reports the GPA
+and unpadded length to the guest, and the guest maps those pages in its
+page tables with NX set. Trailing bytes in the final page read as zero.
+
+`build_kvm_smp_with_cpl0_syscalls(timeout, initrd)` configures a
+same-privilege x86-64 `syscall` entry before first vCPU entry. The ELF
+must define one global, non-empty `STT_FUNC` symbol
+`_hyperlight_cpl0_syscall_v1` inside a file-backed read-only executable
+segment. On each vCPU the host sets `MSR_LSTAR` to the loaded entry,
+both `MSR_STAR` selector fields to `0x08`, and `MSR_SFMASK` to
+`TF | IF | DF | NT | AC`. The guest supplies kernel `CS = 0x08` and
+`SS = 0x10`, initializes per-CPU `GS` bases, and returns with a near
+jump.
+
+### Image memory
+
+The host loads the ELF image once into a sealed `memfd`. Read-only and
+executable segments map as `KVM_MEM_READONLY` memslots. Writable
+segments map as private copy-on-write file views with
+`KVM_MEM_LOG_DIRTY_PAGES`. Re-booting an instance drops all vCPU and VM
+file descriptors and discards private writable pages with
+`MADV_DONTNEED` so subsequent accesses fault clean baseline bytes back
+in. When sealed `memfd` creation is unavailable, each boot copies
+writable segments eagerly.
+
+### Scratch metadata and transport arena
+
+Scratch-top offset `0x70` stores `num_vcpus` (`u64`). Zero reads as 1 on
+single-vCPU hosts.
+
+`TransportArena::new_smp` matches `TransportArena::new` when
+`num_vcpus == 1`. For `N > 1` it places after the mailbox: `N - 1`
+16-byte-aligned G2H rings, `VcpuStartBlock[N]`, and `VcpuIpiControl[N]`
+(64 bytes each, 64-byte aligned), padded to 4 KiB, followed by the buffer
+pools `G2H[0]`, `H2G[0]`, and `G2H[1..N]`.
+
+For 2 to 8 vCPUs the host partitions scratch into disjoint windows for
+each ring, each pool, the control blocks, and the mailbox. Only the BSP
+consumes H2G. Concurrent host functions registered with
+`register_concurrent_host_function` or
+`SandboxBuilder::concurrent_host_function` run across vCPUs without a
+per-function lock, while `FnMut` registrations serialize on their own
+mutex.
+
+### Execution, ports, and `AllEffectsSettled`
+
+At boot the BSP publishes `MailboxValue::InitComplete` and executes a
+32-bit `OUT` to port `108` (`VmAction::Halt`) with its dispatch entry in
+`RAX` and a 16-byte-aligned stack in `RSP`. On each subsequent call the
+host sets BSP `RIP` and `RSP` to that tuple, `RFLAGS = 2`, and zeroes
+other GPRs.
+
+* Port `109` (`OutBAction::VirtqNotify`): drains up to one ring of G2H
+  entries on the calling vCPU after pausing peer guest runs for queue
+  copies.
+* Port `110` (`VmAction::StartVcpu`, BSP startup only): starts AP `eax`
+  from `VcpuStartBlock[eax]` (`entry`, `resume`, `stack`, `gs`,
+  `argument`).
+* Port `111` (`VmAction::SendIpi`): injects a physical xAPIC MSI vector
+  (`32..=255`) to one online vCPU or an online target mask via
+  `KVM_SIGNAL_MSI`, latching `epoch.wake(target)` for AP targets.
+* Port `112` (`VmAction::ParkVcpu`, AP only): parks the AP until a wake
+  or relative `VcpuIpiControl.park_deadline_ns` expires. Port `0x7e` is
+  rejected.
+
+When BSP exits on `Halt(108)`, the host enters `Finishing`, kicks any
+in-run APs, waits for all admitted exit callbacks, IPIs, and queue
+copies to complete (`AllEffectsSettled`), fences non-kill kicks, and
+retires each owing vCPU's scalar 32-bit `OUT` (`0xEF` or `0xE7 ib` in
+sealed `.text`) on its owning worker thread via a single
+`KVM_RUN(immediate_exit = 1, KVM_SYNC_X86_REGS)` over a poison register
+sentinel. `ParkVcpu(112)` retirement additionally requires `IF`, `TF`,
+`DF`, `NT`, `VM`, and `AC` clear in `RFLAGS` and hardware breakpoints
+disabled in `DR7`.
+
+### Stopped-machine 1-to-1 live move (`PausedMachine`)
+
+`PausedMachine` (`application/vnd.hyperlight.paused-machine.config.v1+json`)
+represents a linear, single-use 1-to-1 move of a stopped x86-64 KVM SMP
+partition (`enable_apicv=N`) without bumping `snapshot_generation` or
+forking guest CSPRNG state. It omits `Clone` and `Copy` and is rejected
+by clone snapshot loaders.
+
+* `Sandbox::pause_kvm_smp` captures a `PausedMachine` and revokes the
+  source VM.
+* `Sandbox::resume_paused_kvm_smp` and
+  `SandboxBuilder::restore_paused_kvm_smp` stage and verify a fresh
+  destination VM from a `PausedMachine`, consuming the token once.
+* `Sandbox::move_kvm_smp` performs an atomic in-place move onto a fresh
+  KVM VM while keeping the caller's `InterruptHandle` live across
+  `Preparing -> Staging -> Replacing -> DestinationBarrier -> Active`.
+
+`CPL0` syscall guests require either `FEATURE_SMP_STOPPED_MOVE` in their
+capability note or an explicit `StoppedMoveGuestProfile` matching the
+ELF SHA-256. Sandboxes registering `hostfs` or `hostnet` functions
+require an explicit `external_resources_quiesced_guard` reporting zero
+open host handles or timers. Guests must calibrate TSC via `CPUID.15H`,
+`CPUID.0x40000010`, or `GetTscHz`.
+
+Capture and staging follow a 5-step sequence across all vCPUs:
+`MP_STATE` (`RUNNABLE`), `VCPU_EVENTS` (asserting zero exceptions on
+`CompletedBspHalt` and park continuations), 1024-byte `LAPIC` (asserting
+`TMICT == 0` and `TMCCT == 0`, preserving `IRR` and `epoch.wakes`
+independently with zero destination `KVM_SIGNAL_MSI`), `REGS` plus raw
+320-byte `SREGS2`, and `XCRS`, `max(4096, xsave2_len)` `XSAVE2`,
+`DEBUGREGS`, the 10-MSR manifest (asserting `MSR_IA32_TSC_ADJUST == 0`
+and excluding `0x3B` from `KVM_SET_MSRS`), `CPUID2`, and per-vCPU
+`KVM_SET_TSC_KHZ` installed strictly before `KVM_VCPU_TSC_OFFSET`,
+followed by semantic readback.
+
+Image and scratch memory inside `PausedMachine` use a canonical 4 KiB
+sparse page-run encoding (`HLSPB01\0`) that elides zero pages during
+single-pass capture and SHA-256 hashing, materializes only non-zero runs
+onto fresh zeroed destination mappings, merges harvested
+`KVM_GET_DIRTY_LOG` bits back into source `HostCow` backings, and
+pre-marks written destination `HostCow` pages dirty so subsequent resets
+remain exact.
+
+## SEE ALSO
+
+snapshot-versioning.md, virtio-host-guest-communication.md

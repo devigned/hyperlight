@@ -40,6 +40,9 @@ enum Action {
     Park(Option<Instant>),
 }
 
+#[cfg(test)]
+mod paused_e2e;
+
 struct WorkerCompletion<'a>(&'a mpsc::Sender<Result<kvm_regs>>);
 
 impl Drop for WorkerCompletion<'_> {
@@ -85,6 +88,8 @@ struct Boot<'a> {
     epoch: &'a super::Epoch,
     kicks: &'a super::Kicks,
     vm: &'a kvm_ioctls::VmFd,
+    #[cfg(test)]
+    msi_count: &'a std::sync::atomic::AtomicUsize,
     vcpu_mmap_size: usize,
     registry: &'a FunctionRegistry,
     startup: bool,
@@ -311,6 +316,8 @@ impl Boot<'_> {
                                 self.epoch,
                                 count,
                                 (value & 0xffff_0000) | target as u32,
+                                #[cfg(test)]
+                                self.msi_count,
                             )?;
                         }
                     }
@@ -537,6 +544,7 @@ impl Machine {
         kvm: &Kvm,
         registry: &FunctionRegistry,
         deadline: Instant,
+        #[cfg(test)] wait_for_park: bool,
     ) -> Result<kvm_regs> {
         let partition = &mut self.partition;
         partition.kicks.reset_for_epoch()?;
@@ -562,6 +570,8 @@ impl Machine {
             epoch: &epoch,
             kicks: &partition.kicks,
             vm: &partition.vm,
+            #[cfg(test)]
+            msi_count: &partition.msi_count,
             vcpu_mmap_size: partition.vcpu_mmap_size,
             registry,
             startup,
@@ -666,6 +676,13 @@ impl Machine {
                     loop {
                         match boot.step(bsp, &mut worker, &mut bsp_owed_out, &mut bsp_installed)? {
                             Action::Halt => {
+                                #[cfg(all(test, not(loom)))]
+                                if wait_for_park {
+                                    boot.epoch.wait_for_parked_aps(
+                                        boot.online.load(Ordering::Acquire) & !1,
+                                        deadline,
+                                    )?;
+                                }
                                 let owed = bsp_owed_out
                                     .take()
                                     .ok_or_else(|| new_error!("missing owed BSP Halt OUT"))?;
@@ -729,6 +746,8 @@ pub(crate) struct SmpSandbox {
     registry: std::sync::Arc<FunctionRegistry>,
     approved_stopped_move_profile: Option<StoppedMoveGuestProfile>,
     external_resources_clean: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(test)]
+    pub(super) wait_for_park: bool,
     machine: Option<Machine>,
     kvm: Kvm,
     image: std::sync::Arc<Image>,
@@ -791,12 +810,76 @@ impl SmpSandbox {
             registry: std::sync::Arc::new(registry),
             approved_stopped_move_profile: None,
             external_resources_clean: None,
+            #[cfg(test)]
+            wait_for_park: false,
             machine: None,
             image: std::sync::Arc::new(image),
             kvm,
             cfg,
             interrupt: std::sync::Arc::new(SmpInterrupt::new()),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn sibling(&self) -> Result<Self> {
+        Ok(Self {
+            initrd: self.initrd.clone(),
+            registry: self.registry.clone(),
+            approved_stopped_move_profile: self.approved_stopped_move_profile,
+            external_resources_clean: self.external_resources_clean.clone(),
+            wait_for_park: self.wait_for_park,
+            machine: None,
+            image: self.image.clone(),
+            kvm: Kvm::new().map_err(|e| new_error!("open KVM: {e}"))?,
+            cfg: self.cfg,
+            interrupt: std::sync::Arc::new(SmpInterrupt::new()),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn image(&self) -> &Image {
+        &self.image
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_sandbox(self, timeout: Duration) -> crate::Sandbox {
+        let config = self.cfg;
+        crate::Sandbox::from_smp(self, config, timeout)
+    }
+
+    #[cfg(test)]
+    pub(super) fn dirty_pages(&mut self) -> Result<Vec<usize>> {
+        let machine = self
+            .machine
+            .as_mut()
+            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        machine.partition.dirty_pages(&self.image)
+    }
+
+    #[cfg(test)]
+    pub(super) fn image_views(&self) -> Vec<(usize, &[u8])> {
+        let Some(backing) = self
+            .machine
+            .as_ref()
+            .and_then(|m| m.partition.image.as_ref())
+        else {
+            return Vec::new();
+        };
+        // SAFETY: `&self` excludes `boot` and `call` for the slices' lifetime.
+        unsafe { backing.views(&self.image) }
+    }
+
+    #[cfg(test)]
+    pub(super) fn msi_count(&self) -> usize {
+        self.machine
+            .as_ref()
+            .map_or(0, |m| m.partition.msi_count.load(Ordering::Relaxed))
+    }
+
+    #[cfg(all(test, not(loom)))]
+    pub(super) fn cpu_in_run(&self, id: usize) -> impl Fn() -> bool + use<> {
+        let interrupt = self.interrupt.clone();
+        move || interrupt.active_kicks().is_some_and(|k| k.has_target(id))
     }
 
     pub(crate) fn interrupt_handle(&self) -> std::sync::Arc<dyn InterruptHandle> {
@@ -819,6 +902,8 @@ impl SmpSandbox {
                 &self.kvm,
                 &self.registry,
                 deadline,
+                #[cfg(test)]
+                self.wait_for_park,
             )?;
             if machine
                 .mailbox
@@ -867,6 +952,8 @@ impl SmpSandbox {
                 &self.kvm,
                 &self.registry,
                 deadline,
+                #[cfg(test)]
+                self.wait_for_park,
             )?;
             crate::mem::mgr::read_bsp_result(
                 &mut machine.cpus[0].1,
