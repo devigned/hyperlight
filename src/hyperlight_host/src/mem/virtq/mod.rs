@@ -192,7 +192,6 @@ pub(crate) fn bind_smp_queues(
 }
 
 /// Serializable host consumer state for one stopped SMP partition (`H2G` and `G2H[0..N]`).
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SmpVirtqState {
@@ -200,7 +199,7 @@ pub(crate) struct SmpVirtqState {
     pub(crate) g2h: Vec<hyperlight_common::virtq::VirtqConsumerState>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
 fn smp_pool_bounds(
     layout: &SandboxMemoryLayout,
     pool_gpa: u64,
@@ -217,7 +216,7 @@ fn smp_pool_bounds(
     Ok((start, end))
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
 fn h2g_pool_validator(
     layout: &SandboxMemoryLayout,
 ) -> Result<impl Fn(u16, hyperlight_common::virtq::BufferElement) -> bool> {
@@ -238,7 +237,7 @@ fn h2g_pool_validator(
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
 fn g2h_pool_validator(
     layout: &SandboxMemoryLayout,
     id: usize,
@@ -260,7 +259,7 @@ fn g2h_pool_validator(
 
 /// Export stopped SMP consumer state across `H2G` and `G2H[0..N]`, rejecting
 /// detached chains and out-of-pool descriptor buffers.
-#[cfg(test)]
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
 pub(crate) fn export_smp_queues<'a>(
     layout: &SandboxMemoryLayout,
     h2g: &H2gConsumer,
@@ -283,7 +282,7 @@ pub(crate) fn export_smp_queues<'a>(
 
 /// Import stopped SMP consumer state onto fresh destination queues backed by
 /// an equal-sized copied scratch mapping.
-#[cfg(test)]
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
 pub(crate) fn import_smp_queues<'a>(
     layout: &SandboxMemoryLayout,
     state: &SmpVirtqState,

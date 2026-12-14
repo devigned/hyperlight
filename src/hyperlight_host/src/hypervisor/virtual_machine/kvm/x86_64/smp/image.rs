@@ -31,6 +31,9 @@ pub(super) enum Privatization {
 }
 
 pub(super) struct Image {
+    pub(super) elf_sha256: [u8; 32],
+    pub(super) guest_features: u64,
+    pub(super) stopped_move_capable: bool,
     template: ReadonlySharedMemory,
     /// Sealed baseline behind `template` under [`Privatization::HostCow`].
     baseline: Option<std::fs::File>,
@@ -46,6 +49,13 @@ pub(super) struct Image {
 pub(super) struct Initrd {
     gpa: u64,
     memory: ReadonlySharedMemory,
+}
+
+impl Initrd {
+    pub(super) fn gpa_and_sha256(&self) -> (u64, [u8; 32]) {
+        use sha2::{Digest, Sha256};
+        (self.gpa, Sha256::digest(self.memory.as_slice()).into())
+    }
 }
 
 impl Image {
@@ -83,6 +93,7 @@ impl Image {
                 "SMP boot requires a little-endian x86-64 ELF executable"
             ));
         }
+        let elf_sha256 = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
         let elf = ElfInfo::new(bytes)?;
         let count = config.get_num_vcpus();
         if !(2..=8).contains(&count) {
@@ -140,6 +151,8 @@ impl Image {
         let cpl0_syscall_entry = cpl0_syscalls
             .then(|| elf.smp_cpl0_syscall_entry(base))
             .transpose()?;
+        let guest_features = elf.guest_features().map_or(0, |f| f.features);
+        let stopped_move_capable = elf.guest_features().is_some_and(|f| f.smp_stopped_move());
 
         let mut staged = ExclusiveSharedMemory::new(len)?;
         elf.load_at(base, staged.as_mut_slice())?;
@@ -159,6 +172,9 @@ impl Image {
         };
         let tables = Self::build_tables(&layout, &segments, base)?;
         Ok(Self {
+            elf_sha256,
+            guest_features,
+            stopped_move_capable,
             template,
             baseline,
             segments,
@@ -423,6 +439,127 @@ impl Image {
         }
         Ok(partition)
     }
+
+    /// Stage same-GPA ELF memslots from sparse stopped-machine pages, pre-marking
+    /// every host-populated page in destination `HostCow` `Backing.dirty`.
+    pub(super) fn attach_paused(
+        &self,
+        mut partition: Partition,
+        live_image: &crate::sandbox::snapshot::paused::SparsePageBlob,
+        initrd: Option<&Initrd>,
+    ) -> Result<Partition> {
+        use crate::sandbox::snapshot::paused::{
+            apply_sparse_to_cow_segment, verify_sparse_readonly_range,
+        };
+
+        let invalid = |reason| crate::HyperlightError::InvalidPausedMachine { reason };
+        if partition.image.is_some()
+            || partition.scratch.mem_size() != self.layout.get_scratch_size()
+            || partition.count != self.layout.get_transport_arena().num_vcpus()
+            || partition.scratch_gpa
+                != hyperlight_common::layout::scratch_base_gpa(partition.scratch.mem_size())
+        {
+            return Err(invalid(
+                "incompatible destination SMP partition for paused image",
+            ));
+        }
+        let source = self.template.as_slice();
+        live_image.validate_with_len(source.len())?;
+        let mut cursor = 0usize;
+        for (_, range) in self.writable_slots() {
+            verify_sparse_readonly_range(live_image, source, cursor..range.start)?;
+            cursor = range.end;
+        }
+        verify_sparse_readonly_range(live_image, source, cursor..source.len())?;
+
+        let writable = || self.segments.iter().filter(|(_, perms)| perms.writable);
+        let mut backing = match &self.baseline {
+            None => Backing {
+                template: self.template.clone(),
+                writable: Writable::Eager(Vec::new()),
+            },
+            Some(file) => Backing {
+                template: self.template.clone(),
+                writable: Writable::HostCow {
+                    views: writable()
+                        .map(|(r, _)| PrivateFileView::new(file, r.start, r.len()))
+                        .collect::<std::result::Result<_, _>>()?,
+                    dirty: vec![0; self.template.mem_size().div_ceil(PAGE_SIZE * 64)],
+                },
+            },
+        };
+
+        let mut private = 0usize;
+        for (i, (r, perms)) in self.segments.iter().enumerate() {
+            let (addr, flags) = match (&mut backing.writable, perms.writable) {
+                (_, false) => (backing.template.base_addr() + r.start, KVM_MEM_READONLY),
+                (Writable::Eager(copies), true) => {
+                    let mut copy = ExclusiveSharedMemory::new(r.len())?;
+                    live_image.apply_range_to_fresh_zeroed(r.clone(), copy.as_mut_slice())?;
+                    let (_, guest) = copy.build();
+                    let addr = guest.base_addr();
+                    copies.push(guest);
+                    (addr, 0)
+                }
+                (Writable::HostCow { views, dirty }, true) => {
+                    let view = &mut views[private];
+                    private += 1;
+                    if view.mem_size() != r.len() {
+                        return Err(new_error!("SMP image backing does not match its segments"));
+                    }
+                    apply_sparse_to_cow_segment(
+                        live_image,
+                        r.start,
+                        &source[r.clone()],
+                        dirty,
+                        |off, page| {
+                            // SAFETY: `view` is exclusively owned here before any memslot or vCPU runs.
+                            unsafe { view.write_at(off, page).map_err(Into::into) }
+                        },
+                    )?;
+                    (view.base_addr(), KVM_MEM_LOG_DIRTY_PAGES)
+                }
+            };
+            let slot = kvm_userspace_memory_region {
+                slot: u32::try_from(i + 1)?,
+                flags,
+                guest_phys_addr: (self.layout.get_guest_code_gpa() + r.start) as u64,
+                memory_size: r.len() as u64,
+                userspace_addr: addr as u64,
+            };
+            // SAFETY: `partition.image` stores `backing` below and outlives `partition.vm`.
+            unsafe { partition.vm.set_user_memory_region(slot) }
+                .map_err(|e| new_error!("map paused SMP image slot {}: {e}", slot.slot))?;
+        }
+        partition.image = Some(backing);
+        if let Some(initrd) = initrd {
+            let mem = partition.initrd.insert(initrd.memory.clone());
+            let slot = kvm_userspace_memory_region {
+                slot: u32::try_from(self.segments.len() + 1)?,
+                flags: KVM_MEM_READONLY,
+                guest_phys_addr: initrd.gpa,
+                memory_size: mem.mem_size() as u64,
+                userspace_addr: mem.base_addr() as u64,
+            };
+            // SAFETY: `partition` owns the sealed mapping until after `partition.vm` drops.
+            unsafe { partition.vm.set_user_memory_region(slot) }
+                .map_err(|e| new_error!("map paused SMP initrd: {e}"))?;
+        }
+        Ok(partition)
+    }
+
+    pub(super) fn baseline_len(&self) -> usize {
+        self.template.mem_size()
+    }
+
+    /// Writable segments as `(slot, image range)`.
+    fn writable_slots(&self) -> impl Iterator<Item = (u32, &Range<usize>)> {
+        self.segments
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, perms))| perms.writable)
+            .map(|(i, (r, _))| (i as u32 + 1, r))
+    }
 }
 
 /// Memory behind one partition's image slots. The partition's VM must drop first.
@@ -453,6 +590,71 @@ impl Backing {
 }
 
 impl Partition {
+    /// Capture sparse live image pages for a stopped-machine move in a single pass,
+    /// merging harvested `KVM_GET_DIRTY_LOG` bits back into source `HostCow` `Backing.dirty`.
+    ///
+    /// # Safety
+    ///
+    /// All vCPU workers and host callbacks must have stopped and joined.
+    pub(super) unsafe fn capture_live_image_sparse(
+        &mut self,
+        image: &Image,
+    ) -> Result<crate::sandbox::snapshot::paused::SparsePageBlob> {
+        use crate::sandbox::snapshot::paused::SparsePageBuilder;
+
+        if let Some(Backing {
+            writable: Writable::HostCow { dirty, .. },
+            ..
+        }) = &mut self.image
+        {
+            for (slot, r) in image.writable_slots() {
+                let log = self
+                    .vm
+                    .get_dirty_log(slot, r.len())
+                    .map_err(|e| new_error!("harvest SMP dirty log for slot {slot}: {e}"))?;
+                crate::sandbox::snapshot::paused::merge_slot_dirty_log(
+                    dirty,
+                    r.start / PAGE_SIZE,
+                    r.len() / PAGE_SIZE,
+                    &log,
+                )?;
+            }
+        }
+        let template = image.template.as_slice();
+        let mut builder = SparsePageBuilder::new(template.len())?;
+        let backing = self
+            .image
+            .as_mut()
+            .ok_or_else(|| new_error!("missing image backing"))?;
+        let mut cursor = 0usize;
+        match &mut backing.writable {
+            Writable::HostCow { views, .. } => {
+                for ((_, range), view) in image.writable_slots().zip(views.iter()) {
+                    if cursor < range.start {
+                        builder.push_slice(&template[cursor..range.start])?;
+                    }
+                    // SAFETY: All workers and callbacks have stopped and joined.
+                    let src = unsafe { view.as_slice() };
+                    builder.push_slice(src)?;
+                    cursor = range.end;
+                }
+            }
+            Writable::Eager(copies) => {
+                for ((_, range), copy) in image.writable_slots().zip(copies.iter_mut()) {
+                    if cursor < range.start {
+                        builder.push_slice(&template[cursor..range.start])?;
+                    }
+                    copy.with_contents(|src| builder.push_slice(src))??;
+                    cursor = range.end;
+                }
+            }
+        }
+        if cursor < template.len() {
+            builder.push_slice(&template[cursor..])?;
+        }
+        builder.finish()
+    }
+
     pub(super) fn into_backing(self) -> Option<Backing> {
         let Self { vm, image, .. } = self;
         drop(vm);

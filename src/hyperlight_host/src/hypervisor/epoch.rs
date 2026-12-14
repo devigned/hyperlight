@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use sync::{AtomicOrdering, AtomicU64, Condvar, Mutex};
 
-use crate::mem::shared_mem::{HostSharedMemory, ScratchLeaseToken, ScratchReservation};
+use crate::mem::shared_mem::HostSharedMemory;
+#[cfg(test)]
+use crate::mem::shared_mem::{ScratchLeaseToken, ScratchReservation};
 use crate::{Result, new_error};
 
 #[cfg(not(loom))]
@@ -217,6 +219,7 @@ impl State {
 }
 
 pub(crate) struct Epoch {
+    #[cfg(test)]
     scratch: ScratchReservation,
     state: Mutex<State>,
     changed: Condvar,
@@ -227,7 +230,10 @@ impl Epoch {
         if !(2..=8).contains(&count) {
             return Err(new_error!("SMP epoch requires two through eight vCPUs"));
         }
+        #[cfg(not(test))]
+        let _ = scratch;
         Ok(Self {
+            #[cfg(test)]
             scratch: scratch.scratch_reservation(),
             state: Mutex::new(State {
                 #[cfg(test)]
@@ -299,7 +305,7 @@ impl Epoch {
         self.changed.notify_all();
     }
 
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn tombstoned(&self) -> bool {
         self.state.lock().tombstoned
     }
@@ -311,6 +317,7 @@ impl Epoch {
 
     /// Close admission before selecting targets. Forbidden while `finishing` is
     /// still active prior to `AllEffectsSettled` unless killed or aborted.
+    #[cfg(test)]
     pub(crate) fn close(&self) -> u8 {
         let mut state = self.state.lock();
         debug_assert!(
@@ -324,6 +331,7 @@ impl Epoch {
     }
 
     /// Checked close that refuses to clear `finishing` prior to `AllEffectsSettled`.
+    #[cfg(test)]
     pub(crate) fn close_checked(&self) -> Result<u8> {
         let mut state = self.state.lock();
         if state.finishing && !state.killed && !state.aborted {
@@ -510,6 +518,7 @@ impl Epoch {
 
     /// Return the original mapping's reservation only after every worker
     /// is idle. Forbidden while `finishing == true` prior to `AllEffectsSettled`.
+    #[cfg(test)]
     pub(crate) fn drain(&self) -> Result<ScratchLeaseToken> {
         self.close_checked()?;
         self.wait_idle();
@@ -966,6 +975,7 @@ impl SmpInterrupt {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
         matches!(*self.slot.lock(), InterruptSlot::Idle)
     }

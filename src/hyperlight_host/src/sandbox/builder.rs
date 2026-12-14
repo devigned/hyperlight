@@ -94,6 +94,8 @@ pub struct SandboxBuilder {
     mapped_file_cow: Vec<(std::path::PathBuf, u64)>,
     mapped_memory_regions: Vec<MemoryRegion>,
     guest_log_level: Option<LevelFilter>,
+    stopped_move_profile: Option<super::snapshot::StoppedMoveGuestProfile>,
+    external_resources_clean: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl SandboxBuilder {
@@ -128,7 +130,29 @@ impl SandboxBuilder {
             mapped_file_cow: Vec::new(),
             mapped_memory_regions: Vec::new(),
             guest_log_level: None,
+            stopped_move_profile: None,
+            external_resources_clean: None,
         }
+    }
+
+    /// Approve a verified guest ELF SHA-256 profile for 1-to-1 stopped-machine
+    /// live moves (including `CPL0` syscall guests).
+    pub fn stopped_move_profile(
+        mut self,
+        profile: super::snapshot::StoppedMoveGuestProfile,
+    ) -> Self {
+        self.stopped_move_profile = Some(profile);
+        self
+    }
+
+    /// Register a predicate reporting whether external `hostfs`/`hostnet` handles
+    /// and host timers are empty (`true` = zero open handles/timers).
+    pub fn external_resources_quiesced_guard(
+        mut self,
+        guard: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        self.external_resources_clean = Some(guard);
+        self
     }
 
     /// Build a sandbox running the guest binary at `path`, an ELF file.
@@ -193,13 +217,16 @@ impl SandboxBuilder {
             GuestBinary::Buffer(bytes) => bytes,
             GuestBinary::FilePath(path) => std::fs::read(path)?,
         };
-        SmpSandbox::new(
+        let mut smp = SmpSandbox::new(
             bytes,
             self.cfg,
             self.host_funcs.into_inner(),
             initrd,
             cpl0_syscalls,
-        )
+        )?;
+        smp.set_approved_stopped_move_profile(self.stopped_move_profile);
+        smp.set_external_resources_clean_guard(self.external_resources_clean);
+        Ok(smp)
     }
 
     /// Boot an SMP ELF on Linux x86-64 KVM with 2 to 8 vCPUs.
@@ -268,6 +295,34 @@ impl SandboxBuilder {
         })
     }
 
+    /// Consume a linear 1-to-1 [`PausedMachine`](super::snapshot::PausedMachine)
+    /// into a fresh x86-64 KVM SMP sandbox without bumping `snapshot_generation`.
+    pub fn restore_paused_kvm_smp(
+        self,
+        paused: super::snapshot::PausedMachine,
+        timeout: std::time::Duration,
+        initrd: Option<(u64, Vec<u8>)>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        {
+            if timeout.is_zero() {
+                return Err(crate::new_error!("SMP operation timeout must be positive"));
+            }
+            let config = self.cfg;
+            let mut cpu = self.prepare_smp_reference(initrd, cpl0_syscalls)?;
+            cpu.resume_from_token(paused)?;
+            Ok(Sandbox::from_smp(cpu, config, timeout))
+        }
+        #[cfg(not(all(kvm, target_arch = "x86_64")))]
+        {
+            let _ = (paused, timeout, initrd, cpl0_syscalls);
+            Err(crate::HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            })
+        }
+    }
+
     /// Create the sandbox.
     #[allow(deprecated)]
     pub fn build(self) -> Result<Sandbox> {
@@ -278,6 +333,8 @@ impl SandboxBuilder {
             mapped_file_cow,
             mapped_memory_regions,
             guest_log_level,
+            stopped_move_profile: _,
+            external_resources_clean: _,
         } = self;
 
         let mut sandbox = match source {
@@ -814,6 +871,91 @@ mod tests {
         assert!(matches!(
             result,
             Err(crate::HyperlightError::MultiVcpuUnsupported { requested: 2 })
+        ));
+    }
+
+    #[cfg(not(all(kvm, target_arch = "x86_64")))]
+    #[test]
+    #[allow(deprecated)]
+    fn stopped_machine_move_returns_typed_not_supported_off_kvm_smp() {
+        use crate::mem::layout::SandboxMemoryLayout;
+        use crate::mem::shared_mem::ExclusiveSharedMemory;
+        use crate::mem::virtq::{VirtqSnapshot, bind_smp_queues, export_smp_queues};
+        use crate::sandbox::SandboxConfiguration;
+        use crate::sandbox::snapshot::paused::{
+            CAP_EXCEPTION_PAYLOAD, CAP_IMMEDIATE_EXIT, CAP_SIGNAL_MSI, CAP_SPLIT_IRQCHIP,
+            CAP_SREGS2, CAP_SYNC_REGS, CAP_XSAVE2, MT_PAUSED_MACHINE_CONFIG_V1,
+            MT_PAUSED_MACHINE_IMAGE_V1, MT_PAUSED_MACHINE_SCRATCH_V1,
+            PAUSED_MACHINE_FORMAT_VERSION, PausedCapabilityProfile, PausedMachine,
+            PausedMachineConfig, PausedMachineInner, SparsePageBlob, StoppedMoveGuestProfile,
+        };
+
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_num_vcpus(2).unwrap();
+        let layout = SandboxMemoryLayout::new(cfg, PAGE_SIZE).unwrap();
+        let size = layout.get_scratch_size();
+        let host = ExclusiveSharedMemory::new(size).unwrap().build().0;
+        VirtqSnapshot::bootstrap(&layout)
+            .unwrap()
+            .write_rings(&layout, |src, off| Ok(host.copy_from_slice(src, off)?))
+            .unwrap();
+        let (g2h, h2g, _c, _m) =
+            bind_smp_queues(&layout, &host, host.acquire_scratch_lease().unwrap()).unwrap();
+        let virtq = export_smp_queues(&layout, &h2g, g2h.iter()).unwrap();
+        drop((g2h, h2g, _c, _m));
+        let scratch = SparsePageBlob::from_slice(&vec![0u8; size]).unwrap();
+        let image = SparsePageBlob::from_slice(&vec![0u8; PAGE_SIZE]).unwrap();
+        let paused = PausedMachine::new(PausedMachineInner {
+            config: PausedMachineConfig {
+                media_type: MT_PAUSED_MACHINE_CONFIG_V1.into(),
+                image_media_type: MT_PAUSED_MACHINE_IMAGE_V1.into(),
+                scratch_media_type: MT_PAUSED_MACHINE_SCRATCH_V1.into(),
+                format_version: PAUSED_MACHINE_FORMAT_VERSION,
+                guest_features: 1,
+                elf_sha256: [0; 32],
+                image_sha256: image.compute_sha256(),
+                scratch_sha256: scratch.compute_sha256(),
+                initrd_gpa_and_sha256: None,
+                cpl0_syscall_entry: None,
+                scratch_size: size,
+                transport: [0; 6],
+                num_vcpus: 0,
+                wakes: 0,
+                next_cid: 1,
+                dispatch: (0x4000, 0x8000),
+                has_get_tsc_hz: true,
+                profile: PausedCapabilityProfile {
+                    signal_msi_cap: CAP_SIGNAL_MSI,
+                    sync_regs_cap: CAP_SYNC_REGS,
+                    split_irqchip_cap: CAP_SPLIT_IRQCHIP,
+                    split_irqchip_routes: 24,
+                    immediate_exit_cap: CAP_IMMEDIATE_EXIT,
+                    exception_payload_cap: CAP_EXCEPTION_PAYLOAD,
+                    sregs2_cap: CAP_SREGS2,
+                    xsave2_cap: CAP_XSAVE2,
+                    xsave2_len: 4096,
+                    disabled_quirks2: 0,
+                    apicv_disabled: true,
+                },
+                virtq,
+                vcpus: Vec::new(),
+            },
+            host_functions: Default::default(),
+            image,
+            scratch,
+            continuations: Vec::new(),
+        })
+        .unwrap();
+
+        let res = SandboxBuilder::from_bytes([])
+            .num_vcpus(2)
+            .unwrap()
+            .stopped_move_profile(StoppedMoveGuestProfile::from_elf_sha256([0; 32]))
+            .external_resources_quiesced_guard(std::sync::Arc::new(|| true))
+            .restore_paused_kvm_smp(paused, std::time::Duration::from_secs(1), None, false);
+        assert!(matches!(
+            res,
+            Err(crate::HyperlightError::NotSupported { .. })
         ));
     }
 

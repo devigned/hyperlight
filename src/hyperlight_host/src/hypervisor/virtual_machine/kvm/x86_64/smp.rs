@@ -6,20 +6,28 @@
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hyperlight_common::outb::{OutBAction, VmAction};
 use kvm_bindings::{
     KVM_CAP_DISABLE_QUIRKS2, KVM_CAP_EXCEPTION_PAYLOAD, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_SREGS2,
-    KVM_CAP_SYNC_REGS, KVM_CAP_XSAVE2, KVM_MP_STATE_RUNNABLE, KVM_SYNC_X86_REGS,
-    KVM_X86_QUIRK_SLOT_ZAP_ALL, kvm_enable_cap, kvm_mp_state, kvm_regs, kvm_sregs2,
-    kvm_userspace_memory_region,
+    KVM_CAP_SYNC_REGS, KVM_CAP_XSAVE2, KVM_MP_STATE_RUNNABLE, KVM_SYNC_X86_REGS, KVM_VCPU_TSC_CTRL,
+    KVM_VCPU_TSC_OFFSET, KVM_X86_QUIRK_SLOT_ZAP_ALL, kvm_device_attr, kvm_enable_cap, kvm_mp_state,
+    kvm_regs, kvm_sregs2, kvm_userspace_memory_region, kvm_xsave,
 };
 use kvm_ioctls::{Cap, Kvm, VcpuFd, VmFd};
 use parking_lot::Mutex;
-use vmm_sys_util::ioctl::ioctl_with_mut_ref;
-use vmm_sys_util::ioctl_ior_nr;
+use vmm_sys_util::ioctl::{ioctl_with_mut_ptr, ioctl_with_mut_ref, ioctl_with_ptr, ioctl_with_ref};
+use vmm_sys_util::{ioctl_ior_nr, ioctl_iow_nr};
 
 use crate::hypervisor::epoch::{Epoch, EpochKicker};
 use crate::mem::shared_mem::{HostSharedMemory, SharedMemory};
+use crate::sandbox::snapshot::paused::{
+    CAP_EXCEPTION_PAYLOAD, CAP_IMMEDIATE_EXIT, CAP_SIGNAL_MSI, CAP_SPLIT_IRQCHIP, CAP_SREGS2,
+    CAP_SYNC_REGS, CAP_XSAVE2, POISON_GPRS, PausedCapabilityProfile, PausedGprs,
+    SREGS2_APIC_BASE_OFF, SREGS2_BYTES_LEN, SREGS2_CR0_OFF, SREGS2_CR2_OFF, SREGS2_CR3_OFF,
+    SREGS2_CR4_OFF, SREGS2_CR8_OFF, SREGS2_CS_BASE_OFF, SREGS2_CS_DPL_OFF, SREGS2_CS_L_OFF,
+    SREGS2_CS_PRESENT_OFF, SREGS2_EFER_OFF, SREGS2_FS_BASE_OFF, SREGS2_GDT_OFF, SREGS2_GS_BASE_OFF,
+    SREGS2_IDT_OFF, SREGS2_TR_OFF, X86_CR0_PE_PG, X86_EFER_LME_LMA, decode_scalar_out_bytes,
+    verify_scalar_out_completion, verify_scalar_out_hygiene,
+};
 use crate::{HyperlightError, Result, new_error};
 
 mod boot;
@@ -28,129 +36,53 @@ pub(crate) use boot::SmpSandbox;
 
 const KVMIO: libc::c_uint = 0xae;
 ioctl_ior_nr!(KVM_GET_SREGS2_IOCTL, KVMIO, 0xcc, kvm_sregs2);
+ioctl_iow_nr!(KVM_SET_SREGS2_IOCTL, KVMIO, 0xcd, kvm_sregs2);
+ioctl_ior_nr!(KVM_GET_XSAVE2_IOCTL, KVMIO, 0xcf, kvm_xsave);
+ioctl_iow_nr!(KVM_SET_XSAVE_IOCTL, KVMIO, 0xa5, kvm_xsave);
+ioctl_iow_nr!(KVM_SET_DEVICE_ATTR_IOCTL, KVMIO, 0xe1, kvm_device_attr);
+ioctl_iow_nr!(KVM_GET_DEVICE_ATTR_IOCTL, KVMIO, 0xe2, kvm_device_attr);
+ioctl_iow_nr!(KVM_HAS_DEVICE_ATTR_IOCTL, KVMIO, 0xe3, kvm_device_attr);
 
-pub(super) const FORBIDDEN_PIO_PORT: u16 = 0x7e;
-const X86_EFLAGS_TF: u64 = 1 << 8;
-const X86_EFLAGS_RF: u64 = 1 << 16;
-const PARK_FORBIDDEN_RFLAGS: u64 = 0x0006_4700;
-const PARK_FORBIDDEN_DR7: u64 = 0x20ff;
-const X86_CR0_PE_PG: u64 = 0x8000_0001;
-const X86_EFER_LME_LMA: u64 = 0x0000_0500;
-
-pub(super) const POISON_REGS: kvm_regs = kvm_regs {
-    rax: 0xdead_ead0_0000_0001,
-    rbx: 0xdead_ead0_0000_0002,
-    rcx: 0xdead_ead0_0000_0003,
-    rdx: 0xdead_ead0_0000_0004,
-    rsi: 0xdead_ead0_0000_0005,
-    rdi: 0xdead_ead0_0000_0006,
-    rsp: 0xdead_ead0_0000_0007,
-    rbp: 0xdead_ead0_0000_0008,
-    r8: 0xdead_ead0_0000_0009,
-    r9: 0xdead_ead0_0000_000a,
-    r10: 0xdead_ead0_0000_000b,
-    r11: 0xdead_ead0_0000_000c,
-    r12: 0xdead_ead0_0000_000d,
-    r13: 0xdead_ead0_0000_000e,
-    r14: 0xdead_ead0_0000_000f,
-    r15: 0xdead_ead0_0000_0010,
-    rip: 0xdead_0000_dead_0002,
-    rflags: u64::MAX,
+const _: () = {
+    use std::mem::offset_of;
+    assert!(size_of::<kvm_sregs2>() == SREGS2_BYTES_LEN);
+    assert!(size_of::<kvm_xsave>() == 4096);
+    assert!(size_of::<kvm_device_attr>() == 24);
+    assert!(
+        offset_of!(kvm_sregs2, cs) + offset_of!(kvm_bindings::kvm_segment, base)
+            == SREGS2_CS_BASE_OFF
+    );
+    assert!(
+        offset_of!(kvm_sregs2, cs) + offset_of!(kvm_bindings::kvm_segment, present)
+            == SREGS2_CS_PRESENT_OFF
+    );
+    assert!(
+        offset_of!(kvm_sregs2, cs) + offset_of!(kvm_bindings::kvm_segment, dpl)
+            == SREGS2_CS_DPL_OFF
+    );
+    assert!(
+        offset_of!(kvm_sregs2, cs) + offset_of!(kvm_bindings::kvm_segment, l) == SREGS2_CS_L_OFF
+    );
+    assert!(
+        offset_of!(kvm_sregs2, fs) + offset_of!(kvm_bindings::kvm_segment, base)
+            == SREGS2_FS_BASE_OFF
+    );
+    assert!(
+        offset_of!(kvm_sregs2, gs) + offset_of!(kvm_bindings::kvm_segment, base)
+            == SREGS2_GS_BASE_OFF
+    );
+    assert!(offset_of!(kvm_sregs2, tr) == SREGS2_TR_OFF);
+    assert!(offset_of!(kvm_sregs2, gdt) == SREGS2_GDT_OFF);
+    assert!(offset_of!(kvm_sregs2, idt) == SREGS2_IDT_OFF);
+    assert!(offset_of!(kvm_sregs2, cr0) == SREGS2_CR0_OFF);
+    assert!(offset_of!(kvm_sregs2, cr2) == SREGS2_CR2_OFF);
+    assert!(offset_of!(kvm_sregs2, cr3) == SREGS2_CR3_OFF);
+    assert!(offset_of!(kvm_sregs2, cr4) == SREGS2_CR4_OFF);
+    assert!(offset_of!(kvm_sregs2, cr8) == SREGS2_CR8_OFF);
+    assert!(offset_of!(kvm_sregs2, efer) == SREGS2_EFER_OFF);
+    assert!(offset_of!(kvm_sregs2, apic_base) == SREGS2_APIC_BASE_OFF);
+    assert!(offset_of!(kvm_bindings::kvm_vcpu_events, exception_has_payload) == 55);
 };
-
-fn gprs_all_equal(a: &kvm_regs, b: &kvm_regs) -> bool {
-    non_rip_gprs_equal(a, b) && a.rip == b.rip && a.rflags == b.rflags
-}
-
-fn non_rip_gprs_equal(a: &kvm_regs, b: &kvm_regs) -> bool {
-    [
-        a.rax, a.rbx, a.rcx, a.rdx, a.rsi, a.rdi, a.rsp, a.rbp, a.r8, a.r9, a.r10, a.r11, a.r12,
-        a.r13, a.r14, a.r15,
-    ] == [
-        b.rax, b.rbx, b.rcx, b.rdx, b.rsi, b.rdi, b.rsp, b.rbp, b.r8, b.r9, b.r10, b.r11, b.r12,
-        b.r13, b.r14, b.r15,
-    ]
-}
-
-pub(super) fn is_poison_regs(r: &kvm_regs) -> bool {
-    gprs_all_equal(r, &POISON_REGS)
-}
-
-pub(super) fn decode_scalar_out_bytes(
-    bytes: &[u8],
-    rdx: u64,
-    port: u16,
-    cpu_id: usize,
-    startup: bool,
-) -> Result<u64> {
-    let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
-    if port == FORBIDDEN_PIO_PORT {
-        return Err(invalid("forbidden PIO port 0x7e"));
-    }
-    let allowed = match port {
-        p if p == VmAction::Halt as u16 => cpu_id == 0,
-        p if p == OutBAction::VirtqNotify as u16 => cpu_id < 8,
-        p if p == VmAction::StartVcpu as u16 => cpu_id == 0 && startup,
-        p if p == VmAction::SendIpi as u16 => cpu_id < 8,
-        p if p == VmAction::ParkVcpu as u16 => (1..8).contains(&cpu_id),
-        _ => false,
-    };
-    if !allowed {
-        return Err(invalid("disallowed scalar OUT port for vCPU or epoch role"));
-    }
-    match bytes {
-        [0xef, ..] if (rdx & 0xffff) == u64::from(port) => Ok(1),
-        [0xe7, imm, ..] if u16::from(*imm) == port => Ok(2),
-        _ => Err(invalid(
-            "instruction at RIP is not a native scalar 32-bit OUT",
-        )),
-    }
-}
-
-fn verify_scalar_out_hygiene(rflags: u64, port: u16, dr7: u64) -> Result<()> {
-    if (rflags & X86_EFLAGS_TF) != 0 {
-        return Err(HyperlightError::InvalidPausedMachine {
-            reason: "scalar OUT completion requires RFLAGS.TF == 0",
-        });
-    }
-    if port == VmAction::ParkVcpu as u16 {
-        if (rflags & PARK_FORBIDDEN_RFLAGS) != 0 {
-            return Err(HyperlightError::InvalidPausedMachine {
-                reason: "ParkVcpu(112) requires IF, TF, DF, NT, VM and AC clear in RFLAGS",
-            });
-        }
-        if (dr7 & PARK_FORBIDDEN_DR7) != 0 {
-            return Err(HyperlightError::InvalidPausedMachine {
-                reason: "ParkVcpu(112) requires hardware debug traps disabled in DR7",
-            });
-        }
-    }
-    Ok(())
-}
-
-fn verify_scalar_out_completion(old: &kvm_regs, new: &kvm_regs, insn_len: u64) -> Result<()> {
-    let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
-    if !matches!(insn_len, 1 | 2) {
-        return Err(invalid("invalid scalar OUT instruction length"));
-    }
-    if is_poison_regs(new) {
-        return Err(invalid(
-            "KVM_RUN returned without syncing registers over poison sentinel",
-        ));
-    }
-    if !non_rip_gprs_equal(old, new) {
-        return Err(invalid("scalar OUT completion mutated a non-RIP GPR"));
-    }
-    if old.rip.checked_add(insn_len) != Some(new.rip) {
-        return Err(invalid(
-            "scalar OUT completion did not advance RIP by instruction length",
-        ));
-    }
-    if new.rflags != (old.rflags & !X86_EFLAGS_RF) {
-        return Err(invalid("scalar OUT completion produced unexpected RFLAGS"));
-    }
-    Ok(())
-}
 
 pub(super) fn get_sregs2(fd: &VcpuFd) -> Result<kvm_sregs2> {
     // SAFETY: `kvm_sregs2` is a plain C UAPI struct. Zeroing initializes all padding bytes.
@@ -164,6 +96,168 @@ pub(super) fn get_sregs2(fd: &VcpuFd) -> Result<kvm_sregs2> {
         ));
     }
     Ok(sregs2)
+}
+
+pub(super) fn set_sregs2(fd: &VcpuFd, sregs2: &kvm_sregs2) -> Result<()> {
+    // SAFETY: `fd` is a valid KVM vCPU fd and `sregs2` points to a valid 320-byte `kvm_sregs2`.
+    let rc = unsafe { ioctl_with_ref(fd, KVM_SET_SREGS2_IOCTL(), sregs2) };
+    if rc < 0 {
+        return Err(new_error!(
+            "KVM_SET_SREGS2 failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn get_xsave2(fd: &VcpuFd, xsave2_len: usize) -> Result<Vec<u32>> {
+    if xsave2_len == 0 || !xsave2_len.is_multiple_of(4) {
+        return Err(new_error!(
+            "invalid KVM_CAP_XSAVE2 byte length {xsave2_len}"
+        ));
+    }
+    let words = xsave2_len.max(size_of::<kvm_xsave>()) / 4;
+    let mut buf = vec![0u32; words];
+    // SAFETY: `buf` is zero-initialized, `u32`-aligned, and at least `max(4096, xsave2_len)` bytes.
+    let rc = unsafe {
+        ioctl_with_mut_ptr(
+            fd,
+            KVM_GET_XSAVE2_IOCTL(),
+            buf.as_mut_ptr().cast::<kvm_xsave>(),
+        )
+    };
+    if rc < 0 {
+        return Err(new_error!(
+            "KVM_GET_XSAVE2 failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(buf)
+}
+
+pub(super) fn set_xsave_dynamic(fd: &VcpuFd, xsave2_len: usize, words: &[u32]) -> Result<()> {
+    let expected = xsave2_len.max(size_of::<kvm_xsave>()) / 4;
+    if xsave2_len == 0 || !xsave2_len.is_multiple_of(4) || words.len() != expected {
+        return Err(new_error!(
+            "XSAVE buffer length {} words does not match max(4096, {xsave2_len})",
+            words.len()
+        ));
+    }
+    // SAFETY: `words` is `u32`-aligned and covers `max(4096, guest_fpu.uabi_size)` bytes.
+    let rc = unsafe {
+        ioctl_with_ptr(
+            fd,
+            KVM_SET_XSAVE_IOCTL(),
+            words.as_ptr().cast::<kvm_xsave>(),
+        )
+    };
+    if rc < 0 {
+        return Err(new_error!(
+            "KVM_SET_XSAVE failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn has_vcpu_tsc_offset(fd: &VcpuFd) -> bool {
+    let attr = kvm_device_attr {
+        flags: 0,
+        group: KVM_VCPU_TSC_CTRL,
+        attr: u64::from(KVM_VCPU_TSC_OFFSET),
+        addr: 0,
+    };
+    // SAFETY: `fd` is a valid KVM vCPU fd and `KVM_HAS_DEVICE_ATTR` does not dereference `addr`.
+    unsafe { ioctl_with_ref(fd, KVM_HAS_DEVICE_ATTR_IOCTL(), &attr) == 0 }
+}
+
+pub(super) fn get_vcpu_tsc_offset(fd: &VcpuFd) -> Result<u64> {
+    let mut offset = 0u64;
+    let attr = kvm_device_attr {
+        flags: 0,
+        group: KVM_VCPU_TSC_CTRL,
+        attr: u64::from(KVM_VCPU_TSC_OFFSET),
+        addr: (&raw mut offset) as u64,
+    };
+    // SAFETY: `attr.addr` points to initialized stack `u64` storage valid for the ioctl.
+    let rc = unsafe { ioctl_with_ref(fd, KVM_GET_DEVICE_ATTR_IOCTL(), &attr) };
+    if rc < 0 {
+        return Err(new_error!(
+            "KVM_GET_DEVICE_ATTR(KVM_VCPU_TSC_OFFSET): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(offset)
+}
+
+pub(super) fn set_vcpu_tsc_offset(fd: &VcpuFd, offset: u64) -> Result<()> {
+    let val = offset;
+    let attr = kvm_device_attr {
+        flags: 0,
+        group: KVM_VCPU_TSC_CTRL,
+        attr: u64::from(KVM_VCPU_TSC_OFFSET),
+        addr: (&raw const val) as u64,
+    };
+    // SAFETY: `attr.addr` points to initialized stack `u64` storage valid for the ioctl.
+    let rc = unsafe { ioctl_with_ref(fd, KVM_SET_DEVICE_ATTR_IOCTL(), &attr) };
+    if rc < 0 {
+        return Err(new_error!(
+            "KVM_SET_DEVICE_ATTR(KVM_VCPU_TSC_OFFSET): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn probe_intel_apicv_disabled() -> bool {
+    std::fs::read_to_string("/sys/module/kvm_intel/parameters/enable_apicv")
+        .is_ok_and(|s| s.trim() == "N")
+}
+
+pub(super) fn regs_to_paused(r: &kvm_regs) -> PausedGprs {
+    PausedGprs {
+        rax: r.rax,
+        rbx: r.rbx,
+        rcx: r.rcx,
+        rdx: r.rdx,
+        rsi: r.rsi,
+        rdi: r.rdi,
+        rsp: r.rsp,
+        rbp: r.rbp,
+        r8: r.r8,
+        r9: r.r9,
+        r10: r.r10,
+        r11: r.r11,
+        r12: r.r12,
+        r13: r.r13,
+        r14: r.r14,
+        r15: r.r15,
+        rip: r.rip,
+        rflags: r.rflags,
+    }
+}
+
+pub(super) fn paused_to_regs(r: &PausedGprs) -> kvm_regs {
+    kvm_regs {
+        rax: r.rax,
+        rbx: r.rbx,
+        rcx: r.rcx,
+        rdx: r.rdx,
+        rsi: r.rsi,
+        rdi: r.rdi,
+        rsp: r.rsp,
+        rbp: r.rbp,
+        r8: r.r8,
+        r9: r.r9,
+        r10: r.r10,
+        r11: r.r11,
+        r12: r.r12,
+        r13: r.r13,
+        r14: r.r14,
+        r15: r.r15,
+        rip: r.rip,
+        rflags: r.rflags,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -192,6 +286,9 @@ pub(super) struct Partition {
     scratch_gpa: u64,
     scratch: HostSharedMemory,
     count: usize,
+    xsave2_len: usize,
+    disabled_quirks2: u64,
+    apicv_disabled: bool,
     vcpu_mmap_size: usize,
     kicks: std::sync::Arc<Kicks>,
     epoch: std::sync::Arc<Epoch>,
@@ -299,6 +396,22 @@ impl Drop for Registered<'_> {
 }
 
 impl Partition {
+    pub(super) fn capability_profile(&self) -> PausedCapabilityProfile {
+        PausedCapabilityProfile {
+            signal_msi_cap: CAP_SIGNAL_MSI,
+            sync_regs_cap: CAP_SYNC_REGS,
+            split_irqchip_cap: CAP_SPLIT_IRQCHIP,
+            split_irqchip_routes: 24,
+            immediate_exit_cap: CAP_IMMEDIATE_EXIT,
+            exception_payload_cap: CAP_EXCEPTION_PAYLOAD,
+            sregs2_cap: CAP_SREGS2,
+            xsave2_cap: CAP_XSAVE2,
+            xsave2_len: self.xsave2_len,
+            disabled_quirks2: self.disabled_quirks2,
+            apicv_disabled: self.apicv_disabled && probe_intel_apicv_disabled(),
+        }
+    }
+
     fn send_ipi(vm: &VmFd, epoch: &Epoch, count: usize, payload: u32) -> Result<()> {
         let target = payload & 0xffff;
         let vector = payload >> 16;
@@ -330,6 +443,18 @@ impl Partition {
         scratch: HostSharedMemory,
         gpa: u64,
         config: &crate::sandbox::SandboxConfiguration,
+    ) -> Result<Self> {
+        Self::new_with_quirks(kvm, count, scratch, gpa, config, None)
+    }
+
+    #[allow(deprecated)]
+    pub(super) fn new_with_quirks(
+        kvm: &Kvm,
+        count: usize,
+        scratch: HostSharedMemory,
+        gpa: u64,
+        config: &crate::sandbox::SandboxConfiguration,
+        required_quirks2: Option<u64>,
     ) -> Result<Self> {
         if kvm.get_api_version() != 12 {
             return Err(new_error!("unexpected KVM API version"));
@@ -381,6 +506,7 @@ impl Partition {
                 "missing or misaligned KVM_CAP_XSAVE2(208): {xsave2_raw}"
             ));
         }
+        let xsave2_len = xsave2_raw as usize;
 
         let supported_quirks = vm.check_extension_raw(KVM_CAP_DISABLE_QUIRKS2.into());
         let supported_quirks_mask = if supported_quirks > 0 {
@@ -388,7 +514,17 @@ impl Partition {
         } else {
             0
         };
-        let disabled_quirks2 = supported_quirks_mask & u64::from(KVM_X86_QUIRK_SLOT_ZAP_ALL);
+        let disabled_quirks2 = match required_quirks2 {
+            Some(mask) => {
+                if mask & !supported_quirks_mask != 0 {
+                    return Err(new_error!(
+                        "destination KVM lacks source DISABLE_QUIRKS2 mask {mask:#x}"
+                    ));
+                }
+                mask
+            }
+            None => supported_quirks_mask & u64::from(KVM_X86_QUIRK_SLOT_ZAP_ALL),
+        };
         if disabled_quirks2 != 0 {
             vm.enable_cap(&kvm_enable_cap {
                 cap: KVM_CAP_DISABLE_QUIRKS2,
@@ -440,6 +576,7 @@ impl Partition {
             .map_err(|e| new_error!("map SMP scratch: {e}"))?;
         crate::signal_handlers::setup_signal_handlers(config)?;
         let epoch = std::sync::Arc::new(Epoch::new(count, &scratch)?);
+        let apicv_disabled = probe_intel_apicv_disabled();
         let _ = vm.as_raw_fd();
         Ok(Self {
             epoch,
@@ -449,6 +586,9 @@ impl Partition {
             scratch_gpa: gpa,
             scratch,
             count,
+            xsave2_len,
+            disabled_quirks2,
+            apicv_disabled,
             vcpu_mmap_size,
             kicks: std::sync::Arc::new(Kicks {
                 signal: libc::SIGRTMIN() + i32::from(config.get_interrupt_vcpu_sigrtmin_offset()),
@@ -708,7 +848,7 @@ impl Cpu<'_> {
             let (run_err, new_regs) = {
                 {
                     let run = self.fd.get_kvm_run();
-                    run.s.regs.regs = POISON_REGS;
+                    run.s.regs.regs = paused_to_regs(&POISON_GPRS);
                     run.request_interrupt_window = 0;
                     run.kvm_valid_regs = u64::from(KVM_SYNC_X86_REGS);
                     run.kvm_dirty_regs = 0;
@@ -728,7 +868,11 @@ impl Cpu<'_> {
                 (run_err, synced)
             };
             run_err?;
-            verify_scalar_out_completion(&owed.old_regs, &new_regs, insn_len)?;
+            verify_scalar_out_completion(
+                &regs_to_paused(&owed.old_regs),
+                &regs_to_paused(&new_regs),
+                insn_len,
+            )?;
             Ok(new_regs)
         })?
     }
@@ -739,5 +883,21 @@ impl Cpu<'_> {
                 mp_state: KVM_MP_STATE_RUNNABLE,
             })
             .map_err(|e| new_error!("set runnable MP state: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uapi_sregs2_xsave2_and_device_attr_ioctl_numbers_match_kernel() {
+        assert_eq!(KVM_GET_SREGS2_IOCTL() as u32, 0x8140_aecc);
+        assert_eq!(KVM_SET_SREGS2_IOCTL() as u32, 0x4140_aecd);
+        assert_eq!(KVM_GET_XSAVE2_IOCTL() as u32, 0x9000_aecf);
+        assert_eq!(KVM_SET_XSAVE_IOCTL() as u32, 0x5000_aea5);
+        assert_eq!(KVM_SET_DEVICE_ATTR_IOCTL() as u32, 0x4018_aee1);
+        assert_eq!(KVM_GET_DEVICE_ATTR_IOCTL() as u32, 0x4018_aee2);
+        assert_eq!(KVM_HAS_DEVICE_ATTR_IOCTL() as u32, 0x4018_aee3);
     }
 }

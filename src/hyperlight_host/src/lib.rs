@@ -130,6 +130,8 @@ pub use sandbox::builder::SandboxBuilder;
 /// A collection of host functions that can be supplied to a sandbox
 /// constructor (e.g. [`Sandbox::from_snapshot`]).
 pub use sandbox::host_funcs::HostFunctions;
+/// Linear single-use 1-to-1 stopped-machine token and guest profile approval.
+pub use sandbox::snapshot::{FrozenContinuation, PausedMachine, StoppedMoveGuestProfile};
 /// The re-export for the `GuestBinary` type
 pub use sandbox::uninitialized::GuestBinary;
 

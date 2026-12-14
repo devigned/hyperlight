@@ -1365,10 +1365,10 @@ unsafe impl Send for HostSharedMemory {}
 pub(crate) struct ScratchLeaseToken(Arc<AtomicU8>);
 
 /// Reservation authority without byte access to the mapping.
-#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+#[cfg(test)]
 pub(crate) struct ScratchReservation(Arc<AtomicU8>);
 
-#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+#[cfg(test)]
 impl ScratchReservation {
     pub(crate) fn acquire(&self) -> Result<ScratchLeaseToken> {
         ScratchLeaseToken::acquire(&self.0)
@@ -1478,15 +1478,16 @@ impl ScratchRuns {
 }
 
 /// Read authority over a stopped partition. Existing windows keep their reservation.
-#[cfg(test)]
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
 pub(crate) struct FrozenScratch {
     owner: HostSharedMemory,
     window: Arc<HostWindow>,
     retired: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
 impl FrozenScratch {
+    #[cfg(test)]
     pub(crate) fn copy_to_slice(&self, dst: &mut [u8], offset: usize) -> Result<()> {
         bounds_check!(offset, dst.len(), self.owner.mem_size());
         // SAFETY: PARTITIONED excludes unrestricted access. FROZEN excludes
@@ -1501,13 +1502,24 @@ impl FrozenScratch {
         Ok(())
     }
 
+    /// Borrow the stopped scratch mapping as a read-only slice while `FROZEN` holds.
+    #[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn with_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        // SAFETY: `PARTITIONED` excludes unrestricted `HostSharedMemory` access, and
+        // `FROZEN` excludes every window copy and guest run for the lifetime of `self`.
+        let slice =
+            unsafe { std::slice::from_raw_parts(self.owner.base_ptr(), self.owner.mem_size()) };
+        f(slice)
+    }
+
     /// Stale windows may outlive their VM but cannot access the retired partition.
+    #[cfg(test)]
     pub(crate) fn retire(mut self) {
         self.retired = true;
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
 impl Drop for FrozenScratch {
     fn drop(&mut self) {
         if !self.retired {
@@ -1540,7 +1552,7 @@ impl Drop for ScratchLeaseToken {
 }
 
 impl HostSharedMemory {
-    #[cfg(test)]
+    #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
     pub(crate) fn freeze_partition(&self, control: &Self) -> Result<FrozenScratch> {
         let window = control
             .window
@@ -1866,7 +1878,7 @@ impl HostSharedMemory {
         ScratchLeaseToken::acquire(&self.region.lease)
     }
 
-    #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+    #[cfg(test)]
     pub(crate) fn scratch_reservation(&self) -> ScratchReservation {
         ScratchReservation(self.region.lease.clone())
     }
@@ -2367,6 +2379,32 @@ impl PrivateFileView {
         };
         if ret != 0 {
             return Err(SharedMemoryError::MadviseFailed(Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    ///
+    /// No vCPU may write the view while the slice lives.
+    pub(crate) unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: The caller excludes concurrent writers. The range is mapped.
+        unsafe { std::slice::from_raw_parts(self.base_addr() as *const u8, self.mem_size()) }
+    }
+
+    /// Copy `src` into this private file view at `offset` before any vCPU runs.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold exclusive ownership of this view with no vCPU running.
+    pub(crate) unsafe fn write_at(&mut self, offset: usize, src: &[u8]) -> Result<()> {
+        bounds_check!(offset, src.len(), self.mem_size());
+        // SAFETY: Bounds checked above. Caller guarantees no concurrent vCPU or host access.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                (self.base_addr() as *mut u8).add(offset),
+                src.len(),
+            );
         }
         Ok(())
     }
