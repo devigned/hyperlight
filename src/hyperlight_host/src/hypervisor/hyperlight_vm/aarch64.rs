@@ -3,6 +3,8 @@
 
 // TODO(aarch64): implement arch-specific HyperlightVm methods
 
+#[cfg(gdb)]
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
@@ -17,9 +19,11 @@ use crate::hypervisor::LinuxInterruptHandle;
 #[cfg(target_os = "windows")]
 use crate::hypervisor::WindowsInterruptHandle;
 #[cfg(gdb)]
-use crate::hypervisor::gdb::{DebugCommChannel, DebugMsg, DebugResponse};
+use crate::hypervisor::gdb::{DebugCommChannel, DebugMsg, DebugResponse, DebuggableVm};
 use crate::hypervisor::hyperlight_vm::get_guest_log_filter;
 use crate::hypervisor::regs::{CommonRegisters, CommonSpecialRegisters};
+#[cfg(not(gdb))]
+use crate::hypervisor::virtual_machine::VirtualMachine;
 #[cfg(hvf)]
 use crate::hypervisor::virtual_machine::hvf::HvfVm;
 #[cfg(kvm)]
@@ -27,8 +31,7 @@ use crate::hypervisor::virtual_machine::kvm::KvmVm;
 #[cfg(target_os = "windows")]
 use crate::hypervisor::virtual_machine::whp::WhpVm;
 use crate::hypervisor::virtual_machine::{
-    HypervisorType, RegisterError, ResetVcpuError, VirtualMachine, VmError,
-    get_available_hypervisor,
+    HypervisorType, RegisterError, ResetVcpuError, VmError, get_available_hypervisor,
 };
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{GuestSharedMemory, HostSharedMemory};
@@ -50,10 +53,12 @@ impl HyperlightVm {
         rsp_gva: u64,
         page_size: usize,
         #[cfg_attr(target_os = "windows", allow(unused_variables))] config: &SandboxConfiguration,
-        #[cfg(gdb)] _gdb_conn: Option<DebugCommChannel<DebugResponse, DebugMsg>>,
+        #[cfg(gdb)] gdb_conn: Option<DebugCommChannel<DebugResponse, DebugMsg>>,
         #[cfg(feature = "mem_profile")] _trace_info: MemTraceInfo,
     ) -> std::result::Result<Self, CreateHyperlightVmError> {
-        // TODO: support gdb on aarch64
+        #[cfg(gdb)]
+        type VmType = Box<dyn DebuggableVm>;
+        #[cfg(not(gdb))]
         type VmType = Box<dyn VirtualMachine>;
         #[cfg(hvf)]
         let interrupt_handle: Arc<dyn InterruptHandleImpl> =
@@ -105,11 +110,35 @@ impl HyperlightVm {
 
             vm_can_reset_vcpu,
             pending_tlb_flush: false,
+            #[cfg(gdb)]
+            gdb_conn,
+            #[cfg(gdb)]
+            sw_breakpoints: HashMap::new(),
+            #[cfg(gdb)]
+            one_shot_entry_bp: None,
             #[cfg(crashdump)]
             guest_core_dump: config.get_guest_core_dump(),
         };
         ret.update_snapshot_mapping(snapshot_mem)?;
         ret.update_scratch_mapping(scratch_mem)?;
+
+        #[cfg(gdb)]
+        if ret.gdb_conn.is_some() {
+            ret.send_dbg_msg(DebugResponse::InterruptHandle(ret.interrupt_handle.clone()))?;
+            ret.vm.set_debug(true).map_err(VmError::Debug)?;
+            let entry_addr = match next_action {
+                NextAction::Initialise(addr) | NextAction::Call(addr) => Some(addr),
+                #[cfg(test)]
+                NextAction::None => None,
+            };
+            if let Some(addr) = entry_addr {
+                ret.vm
+                    .add_hw_breakpoint(addr)
+                    .map_err(CreateHyperlightVmError::AddHwBreakpoint)?;
+                ret.one_shot_entry_bp = Some(addr);
+            }
+        }
+
         Ok(ret)
     }
 

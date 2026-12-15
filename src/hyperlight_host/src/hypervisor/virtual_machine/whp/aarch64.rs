@@ -914,6 +914,55 @@ impl Vcpu for WhpVm {
     }
 }
 
+#[cfg(gdb)]
+impl crate::hypervisor::gdb::DebuggableVm for WhpVm {
+    fn translate_gva(
+        &self,
+        gva: u64,
+    ) -> std::result::Result<u64, crate::hypervisor::gdb::DebugError> {
+        let _ = gva;
+        Err(crate::hypervisor::gdb::DebugError::NotSupported(
+            "WHP AArch64 GDB stub is not implemented",
+        ))
+    }
+
+    fn set_debug(
+        &mut self,
+        _enable: bool,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        Err(crate::hypervisor::gdb::DebugError::NotSupported(
+            "WHP AArch64 GDB stub is not implemented",
+        ))
+    }
+
+    fn set_single_step(
+        &mut self,
+        _enable: bool,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        Err(crate::hypervisor::gdb::DebugError::NotSupported(
+            "WHP AArch64 GDB stub is not implemented",
+        ))
+    }
+
+    fn add_hw_breakpoint(
+        &mut self,
+        _addr: u64,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        Err(crate::hypervisor::gdb::DebugError::NotSupported(
+            "WHP AArch64 GDB stub is not implemented",
+        ))
+    }
+
+    fn remove_hw_breakpoint(
+        &mut self,
+        _addr: u64,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        Err(crate::hypervisor::gdb::DebugError::NotSupported(
+            "WHP AArch64 GDB stub is not implemented",
+        ))
+    }
+}
+
 impl Drop for WhpVm {
     fn drop(&mut self) {
         // Clean up file mappings

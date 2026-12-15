@@ -395,3 +395,52 @@ impl Vcpu for KvmVm {
         Ok(())
     }
 }
+
+#[cfg(gdb)]
+impl crate::hypervisor::gdb::DebuggableVm for KvmVm {
+    fn translate_gva(
+        &self,
+        gva: u64,
+    ) -> std::result::Result<u64, crate::hypervisor::gdb::DebugError> {
+        let _ = gva;
+        Err(crate::hypervisor::gdb::DebugError::NotSupported(
+            "KVM AArch64 GDB stub is not implemented",
+        ))
+    }
+
+    fn set_debug(
+        &mut self,
+        _enable: bool,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        Err(crate::hypervisor::gdb::DebugError::NotSupported(
+            "KVM AArch64 GDB stub is not implemented",
+        ))
+    }
+
+    fn set_single_step(
+        &mut self,
+        _enable: bool,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        Err(crate::hypervisor::gdb::DebugError::NotSupported(
+            "KVM AArch64 GDB stub is not implemented",
+        ))
+    }
+
+    fn add_hw_breakpoint(
+        &mut self,
+        _addr: u64,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        Err(crate::hypervisor::gdb::DebugError::NotSupported(
+            "KVM AArch64 GDB stub is not implemented",
+        ))
+    }
+
+    fn remove_hw_breakpoint(
+        &mut self,
+        _addr: u64,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        Err(crate::hypervisor::gdb::DebugError::NotSupported(
+            "KVM AArch64 GDB stub is not implemented",
+        ))
+    }
+}

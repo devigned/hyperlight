@@ -26,6 +26,8 @@ use crate::hypervisor::virtual_machine::{HypervisorError, RegisterError, Virtual
 use crate::mem::memory_region::MemoryRegion;
 use crate::mem::mgr::{BackingSource, SandboxMemoryManager};
 use crate::mem::shared_mem::HostSharedMemory;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use crate::mem::shared_mem::SharedMemory;
 
 #[derive(Debug, Error)]
 pub enum GdbTargetError {
@@ -145,25 +147,49 @@ impl<'a> DebugMemoryView<'a> {
                 .shared_mem
                 .write_layer(layer_index, backing.offset, data)
                 .map_err(|e| DebugMemoryAccessError::CopyFailed(Box::new(e))),
-            BackingSource::Scratch => self
-                .mem_mgr
-                .scratch_mem
-                .copy_from_slice(data, backing.offset)
-                .map_err(|e| DebugMemoryAccessError::CopyFailed(Box::new(e.into()))),
+            BackingSource::Scratch => {
+                self.mem_mgr
+                    .scratch_mem
+                    .copy_from_slice(data, backing.offset)
+                    .map_err(|e| DebugMemoryAccessError::CopyFailed(Box::new(e.into())))?;
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if !data.is_empty() {
+                    unsafe extern "C" {
+                        fn sys_icache_invalidate(start: *mut core::ffi::c_void, len: usize);
+                    }
+                    // SAFETY: `copy_from_slice` verified `[backing.offset, + data.len())` is within `scratch_mem`.
+                    unsafe {
+                        sys_icache_invalidate(
+                            (self.mem_mgr.scratch_mem.base_addr() + backing.offset)
+                                as *mut core::ffi::c_void,
+                            data.len(),
+                        );
+                    }
+                }
+                Ok(())
+            }
             BackingSource::Dynamic(_) => Err(DebugMemoryAccessError::WriteToReadOnly),
         }
     }
 }
 
 /// Defines the possible reasons for which a vCPU can be stopped when debugging
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VcpuStopReason {
     Crash,
     DoneStep,
     HwBp,
     SwBp,
     Interrupt,
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     Unknown,
+}
+
+/// Per-thread resume action requested by GDB (`vCont`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadResumeAction {
+    Continue,
+    Step,
 }
 
 /// Enumerates the possible actions that a debugger can ask from a Hypervisor
@@ -171,16 +197,32 @@ pub enum VcpuStopReason {
 pub(crate) enum DebugMsg {
     AddHwBreakpoint(u64),
     AddSwBreakpoint(u64),
-    Continue,
     DisableDebug,
     GetCodeSectionOffset,
-    ReadAddr(u64, usize),
-    ReadRegisters,
+    ListThreads,
+    ReadAddr {
+        tid: u32,
+        gva: u64,
+        len: usize,
+    },
+    ReadRegisters {
+        tid: u32,
+    },
     RemoveHwBreakpoint(u64),
     RemoveSwBreakpoint(u64),
-    Step,
-    WriteAddr(u64, Vec<u8>),
-    WriteRegisters(Box<(CommonRegisters, CommonFpu)>),
+    Resume {
+        actions: Vec<(u32, ThreadResumeAction)>,
+        scheduler_lock: bool,
+    },
+    WriteAddr {
+        tid: u32,
+        gva: u64,
+        data: Vec<u8>,
+    },
+    WriteRegisters {
+        tid: u32,
+        regs: Box<(CommonRegisters, CommonFpu)>,
+    },
 }
 
 /// Enumerates the possible responses that a hypervisor can provide to a debugger
@@ -188,18 +230,18 @@ pub(crate) enum DebugMsg {
 pub(crate) enum DebugResponse {
     AddHwBreakpoint(bool),
     AddSwBreakpoint(bool),
-    Continue,
     DisableDebug,
     ErrorOccurred,
     GetCodeSectionOffset(u64),
     NotAllowed,
     InterruptHandle(Arc<dyn InterruptHandle>),
+    ListThreads(Vec<u8>),
     ReadAddr(Vec<u8>),
     ReadRegisters(Box<(CommonRegisters, CommonFpu)>),
     RemoveHwBreakpoint(bool),
     RemoveSwBreakpoint(bool),
-    Step,
-    VcpuStopped(VcpuStopReason),
+    Resume,
+    VcpuStopped(u32, VcpuStopReason),
     WriteAddr,
     WriteRegisters,
 }
@@ -214,6 +256,8 @@ pub enum DebugError {
         enable: bool,
         inner: HypervisorError,
     },
+    #[error("Guest debugging is not supported on this backend: {0}")]
+    NotSupported(&'static str),
     #[error("Register operation failed: {0}")]
     Register(#[from] RegisterError),
     #[error("Maximum hardware breakpoints ({0}) exceeded")]
@@ -318,7 +362,7 @@ pub(crate) fn create_gdb_thread(
 
             // Waits for vCPU to stop at entrypoint breakpoint
             let msg = target.recv()?;
-            if let DebugResponse::VcpuStopped(_) = msg {
+            if let DebugResponse::VcpuStopped(..) = msg {
                 event_loop_thread(debugger, &mut target);
             } else {
                 return Err(GdbTargetError::UnexpectedMessage);
@@ -339,7 +383,7 @@ mod tests {
     fn test_gdb_debug_comm_channel() {
         let (gdb_conn, hyp_conn) = DebugCommChannel::<DebugMsg, DebugResponse>::unbounded();
 
-        let msg = DebugMsg::ReadRegisters;
+        let msg = DebugMsg::ReadRegisters { tid: 1 };
         let res = gdb_conn.send(msg);
         assert!(res.is_ok());
 

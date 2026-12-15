@@ -15,20 +15,19 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
+#[cfg(gdb)]
+use debug::ProcessDebugRequestError;
 use hyperlight_common::log_level::GuestLogFilter;
 use tracing_core::LevelFilter;
 
 use crate::HyperlightError;
 #[cfg(gdb)]
-use crate::hypervisor::gdb::DebuggableVm;
-#[cfg(gdb)]
-use crate::hypervisor::gdb::arch::VcpuStopReasonError;
+use crate::hypervisor::gdb::arch::{SW_BP_SIZE, VcpuStopReasonError};
 #[cfg(gdb)]
 use crate::hypervisor::gdb::{
-    DebugCommChannel, DebugError, DebugMsg, DebugResponse, GdbTargetError, VcpuStopReason,
+    DebugCommChannel, DebugError, DebugMemoryAccessError, DebugMsg, DebugResponse, DebuggableVm,
+    GdbTargetError, ThreadResumeAction, VcpuStopReason,
 };
-#[cfg(gdb)]
-use crate::hypervisor::hyperlight_vm::x86_64::debug::ProcessDebugRequestError;
 #[cfg(not(gdb))]
 use crate::hypervisor::virtual_machine::VirtualMachine;
 use crate::hypervisor::virtual_machine::{
@@ -390,7 +389,7 @@ pub(crate) struct HyperlightVm {
     #[cfg(gdb)]
     pub(super) gdb_conn: Option<DebugCommChannel<DebugResponse, DebugMsg>>,
     #[cfg(gdb)]
-    pub(super) sw_breakpoints: HashMap<u64, u8>, // addr -> original instruction
+    pub(super) sw_breakpoints: HashMap<u64, [u8; SW_BP_SIZE]>,
     /// One-shot hw breakpoint installed at the entry address when gdb is
     /// enabled, so the gdb stub gets a `VcpuStopped` to enter its event
     /// loop on the first vCPU run after construction. Cleared by the
@@ -705,24 +704,35 @@ impl HyperlightVm {
             //    - CANCEL_BIT will be set. Cancellation is deferred to the next iteration.
             //    - Signals will not be sent
             match exit_reason {
-                #[cfg(gdb)]
+                #[cfg(all(gdb, target_arch = "x86_64"))]
                 Ok(VmExit::Debug { dr6, exception }) => {
-                    // Classify the debug exit. `vcpu_stop_reason` is a
-                    // pure classifier and has no side effects on the VM.
                     let stop_reason = crate::hypervisor::gdb::arch::vcpu_stop_reason(
                         self.vm.as_ref(),
                         dr6,
                         exception,
                     )?;
-                    // Remove the one-shot entry breakpoint installed by
-                    // `HyperlightVm::new` the first time it fires so it
-                    // does not interfere with later user-installed
-                    // breakpoints at the same address.
                     if matches!(stop_reason, VcpuStopReason::HwBp)
                         && let Some(entry_addr) = self.one_shot_entry_bp
                     {
                         let rip = self.vm.regs().map_err(VcpuStopReasonError::GetRegs)?.rip;
                         if rip == entry_addr {
+                            self.vm
+                                .remove_hw_breakpoint(entry_addr)
+                                .map_err(VcpuStopReasonError::RemoveHwBreakpoint)?;
+                            self.one_shot_entry_bp = None;
+                        }
+                    }
+                    if let Err(e) = self.handle_debug(mem_mgr, stop_reason) {
+                        break Err(e.into());
+                    }
+                }
+                #[cfg(all(gdb, target_arch = "aarch64"))]
+                Ok(VmExit::Debug { stop_reason }) => {
+                    if matches!(stop_reason, VcpuStopReason::HwBp)
+                        && let Some(entry_addr) = self.one_shot_entry_bp
+                    {
+                        let pc = self.vm.regs().map_err(VcpuStopReasonError::GetRegs)?.pc;
+                        if pc == entry_addr {
                             self.vm
                                 .remove_hw_breakpoint(entry_addr)
                                 .map_err(VcpuStopReasonError::RemoveHwBreakpoint)?;
@@ -872,6 +882,320 @@ impl HyperlightVm {
         }
 
         Ok(())
+    }
+
+    #[cfg(gdb)]
+    pub(super) fn handle_debug(
+        &mut self,
+        mem_mgr: &SandboxMemoryManager<HostSharedMemory>,
+        stop_reason: VcpuStopReason,
+    ) -> std::result::Result<(), HandleDebugError> {
+        use crate::hypervisor::gdb::DebugMemoryView;
+
+        if self.gdb_conn.is_none() {
+            return Err(HandleDebugError::DebugNotEnabled);
+        }
+
+        let mem_access =
+            DebugMemoryView::new(mem_mgr, self.get_mapped_regions().cloned().collect());
+
+        match stop_reason {
+            VcpuStopReason::Crash => {
+                self.send_dbg_msg(DebugResponse::VcpuStopped(1, stop_reason))?;
+
+                loop {
+                    let req = self.recv_dbg_msg()?;
+                    let mut deny_continue = false;
+                    let mut detach = false;
+
+                    let response = match req {
+                        DebugMsg::DisableDebug => {
+                            detach = true;
+                            DebugResponse::DisableDebug
+                        }
+                        DebugMsg::Resume { .. } => {
+                            deny_continue = true;
+                            DebugResponse::NotAllowed
+                        }
+                        DebugMsg::AddHwBreakpoint(_)
+                        | DebugMsg::AddSwBreakpoint(_)
+                        | DebugMsg::RemoveHwBreakpoint(_)
+                        | DebugMsg::RemoveSwBreakpoint(_)
+                        | DebugMsg::WriteAddr { .. }
+                        | DebugMsg::WriteRegisters { .. } => DebugResponse::NotAllowed,
+                        _ => match self.process_dbg_request(req, &mem_access) {
+                            Ok(response) => response,
+                            Err(ProcessDebugRequestError::ReadMemory(
+                                DebugMemoryAccessError::TranslateGuestAddress(_),
+                            ))
+                            | Err(ProcessDebugRequestError::Debug(DebugError::TranslateGva(_))) => {
+                                DebugResponse::ErrorOccurred
+                            }
+                            Err(e) => return Err(HandleDebugError::ProcessRequest(e)),
+                        },
+                    };
+
+                    self.send_dbg_msg(response)?;
+                    if deny_continue {
+                        self.send_dbg_msg(DebugResponse::VcpuStopped(1, VcpuStopReason::Crash))?;
+                    }
+                    if detach {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                self.send_dbg_msg(DebugResponse::VcpuStopped(1, stop_reason))?;
+
+                loop {
+                    let req = match self.recv_dbg_msg() {
+                        Ok(req) => req,
+                        Err(_) => {
+                            self.restore_all_sw_breakpoints(&mem_access);
+                            let _ = self.vm.set_debug(false);
+                            self.gdb_conn = None;
+                            break;
+                        }
+                    };
+                    let response = match self.process_dbg_request(req, &mem_access) {
+                        Ok(response) => response,
+                        Err(ProcessDebugRequestError::ReadMemory(
+                            DebugMemoryAccessError::TranslateGuestAddress(_),
+                        ))
+                        | Err(ProcessDebugRequestError::Debug(DebugError::TranslateGva(_))) => {
+                            DebugResponse::ErrorOccurred
+                        }
+                        Err(e) => return Err(HandleDebugError::ProcessRequest(e)),
+                    };
+
+                    let cont = matches!(
+                        response,
+                        DebugResponse::Resume | DebugResponse::DisableDebug
+                    );
+
+                    if self.send_dbg_msg(response).is_err() {
+                        self.restore_all_sw_breakpoints(&mem_access);
+                        let _ = self.vm.set_debug(false);
+                        self.gdb_conn = None;
+                        break;
+                    }
+                    if cont {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(gdb)]
+pub(super) mod debug {
+    use super::{HyperlightVm, RecvDbgMsgError, SendDbgMsgError, ThreadResumeAction};
+    use crate::hypervisor::gdb::arch::{SW_BP, SW_BP_SIZE};
+    use crate::hypervisor::gdb::{
+        DebugError, DebugMemoryAccessError, DebugMemoryView, DebugMsg, DebugResponse,
+    };
+    use crate::hypervisor::virtual_machine::VmError;
+
+    /// Errors that can occur during GDB debug request processing
+    #[derive(Debug, thiserror::Error)]
+    pub enum ProcessDebugRequestError {
+        #[error("Debug is not enabled")]
+        DebugNotEnabled,
+        #[error("VM operation error: {0}")]
+        Vm(#[from] VmError),
+        #[error("Debug operation error: {0}")]
+        Debug(#[from] DebugError),
+        #[error("Address {0:#x} is not a software breakpoint")]
+        SwBreakpointNotFound(u64),
+        #[error("Invalid debugger thread id {0}")]
+        InvalidThread(u32),
+        #[error("Failed to read memory: {0}")]
+        ReadMemory(#[from] DebugMemoryAccessError),
+        #[error("Failed to write memory: {0}")]
+        WriteMemory(DebugMemoryAccessError),
+    }
+
+    impl HyperlightVm {
+        pub(crate) fn process_dbg_request(
+            &mut self,
+            req: DebugMsg,
+            mem_access: &DebugMemoryView<'_>,
+        ) -> std::result::Result<DebugResponse, ProcessDebugRequestError> {
+            if self.gdb_conn.is_none() {
+                return Err(ProcessDebugRequestError::DebugNotEnabled);
+            }
+            match req {
+                DebugMsg::AddHwBreakpoint(addr) => Ok(DebugResponse::AddHwBreakpoint(
+                    self.vm.add_hw_breakpoint(addr).is_ok(),
+                )),
+                DebugMsg::AddSwBreakpoint(addr) => Ok(DebugResponse::AddSwBreakpoint(
+                    self.add_sw_breakpoint(addr, mem_access).is_ok(),
+                )),
+                DebugMsg::DisableDebug => {
+                    self.restore_all_sw_breakpoints(mem_access);
+                    self.vm.set_debug(false)?;
+                    Ok(DebugResponse::DisableDebug)
+                }
+                DebugMsg::GetCodeSectionOffset => Ok(DebugResponse::GetCodeSectionOffset(
+                    mem_access.code_section_offset(),
+                )),
+                DebugMsg::ListThreads => Ok(DebugResponse::ListThreads(vec![1])),
+                DebugMsg::ReadAddr { tid, gva, len } => {
+                    if tid != 1 {
+                        return Ok(DebugResponse::ErrorOccurred);
+                    }
+                    let mut data = vec![0u8; len];
+                    self.read_addrs(gva, &mut data, mem_access)?;
+                    Ok(DebugResponse::ReadAddr(data))
+                }
+                DebugMsg::ReadRegisters { tid } => {
+                    if tid != 1 {
+                        return Ok(DebugResponse::ErrorOccurred);
+                    }
+                    let regs = self.vm.regs().map_err(VmError::Register)?;
+                    let fpu = self.vm.fpu().map_err(VmError::Register)?;
+                    Ok(DebugResponse::ReadRegisters(Box::new((regs, fpu))))
+                }
+                DebugMsg::RemoveHwBreakpoint(addr) => Ok(DebugResponse::RemoveHwBreakpoint(
+                    self.vm.remove_hw_breakpoint(addr).is_ok(),
+                )),
+                DebugMsg::RemoveSwBreakpoint(addr) => Ok(DebugResponse::RemoveSwBreakpoint(
+                    self.remove_sw_breakpoint(addr, mem_access).is_ok(),
+                )),
+                DebugMsg::Resume {
+                    actions,
+                    scheduler_lock,
+                } => {
+                    let action = actions
+                        .iter()
+                        .find(|(tid, _)| *tid == 1)
+                        .map(|(_, a)| *a)
+                        .or((!scheduler_lock).then_some(ThreadResumeAction::Continue));
+                    let Some(action) = action else {
+                        return Err(ProcessDebugRequestError::InvalidThread(0));
+                    };
+                    self.vm
+                        .set_single_step(matches!(action, ThreadResumeAction::Step))?;
+                    Ok(DebugResponse::Resume)
+                }
+                DebugMsg::WriteAddr { tid, gva, data } => {
+                    if tid != 1 {
+                        return Ok(DebugResponse::ErrorOccurred);
+                    }
+                    self.write_addrs(gva, &data, mem_access)?;
+                    Ok(DebugResponse::WriteAddr)
+                }
+                DebugMsg::WriteRegisters {
+                    tid,
+                    regs: boxed_regs,
+                } => {
+                    if tid != 1 {
+                        return Ok(DebugResponse::ErrorOccurred);
+                    }
+                    let (regs, fpu) = boxed_regs.as_ref();
+                    self.vm.set_regs(regs).map_err(VmError::Register)?;
+                    self.vm.set_fpu(fpu).map_err(VmError::Register)?;
+                    Ok(DebugResponse::WriteRegisters)
+                }
+            }
+        }
+
+        pub(crate) fn recv_dbg_msg(&mut self) -> std::result::Result<DebugMsg, RecvDbgMsgError> {
+            let gdb_conn = self
+                .gdb_conn
+                .as_mut()
+                .ok_or(RecvDbgMsgError::DebugNotEnabled)?;
+            Ok(gdb_conn.recv()?)
+        }
+
+        pub(crate) fn send_dbg_msg(
+            &mut self,
+            cmd: DebugResponse,
+        ) -> std::result::Result<(), SendDbgMsgError> {
+            let gdb_conn = self
+                .gdb_conn
+                .as_mut()
+                .ok_or(SendDbgMsgError::DebugNotEnabled)?;
+            Ok(gdb_conn.send(cmd)?)
+        }
+
+        fn read_addrs(
+            &mut self,
+            mut gva: u64,
+            mut data: &mut [u8],
+            mem_access: &DebugMemoryView<'_>,
+        ) -> std::result::Result<(), ProcessDebugRequestError> {
+            while !data.is_empty() {
+                let gpa = self.vm.translate_gva(gva)?;
+                let read_len = std::cmp::min(
+                    data.len(),
+                    page_size::get() - (gpa as usize & (page_size::get() - 1)),
+                );
+                mem_access.read(&mut data[..read_len], gpa)?;
+                data = &mut data[read_len..];
+                gva += read_len as u64;
+            }
+            Ok(())
+        }
+
+        fn write_addrs(
+            &mut self,
+            mut gva: u64,
+            mut data: &[u8],
+            mem_access: &DebugMemoryView<'_>,
+        ) -> std::result::Result<(), ProcessDebugRequestError> {
+            while !data.is_empty() {
+                let gpa = self.vm.translate_gva(gva)?;
+                let write_len = std::cmp::min(
+                    data.len(),
+                    page_size::get() - (gpa as usize & (page_size::get() - 1)),
+                );
+                mem_access
+                    .write(&data[..write_len], gpa)
+                    .map_err(ProcessDebugRequestError::WriteMemory)?;
+                data = &data[write_len..];
+                gva += write_len as u64;
+            }
+            Ok(())
+        }
+
+        fn add_sw_breakpoint(
+            &mut self,
+            gva: u64,
+            mem_access: &DebugMemoryView<'_>,
+        ) -> std::result::Result<(), ProcessDebugRequestError> {
+            if self.sw_breakpoints.contains_key(&gva) {
+                return Ok(());
+            }
+            let mut save_data = [0u8; SW_BP_SIZE];
+            self.read_addrs(gva, &mut save_data[..], mem_access)?;
+            self.write_addrs(gva, &SW_BP, mem_access)?;
+            self.sw_breakpoints.insert(gva, save_data);
+            Ok(())
+        }
+
+        pub(super) fn restore_all_sw_breakpoints(&mut self, mem_access: &DebugMemoryView<'_>) {
+            let entries: Vec<(u64, [u8; SW_BP_SIZE])> = self.sw_breakpoints.drain().collect();
+            for (gva, saved) in entries {
+                let _ = self.write_addrs(gva, &saved, mem_access);
+            }
+        }
+
+        fn remove_sw_breakpoint(
+            &mut self,
+            gva: u64,
+            mem_access: &DebugMemoryView<'_>,
+        ) -> std::result::Result<(), ProcessDebugRequestError> {
+            if let Some(saved_data) = self.sw_breakpoints.remove(&gva) {
+                self.write_addrs(gva, &saved_data, mem_access)?;
+                Ok(())
+            } else {
+                Err(ProcessDebugRequestError::SwBreakpointNotFound(gva))
+            }
+        }
     }
 }
 

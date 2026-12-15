@@ -192,6 +192,8 @@ pub(crate) enum VmExit {
         dr6: u64,
         #[cfg(target_arch = "x86_64")]
         exception: u32,
+        #[cfg(target_arch = "aarch64")]
+        stop_reason: crate::hypervisor::gdb::VcpuStopReason,
     },
     /// The vCPU has halted
     Halt(),

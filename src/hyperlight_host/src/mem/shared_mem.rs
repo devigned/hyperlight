@@ -2278,7 +2278,7 @@ impl ReadonlySharedMemory {
         Ok(())
     }
 
-    #[cfg(not(unshared_snapshot_mem))]
+    #[cfg(any(not(unshared_snapshot_mem), hvf))]
     pub(crate) fn mapping_at(
         &self,
         guest_base: u64,

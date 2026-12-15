@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
-use gdbstub::common::Signal;
+use std::time::Duration;
+
+use gdbstub::common::{Signal, Tid};
 use gdbstub::conn::ConnectionExt;
 use gdbstub::stub::{
-    BaseStopReason, DisconnectReason, GdbStub, SingleThreadStopReason, run_blocking,
+    BaseStopReason, DisconnectReason, GdbStub, MultiThreadStopReason, run_blocking,
 };
 
 use super::x86_64_target::HyperlightSandboxTarget;
 use super::{DebugResponse, GdbTargetError, VcpuStopReason};
 
-// Signals are defined differently on Windows and Linux, so we use conditional compilation
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod signals {
     pub use libc::{SIGINT, SIGSEGV};
 }
@@ -25,7 +26,7 @@ struct GdbBlockingEventLoop;
 
 impl run_blocking::BlockingEventLoop for GdbBlockingEventLoop {
     type Connection = Box<dyn ConnectionExt<Error = std::io::Error>>;
-    type StopReason = SingleThreadStopReason<u64>;
+    type StopReason = MultiThreadStopReason<u64>;
     type Target = HyperlightSandboxTarget;
 
     fn wait_for_stop_reason(
@@ -40,29 +41,28 @@ impl run_blocking::BlockingEventLoop for GdbBlockingEventLoop {
     > {
         loop {
             match target.try_recv() {
-                Ok(DebugResponse::VcpuStopped(stop_reason)) => {
-                    tracing::debug!("VcpuStopped with reason {:?}", stop_reason);
+                Ok(DebugResponse::VcpuStopped(raw_tid, stop_reason)) => {
+                    tracing::debug!("Vcpu {raw_tid} stopped with reason {stop_reason:?}");
+                    let tid = Tid::new(raw_tid as usize).unwrap_or_else(|| Tid::new(1).unwrap());
 
-                    // Resume execution if unknown reason for stop
                     let stop_response = match stop_reason {
-                        VcpuStopReason::DoneStep => BaseStopReason::DoneStep,
-                        VcpuStopReason::SwBp => BaseStopReason::SwBreak(()),
-                        VcpuStopReason::HwBp => BaseStopReason::HwBreak(()),
-                        // This is a consequence of the GDB client sending an interrupt signal
-                        // to the target thread
+                        VcpuStopReason::DoneStep => BaseStopReason::SignalWithThread {
+                            tid,
+                            signal: Signal::SIGTRAP,
+                        },
+                        VcpuStopReason::SwBp => BaseStopReason::SwBreak(tid),
+                        VcpuStopReason::HwBp => BaseStopReason::HwBreak(tid),
                         VcpuStopReason::Interrupt => BaseStopReason::SignalWithThread {
-                            tid: (),
+                            tid,
                             signal: Signal(signals::SIGINT as u8),
                         },
                         VcpuStopReason::Crash => BaseStopReason::SignalWithThread {
-                            tid: (),
+                            tid,
                             signal: Signal(signals::SIGSEGV as u8),
                         },
                         VcpuStopReason::Unknown => {
-                            tracing::warn!("Unknown stop reason received");
-
-                            // Marking as a SwBreak so the gdb inspect where/why it stopped
-                            BaseStopReason::SwBreak(())
+                            tracing::warn!("Unknown stop reason received on tid {raw_tid}");
+                            BaseStopReason::SwBreak(tid)
                         }
                     };
 
@@ -79,9 +79,6 @@ impl run_blocking::BlockingEventLoop for GdbBlockingEventLoop {
                 }
             }
 
-            // Check if there is any data to read from the connection
-            // If there is, return the data as an incoming data event
-            // Otherwise, continue waiting for a stop reason from the target
             if conn.peek().map(|b| b.is_some()).unwrap_or(false) {
                 let byte = conn
                     .read()
@@ -89,20 +86,16 @@ impl run_blocking::BlockingEventLoop for GdbBlockingEventLoop {
 
                 return Ok(run_blocking::Event::IncomingData(byte));
             }
+            std::thread::sleep(Duration::from_micros(50));
         }
     }
 
-    /// Handle an interrupt from the GDB client.
-    /// This function is called when the GDB client sends an interrupt signal.
-    /// Passing `None` defers sending a stop reason to later (e.g. when the target stops).
     fn on_interrupt(
         target: &mut Self::Target,
     ) -> Result<Option<Self::StopReason>, <Self::Target as gdbstub::target::Target>::Error> {
         tracing::info!("Received interrupt from GDB client - sending signal to target thread");
 
-        // Send a signal to the target thread to interrupt it
         let res = target.interrupt_vcpu();
-
         if !res {
             tracing::error!("Failed to send signal to target thread");
             return Err(GdbTargetError::SendSignalError);
