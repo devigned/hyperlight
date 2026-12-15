@@ -1774,6 +1774,12 @@ pub(crate) struct SmpInterrupt {
     state: crate::hypervisor::InterruptHandleStateMachine,
     next_op: AtomicU64,
     slot: Mutex<InterruptSlot>,
+    #[cfg(all(
+        gdb,
+        not(loom),
+        any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))
+    ))]
+    debug_session: Mutex<Option<std::sync::Weak<crate::hypervisor::gdb::smp::SmpDebugSession>>>,
 }
 
 struct OperationScope<'a> {
@@ -1809,7 +1815,25 @@ impl SmpInterrupt {
             state: crate::hypervisor::InterruptHandleStateMachine::new(),
             next_op: AtomicU64::new(1),
             slot: Mutex::new(InterruptSlot::Idle),
+            #[cfg(all(
+                gdb,
+                not(loom),
+                any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))
+            ))]
+            debug_session: Mutex::new(None),
         }
+    }
+
+    #[cfg(all(
+        gdb,
+        not(loom),
+        any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))
+    ))]
+    pub(crate) fn set_debug_session(
+        &self,
+        session: std::sync::Weak<crate::hypervisor::gdb::smp::SmpDebugSession>,
+    ) {
+        *self.debug_session.lock() = Some(session);
     }
 
     #[cfg(test)]
@@ -2057,6 +2081,14 @@ impl crate::hypervisor::InterruptHandleInternal for SmpInterrupt {
         let Some((epoch, kicks)) = active_target else {
             return true;
         };
+        #[cfg(all(
+            gdb,
+            not(loom),
+            any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))
+        ))]
+        if let Some(dbg) = self.debug_session.lock().as_ref().and_then(|w| w.upgrade()) {
+            dbg.release_all_for_epoch_end();
+        }
         match epoch.cancel_runs(Instant::now() + Duration::from_secs(2), |m| {
             kicks.send_kick(m)
         }) {

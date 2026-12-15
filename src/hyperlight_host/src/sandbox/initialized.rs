@@ -1719,8 +1719,13 @@ impl Sandbox {
     #[cfg(crashdump)]
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn generate_crashdump(&mut self) -> Result<()> {
-        let cpu = self.backend.single_mut()?;
-        crate::hypervisor::crashdump::generate_crashdump(&cpu.vm, &mut cpu.mem_mgr, None)
+        match &mut self.backend {
+            Backend::Single(cpu) => {
+                crate::hypervisor::crashdump::generate_crashdump(&cpu.vm, &mut cpu.mem_mgr, None)
+            }
+            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+            Backend::Smp(smp, _) => smp.generate_crashdump(None),
+        }
     }
 
     /// Generate a crash dump of the current state of the VM, writing to `dir`.
@@ -1732,12 +1737,14 @@ impl Sandbox {
     #[cfg(crashdump)]
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn generate_crashdump_to_dir(&mut self, dir: impl Into<PathBuf>) -> Result<()> {
-        let cpu = self.backend.single_mut()?;
-        crate::hypervisor::crashdump::generate_crashdump(
-            &cpu.vm,
-            &mut cpu.mem_mgr,
-            Some(dir.into()),
-        )
+        let dir = Some(dir.into());
+        match &mut self.backend {
+            Backend::Single(cpu) => {
+                crate::hypervisor::crashdump::generate_crashdump(&cpu.vm, &mut cpu.mem_mgr, dir)
+            }
+            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+            Backend::Smp(smp, _) => smp.generate_crashdump(dir),
+        }
     }
 
     /// Returns whether the sandbox is poisoned.

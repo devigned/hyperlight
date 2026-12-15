@@ -19,6 +19,16 @@ use crate::hypervisor::InterruptHandle;
 use crate::hypervisor::epoch::{
     ApPool, ApPoolHandle, ApRunOutcome, EpochKicker, ParkExit, SmpInterrupt, Worker,
 };
+#[cfg(gdb)]
+use crate::hypervisor::gdb::VcpuStopReason;
+#[cfg(all(gdb, not(loom)))]
+use crate::hypervisor::gdb::smp::{
+    SmpDebugMemOps, SmpDebugSession, SmpDebugVcpuOps, VcpuDebugSnapshot,
+};
+#[cfg(all(gdb, not(loom)))]
+use crate::hypervisor::regs::{CommonFpu, CommonRegisters};
+#[cfg(any(crashdump, all(gdb, not(loom))))]
+use crate::mem::shared_mem::SharedMemory;
 use crate::mem::shared_mem::{ExclusiveSharedMemory, FrozenScratch, HostSharedMemory};
 use crate::mem::virtq::{G2hConsumer, H2gConsumer, bind_smp_queues};
 #[allow(deprecated)]
@@ -36,11 +46,15 @@ use crate::{Result, new_error};
 
 enum Action {
     Continue,
+    #[cfg(gdb)]
+    Debug(VcpuStopReason),
     Halt,
     Start(usize, [u64; 8]),
     Park(Option<Instant>),
 }
 
+#[cfg(test)]
+mod debug_e2e;
 #[cfg(test)]
 mod paused_e2e;
 
@@ -248,6 +262,13 @@ struct VcpuSlot {
 type ApWorkerPool = ApPool<VcpuSlot, std::sync::Arc<EpochContext>, FrozenContinuation>;
 type ApWorkerPoolHandle = ApPoolHandle<VcpuSlot, std::sync::Arc<EpochContext>, FrozenContinuation>;
 
+#[cfg(all(gdb, not(loom)))]
+struct KvmDebugMem {
+    bases: Box<[usize]>,
+    scratch_span: (usize, usize),
+    initrd_span: Option<(u64, usize, usize)>,
+}
+
 struct EpochContext {
     image: std::sync::Arc<Image>,
     epoch: std::sync::Arc<super::Epoch>,
@@ -262,6 +283,160 @@ struct EpochContext {
     startup: bool,
     online: AtomicU8,
     deadline: Instant,
+    #[cfg(all(gdb, not(loom)))]
+    debug: Option<(std::sync::Arc<SmpDebugSession>, KvmDebugMem)>,
+}
+
+#[cfg(all(gdb, not(loom)))]
+impl SmpDebugMemOps for EpochContext {
+    fn code_section_offset(&self) -> u64 {
+        self.image.base
+    }
+
+    fn default_root_pt(&self) -> u64 {
+        self.image.layout.get_pt_base_gpa()
+    }
+
+    fn resolve_gpa(
+        &self,
+        gpa: u64,
+        len: usize,
+        allow_code_bp: bool,
+    ) -> Option<(std::ops::Range<usize>, bool)> {
+        let (_, mem) = self.debug.as_ref()?;
+        self.image.resolve_debug_range(
+            &mem.bases,
+            mem.scratch_span,
+            mem.initrd_span,
+            gpa,
+            len,
+            allow_code_bp,
+        )
+    }
+}
+
+#[cfg(all(gdb, not(loom)))]
+impl SmpDebugVcpuOps for VcpuFd {
+    fn read_state(&mut self) -> Result<(CommonRegisters, CommonFpu, u64)> {
+        let regs = self
+            .get_regs()
+            .map_err(|e| new_error!("read KVM vCPU regs for GDB: {e}"))?;
+        let fpu = self
+            .get_fpu()
+            .map_err(|e| new_error!("read KVM vCPU FPU for GDB: {e}"))?;
+        let sregs = self
+            .get_sregs()
+            .map_err(|e| new_error!("read KVM vCPU sregs for GDB: {e}"))?;
+        Ok((
+            CommonRegisters::from(&regs),
+            CommonFpu::from(&fpu),
+            sregs.cr3 & 0x000f_ffff_ffff_f000,
+        ))
+    }
+
+    fn write_state(&mut self, regs: &CommonRegisters, fpu: &CommonFpu) -> Result<()> {
+        let kregs: kvm_regs = regs.into();
+        let kfpu: kvm_bindings::kvm_fpu = fpu.into();
+        self.set_regs(&kregs)
+            .map_err(|e| new_error!("write KVM vCPU regs for GDB: {e}"))?;
+        self.set_fpu(&kfpu)
+            .map_err(|e| new_error!("write KVM vCPU FPU for GDB: {e}"))
+    }
+
+    fn apply_debug(
+        &mut self,
+        enabled: bool,
+        single_step: bool,
+        hw_breakpoints: &[Option<u64>; 4],
+    ) -> Result<()> {
+        use kvm_bindings::{
+            KVM_GUESTDBG_ENABLE, KVM_GUESTDBG_SINGLESTEP, KVM_GUESTDBG_USE_HW_BP,
+            KVM_GUESTDBG_USE_SW_BP, kvm_guest_debug,
+        };
+
+        let mut dbg = kvm_guest_debug::default();
+        if enabled {
+            dbg.control = KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_HW_BP | KVM_GUESTDBG_USE_SW_BP;
+            if single_step {
+                dbg.control |= KVM_GUESTDBG_SINGLESTEP;
+            }
+            for (i, slot) in hw_breakpoints.iter().enumerate() {
+                if let Some(addr) = *slot {
+                    dbg.arch.debugreg[i] = addr;
+                    dbg.arch.debugreg[7] |= 1 << (i * 2);
+                }
+            }
+        }
+        self.set_guest_debug(&dbg)
+            .map_err(|e| new_error!("set KVM vCPU guest debug: {e}"))?;
+        let mut regs = self
+            .get_regs()
+            .map_err(|e| new_error!("read KVM vCPU regs for TF: {e}"))?;
+        if enabled && single_step {
+            regs.rflags |= 1 << 8;
+        } else {
+            regs.rflags &= !(1 << 8);
+        }
+        self.set_regs(&regs)
+            .map_err(|e| new_error!("write KVM vCPU regs for TF: {e}"))
+    }
+}
+
+#[cfg(all(gdb, not(loom)))]
+struct DebugLoopGuard<'a> {
+    dbg: Option<&'a SmpDebugSession>,
+    id: usize,
+}
+
+#[cfg(all(gdb, not(loom)))]
+impl<'a> DebugLoopGuard<'a> {
+    fn enter(dbg: Option<&'a SmpDebugSession>, id: usize) -> Self {
+        if let Some(d) = dbg {
+            d.enter_run_loop(id);
+        }
+        Self { dbg, id }
+    }
+}
+
+#[cfg(all(gdb, not(loom)))]
+impl Drop for DebugLoopGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(d) = self.dbg {
+            d.leave_run_loop(self.id);
+        }
+    }
+}
+
+#[cfg(all(gdb, not(loom)))]
+fn build_kvm_parked_ap_snapshot(
+    fd: &VcpuFd,
+    id: u8,
+    ap: &Ap,
+    default_root_pt: u64,
+) -> VcpuDebugSnapshot {
+    let mut kregs = fd.get_regs().unwrap_or_default();
+    kregs.rip = ap.resume;
+    kregs.rsp = ap.stack;
+    kregs.rdi = u64::from(id);
+    kregs.rsi = ap.argument;
+    kregs.rflags = 2;
+    let fpu = fd
+        .get_fpu()
+        .map(|f| CommonFpu::from(&f))
+        .unwrap_or_default();
+    let root_pt = fd
+        .get_sregs()
+        .map(|s| s.cr3 & 0x000f_ffff_ffff_f000)
+        .unwrap_or(0);
+    VcpuDebugSnapshot {
+        regs: CommonRegisters::from(&kregs),
+        fpu,
+        root_pt: if root_pt != 0 {
+            root_pt
+        } else {
+            default_root_pt
+        },
+    }
 }
 
 struct CancelPeersOnFailure<'a> {
@@ -347,14 +522,38 @@ impl EpochContext {
             )?)
         };
         worker.check_cpu(cpu.epoch, id)?;
+        #[cfg(all(gdb, not(loom)))]
+        if let Some((dbg, _)) = self.debug.as_ref()
+            && dbg.is_enabled()
+        {
+            if let Some(owed) = owed_out.take() {
+                cpu.complete_scalar_out(&self.image, owed, self.startup, stats)?;
+            }
+            let _ = dbg.before_vcpu_enter(id, cpu.fd, &self.epoch, self, &*self.kicks)?;
+        }
+
+        enum StepExit {
+            Io(u16, u32, super::OwedOut),
+            #[cfg(gdb)]
+            Debug(u64, u32),
+            #[cfg(all(gdb, not(loom)))]
+            YieldToDebug,
+        }
+
         let result = worker.cycle(
-            || -> std::result::Result<(u16, u32, super::OwedOut), (crate::HyperlightError, bool)> {
+            || -> std::result::Result<StepExit, (crate::HyperlightError, bool)> {
                 let outcome = cpu.scratch.with_partition_run(|| {
                     cpu.kicks.require_unblocked().map_err(|e| (e, false))?;
                     // SAFETY: The guard removes this worker's pthread ID before it exits.
                     let worker_tid = unsafe { libc::pthread_self() } as usize;
                     *cpu.target.lock() = Some(worker_tid);
                     let _registered = super::Registered(cpu.target);
+                    #[cfg(all(gdb, not(loom)))]
+                    if let Some((dbg, _)) = self.debug.as_ref()
+                        && dbg.should_yield_to_barrier(id)
+                    {
+                        return Ok(StepExit::YieldToDebug);
+                    }
                     let kvm_run_addr = cpu.fd.get_kvm_run() as *const _ as usize;
                     {
                         let run = cpu.fd.get_kvm_run();
@@ -366,6 +565,8 @@ impl EpochContext {
                     }
                     enum ParsedExit {
                         IoOut(u16, Result<u32>),
+                        #[cfg(gdb)]
+                        Debug(u64, u32),
                         Other(String),
                     }
                     let parsed = match cpu.fd.run() {
@@ -373,6 +574,8 @@ impl EpochContext {
                         Ok(VcpuExit::IoOut(port, bytes)) => {
                             Ok(ParsedExit::IoOut(port, port_value(port, bytes)))
                         }
+                        #[cfg(gdb)]
+                        Ok(VcpuExit::Debug(d)) => Ok(ParsedExit::Debug(d.dr6, d.exception)),
                         Ok(other) => Ok(ParsedExit::Other(format!("{other:?}"))),
                     };
                     let (synced_regs, io, data_end_ok) = {
@@ -402,6 +605,10 @@ impl EpochContext {
                     }
                     let (port, value) = match parsed {
                         ParsedExit::IoOut(port, res) => (port, res.map_err(|e| (e, true))?),
+                        #[cfg(gdb)]
+                        ParsedExit::Debug(dr6, exception) => {
+                            return Ok(StepExit::Debug(dr6, exception));
+                        }
                         ParsedExit::Other(desc) => {
                             return Err((new_error!("unexpected SMP exit: {desc}"), true));
                         }
@@ -418,7 +625,7 @@ impl EpochContext {
                             true,
                         ));
                     }
-                    Ok((
+                    Ok(StepExit::Io(
                         port,
                         value,
                         super::OwedOut {
@@ -436,9 +643,36 @@ impl EpochContext {
             },
             |exit, queue| {
                 let (port, value, next_owed) = match exit {
-                    Ok(triple) => {
+                    Ok(StepExit::Io(p, v, o)) => {
                         stats.vm_exits += 1;
-                        triple
+                        (p, v, o)
+                    }
+                    #[cfg(all(gdb, not(loom)))]
+                    Ok(StepExit::YieldToDebug) => {
+                        return Ok(Action::Continue);
+                    }
+                    #[cfg(gdb)]
+                    Ok(StepExit::Debug(dr6, exception)) => {
+                        use crate::hypervisor::gdb::arch::{
+                            BP_EX_ID, DB_EX_ID, DR6_BS_FLAG_MASK, DR6_HW_BP_FLAGS_MASK,
+                        };
+                        stats.vm_exits += 1;
+                        *owed_out = None;
+                        *installed_without_entry = false;
+                        let reason = if exception == DB_EX_ID {
+                            if dr6 & DR6_BS_FLAG_MASK != 0 {
+                                VcpuStopReason::DoneStep
+                            } else if dr6 & DR6_HW_BP_FLAGS_MASK != 0 {
+                                VcpuStopReason::HwBp
+                            } else {
+                                VcpuStopReason::Unknown
+                            }
+                        } else if exception == BP_EX_ID {
+                            VcpuStopReason::SwBp
+                        } else {
+                            VcpuStopReason::Unknown
+                        };
+                        return Ok(Action::Debug(reason));
                     }
                     Err((err, cleared_prior_out)) => {
                         if cleared_prior_out {
@@ -574,13 +808,31 @@ impl EpochContext {
         ap: &mut Ap,
         stats: &mut super::VcpuExitStats,
     ) -> Result<FrozenContinuation> {
+        #[cfg(all(gdb, not(loom)))]
+        let _dbg_loop_guard = DebugLoopGuard::enter(
+            self.debug.as_ref().map(|(d, _)| d.as_ref()),
+            usize::from(cpu.id),
+        );
         let abort = self.epoch.arm_abort_guard();
         let mut owed_out: Option<super::OwedOut> = None;
         let mut installed_without_entry = false;
         let mut unclaimed_park: Option<Option<Instant>> = None;
         let mut claimed_park_needs_install = false;
+        let mut exit_after_reenter = false;
 
         if let Some(ApPark::RetiredUnclaimed { deadline }) = ap.park {
+            #[cfg(all(gdb, not(loom)))]
+            if let Some((dbg, _)) = self.debug.as_ref() {
+                dbg.leave_for_park(
+                    usize::from(cpu.id),
+                    build_kvm_parked_ap_snapshot(
+                        cpu.fd,
+                        cpu.id,
+                        ap,
+                        self.image.layout.get_pt_base_gpa(),
+                    ),
+                );
+            }
             match worker.wait_parked(deadline)? {
                 ParkExit::Closed => {
                     unclaimed_park = Some(deadline);
@@ -592,12 +844,29 @@ impl EpochContext {
                     } else {
                         install_ap_resume_regs(cpu.fd, cpu.id, ap)?;
                         installed_without_entry = true;
+                        #[cfg(all(gdb, not(loom)))]
+                        if let Some((dbg, _)) = self.debug.as_ref() {
+                            match dbg.reenter_from_park(
+                                usize::from(cpu.id),
+                                cpu.fd,
+                                &self.epoch,
+                                self,
+                                &*self.kicks,
+                            ) {
+                                Ok(()) => {}
+                                Err(crate::HyperlightError::ExecutionCanceledByHost()) => {
+                                    exit_after_reenter = true;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        let _ = &mut exit_after_reenter;
                     }
                 }
             }
         }
 
-        if unclaimed_park.is_none() && !claimed_park_needs_install {
+        if unclaimed_park.is_none() && !claimed_park_needs_install && !exit_after_reenter {
             loop {
                 match self.step(
                     cpu,
@@ -608,50 +877,106 @@ impl EpochContext {
                     &mut installed_without_entry,
                 ) {
                     Err(crate::HyperlightError::ExecutionCanceledByHost()) => break,
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        #[cfg(all(gdb, not(loom)))]
+                        if let Some((dbg, _)) = self.debug.as_ref() {
+                            dbg.on_crash(
+                                usize::from(cpu.id),
+                                cpu.fd,
+                                &self.epoch,
+                                self,
+                                &*self.kicks,
+                            );
+                        }
+                        return Err(e);
+                    }
                     Ok(Action::Continue) => {
                         if self.epoch.is_closed() {
                             break;
                         }
                     }
-                    Ok(Action::Park(deadline)) => match worker.wait_parked(deadline)? {
-                        ParkExit::Closed => {
-                            unclaimed_park = Some(deadline);
-                            break;
-                        }
-                        ParkExit::Woken | ParkExit::Deadline => {
+                    #[cfg(gdb)]
+                    Ok(Action::Debug(reason)) => {
+                        #[cfg(not(loom))]
+                        if let Some((dbg, _)) = self.debug.as_ref()
+                            && dbg.is_enabled()
+                        {
+                            dbg.on_debug_exit(usize::from(cpu.id), reason, &*self.kicks);
                             if self.epoch.is_closed() {
-                                claimed_park_needs_install = true;
                                 break;
                             }
-                            let owed = owed_out
-                                .take()
-                                .ok_or_else(|| new_error!("missing owed AP ParkVcpu OUT"))?;
-                            let mut owed_slot = Some(owed);
-                            match worker.cycle(
-                                || {
-                                    let o = owed_slot.take().unwrap();
-                                    cpu.complete_scalar_out(&self.image, o, self.startup, stats)
-                                },
-                                |res, _| res,
-                            ) {
-                                Ok(completed) => {
-                                    completed?;
-                                }
-                                Err(crate::HyperlightError::ExecutionCanceledByHost())
-                                    if owed_slot.is_some() =>
-                                {
-                                    owed_out = owed_slot;
+                            continue;
+                        }
+                        return Err(new_error!("unexpected AP debug exit: {reason:?}"));
+                    }
+                    Ok(Action::Park(deadline)) => {
+                        #[cfg(all(gdb, not(loom)))]
+                        if let Some((dbg, _)) = self.debug.as_ref() {
+                            dbg.leave_for_park(
+                                usize::from(cpu.id),
+                                build_kvm_parked_ap_snapshot(
+                                    cpu.fd,
+                                    cpu.id,
+                                    ap,
+                                    self.image.layout.get_pt_base_gpa(),
+                                ),
+                            );
+                        }
+                        match worker.wait_parked(deadline)? {
+                            ParkExit::Closed => {
+                                unclaimed_park = Some(deadline);
+                                break;
+                            }
+                            ParkExit::Woken | ParkExit::Deadline => {
+                                if self.epoch.is_closed() {
                                     claimed_park_needs_install = true;
                                     break;
                                 }
-                                Err(e) => return Err(e),
+                                let owed = owed_out
+                                    .take()
+                                    .ok_or_else(|| new_error!("missing owed AP ParkVcpu OUT"))?;
+                                let mut owed_slot = Some(owed);
+                                match worker.cycle(
+                                    || {
+                                        let o = owed_slot.take().unwrap();
+                                        cpu.complete_scalar_out(&self.image, o, self.startup, stats)
+                                    },
+                                    |res, _| res,
+                                ) {
+                                    Ok(completed) => {
+                                        completed?;
+                                    }
+                                    Err(crate::HyperlightError::ExecutionCanceledByHost())
+                                        if owed_slot.is_some() =>
+                                    {
+                                        owed_out = owed_slot;
+                                        claimed_park_needs_install = true;
+                                        break;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                                install_ap_resume_regs(cpu.fd, cpu.id, ap)?;
+                                ap.park = None;
+                                installed_without_entry = true;
+                                #[cfg(all(gdb, not(loom)))]
+                                if let Some((dbg, _)) = self.debug.as_ref() {
+                                    match dbg.reenter_from_park(
+                                        usize::from(cpu.id),
+                                        cpu.fd,
+                                        &self.epoch,
+                                        self,
+                                        &*self.kicks,
+                                    ) {
+                                        Ok(()) => {}
+                                        Err(crate::HyperlightError::ExecutionCanceledByHost()) => {
+                                            break;
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
                             }
-                            install_ap_resume_regs(cpu.fd, cpu.id, ap)?;
-                            ap.park = None;
-                            installed_without_entry = true;
                         }
-                    },
+                    }
                     Ok(_) => return Err(new_error!("unexpected BSP action on AP")),
                 }
             }
@@ -771,7 +1096,119 @@ struct Machine {
     dormant_ap_epochs: u64,
 }
 
+#[cfg(crashdump)]
+struct RetainedCrashDump {
+    threads: Vec<crate::hypervisor::crashdump::VcpuCrashState>,
+    root_pt: u64,
+    backing: super::image::Backing,
+    scratch: HostSharedMemory,
+    initrd: Option<Initrd>,
+}
+
+#[cfg(crashdump)]
+fn build_kvm_smp_crashdump_context(
+    image: &Image,
+    backing: &super::image::Backing,
+    scratch: &HostSharedMemory,
+    initrd: Option<&Initrd>,
+    threads: Vec<crate::hypervisor::crashdump::VcpuCrashState>,
+    root_pt: u64,
+) -> Result<crate::hypervisor::crashdump::CrashDumpContext> {
+    let physical_bytes = image
+        .baseline_len()
+        .saturating_add(scratch.mem_size())
+        .saturating_add(initrd.map_or(0, Initrd::byte_len));
+    let max_dumped_bytes = physical_bytes.saturating_mul(4).max(64 * 1024 * 1024);
+    let regions = crate::hypervisor::crashdump::walk_stage1_regions(
+        root_pt,
+        max_dumped_bytes,
+        |gpa, len| {
+            image
+                .resolve_host_range(backing, scratch, initrd, gpa, len)
+                .map(|(r, _)| r)
+        },
+    )?;
+    Ok(crate::hypervisor::crashdump::CrashDumpContext::new_threads(
+        regions,
+        threads,
+        image.entry,
+    ))
+}
+
 impl Machine {
+    #[cfg(crashdump)]
+    fn capture_crash_threads(
+        &self,
+        image: &Image,
+    ) -> Result<(Vec<crate::hypervisor::crashdump::VcpuCrashState>, u64)> {
+        use crate::hypervisor::crashdump::VcpuCrashState;
+        use crate::hypervisor::regs::{CommonRegisters, CommonSpecialRegisters};
+
+        let xsave2_len = self.partition.capability_profile().xsave2_len;
+        let mut threads = Vec::with_capacity(self.cpus.len());
+        let mut root_pt = image.layout.get_pt_base_gpa();
+
+        for (id, slot) in self.cpus.iter().enumerate() {
+            if id != 0 && slot.ap.is_none() {
+                continue;
+            }
+            let mut kregs = slot
+                .fd
+                .get_regs()
+                .map_err(|e| new_error!("read KVM SMP vCPU {id} regs for crashdump: {e}"))?;
+            let ksregs = slot
+                .fd
+                .get_sregs()
+                .map_err(|e| new_error!("read KVM SMP vCPU {id} sregs for crashdump: {e}"))?;
+            if let Some(ap) = slot.ap.as_ref()
+                && ap.park.is_some()
+            {
+                kregs.rip = ap.resume;
+                kregs.rsp = ap.stack;
+                kregs.rdi = id as u64;
+                kregs.rsi = ap.argument;
+                kregs.rflags = 2;
+            }
+            let regs = CommonRegisters::from(&kregs);
+            let sregs = CommonSpecialRegisters::from(&ksregs);
+            if id == 0 && (sregs.cr3 & 0x000f_ffff_ffff_f000) != 0 {
+                root_pt = sregs.cr3 & 0x000f_ffff_ffff_f000;
+            }
+            let xsave_words = super::get_xsave2(&slot.fd, xsave2_len)?;
+            let xsave = bytemuck::cast_slice::<u32, u8>(&xsave_words).to_vec();
+            threads.push(VcpuCrashState::from_x86_64(id, &regs, &sregs, xsave));
+        }
+        Ok((threads, root_pt))
+    }
+
+    #[cfg(crashdump)]
+    fn into_retained_crashdump(
+        self,
+        image: &Image,
+        initrd: Option<Initrd>,
+    ) -> Option<RetainedCrashDump> {
+        let (threads, root_pt) = self.capture_crash_threads(image).ok()?;
+        let Self {
+            watchdog,
+            pool,
+            cpus,
+            partition,
+            host,
+            h2g,
+            mailbox,
+            ..
+        } = self;
+        drop((watchdog, pool, cpus, host, h2g, mailbox));
+        let (backing, scratch) = partition.into_crash_backings()?;
+        Some(RetainedCrashDump {
+            threads,
+            root_pt,
+            backing,
+            scratch,
+            initrd,
+        })
+    }
+
     fn fold_stats_into(&self, dst: &mut KvmSmpExitStats) {
         dst.dormant_ap_epochs += self.dormant_ap_epochs;
         for slot in &self.cpus {
@@ -806,6 +1243,7 @@ impl Machine {
         partition.into_backing()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         (interrupt, op_id): (&SmpInterrupt, u64),
@@ -813,6 +1251,8 @@ impl Machine {
         kvm: &Kvm,
         registry: &std::sync::Arc<FunctionRegistry>,
         deadline: Instant,
+        #[cfg(all(gdb, not(loom)))] initrd: Option<&Initrd>,
+        #[cfg(all(gdb, not(loom)))] debug_session: Option<&std::sync::Arc<SmpDebugSession>>,
         #[cfg(test)] wait_for_park: bool,
     ) -> Result<kvm_regs> {
         let partition = &mut self.partition;
@@ -833,6 +1273,42 @@ impl Machine {
                 online |= 1 << i;
             }
         }
+        #[cfg(all(gdb, not(loom)))]
+        let debug = if let Some(dbg) = debug_session.filter(|d| d.is_enabled()) {
+            if startup {
+                dbg.reset_for_boot(image.layout.get_pt_base_gpa());
+            }
+            dbg.begin_epoch(std::sync::Arc::downgrade(&dyn_kicks))?;
+            if let Some(bases) = partition.image.as_ref().and_then(|b| b.debug_all_bases()) {
+                for (id, slot) in self.cpus.iter().enumerate().skip(1) {
+                    if let Some(ap) = slot.ap.as_ref()
+                        && matches!(ap.park, Some(ApPark::RetiredUnclaimed { .. }))
+                    {
+                        dbg.record_ap_initialized(
+                            id,
+                            build_kvm_parked_ap_snapshot(
+                                &slot.fd,
+                                id as u8,
+                                ap,
+                                image.layout.get_pt_base_gpa(),
+                            ),
+                        );
+                    }
+                }
+                Some((
+                    dbg.clone(),
+                    KvmDebugMem {
+                        bases,
+                        scratch_span: (partition.scratch.base_addr(), partition.scratch.mem_size()),
+                        initrd_span: initrd.map(Initrd::debug_span),
+                    },
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let ctx = std::sync::Arc::new(EpochContext {
             image: image.clone(),
             epoch: epoch.clone(),
@@ -847,6 +1323,8 @@ impl Machine {
             startup,
             online: AtomicU8::new(online),
             deadline,
+            #[cfg(all(gdb, not(loom)))]
+            debug,
         });
 
         struct EpochRunGuard<'a> {
@@ -950,6 +1428,19 @@ impl Machine {
             ap_panic: None,
         };
 
+        #[cfg(all(gdb, not(loom)))]
+        struct EpochDebugReset<'a>(Option<&'a SmpDebugSession>);
+        #[cfg(all(gdb, not(loom)))]
+        impl Drop for EpochDebugReset<'_> {
+            fn drop(&mut self) {
+                if let Some(dbg) = self.0 {
+                    dbg.release_all_for_epoch_end();
+                }
+            }
+        }
+        #[cfg(all(gdb, not(loom)))]
+        let _epoch_dbg_reset = EpochDebugReset(debug_session.map(|d| d.as_ref()));
+
         let root = image.layout.get_pt_base_gpa();
         let bsp_result = (|| -> Result<kvm_regs> {
             for id in 1..count {
@@ -985,7 +1476,13 @@ impl Machine {
                 }
             }
 
-            guard.watchdog_arm = Some(self.watchdog.arm(deadline, &epoch, &partition.kicks)?);
+            #[cfg(all(gdb, not(loom)))]
+            let arm_watchdog = ctx.debug.is_none();
+            #[cfg(not(all(gdb, not(loom))))]
+            let arm_watchdog = true;
+            if arm_watchdog {
+                guard.watchdog_arm = Some(self.watchdog.arm(deadline, &epoch, &partition.kicks)?);
+            }
 
             let bsp_slot = guard.bsp.as_mut().unwrap();
             let mut bsp_cpu = Cpu::from_parts(
@@ -1028,18 +1525,32 @@ impl Machine {
             }
 
             let mut worker = epoch.admit(0, &mut bsp_slot.queue)?;
+            #[cfg(all(gdb, not(loom)))]
+            let _bsp_dbg_loop = DebugLoopGuard::enter(debug_session.map(|d| d.as_ref()), 0);
             let bsp_abort = epoch.arm_abort_guard();
             let mut bsp_owed_out = None;
             let mut bsp_installed = false;
             loop {
-                match ctx.step(
+                let action = match ctx.step(
                     &mut bsp_cpu,
                     Some(&partition.scratch),
                     &mut worker,
                     &mut bsp_slot.stats,
                     &mut bsp_owed_out,
                     &mut bsp_installed,
-                )? {
+                ) {
+                    Ok(action) => action,
+                    Err(err) => {
+                        #[cfg(all(gdb, not(loom)))]
+                        if !matches!(err, crate::HyperlightError::ExecutionCanceledByHost())
+                            && let Some((dbg, _)) = ctx.debug.as_ref()
+                        {
+                            dbg.on_crash(0, bsp_cpu.fd, &ctx.epoch, &*ctx, &*ctx.kicks);
+                        }
+                        return Err(err);
+                    }
+                };
+                match action {
                     Action::Halt => {
                         #[cfg(all(test, not(loom)))]
                         if wait_for_park {
@@ -1054,6 +1565,10 @@ impl Machine {
                         epoch.finish_runs(Instant::now() + Duration::from_secs(2), |mask| {
                             ctx.kicks.send(mask)
                         })?;
+                        #[cfg(all(gdb, not(loom)))]
+                        if let Some((dbg, _)) = ctx.debug.as_ref() {
+                            dbg.release_all_for_epoch_end();
+                        }
                         let mut settled = worker.settle_effects(|| ctx.kicks.fence_non_kill())?;
                         let regs = settled.complete_once(|_| {
                             bsp_cpu.complete_scalar_out(image, owed, startup, &mut bsp_slot.stats)
@@ -1064,6 +1579,17 @@ impl Machine {
                         break Ok(regs);
                     }
                     Action::Continue => {}
+                    #[cfg(gdb)]
+                    Action::Debug(reason) => {
+                        #[cfg(not(loom))]
+                        if let Some((dbg, _)) = ctx.debug.as_ref()
+                            && dbg.is_enabled()
+                        {
+                            dbg.on_debug_exit(0, reason, &*ctx.kicks);
+                            continue;
+                        }
+                        break Err(new_error!("unexpected BSP debug exit: {reason:?}"));
+                    }
                     Action::Start(id, block) => {
                         ctx.pool.start_offline(
                             id,
@@ -1086,13 +1612,26 @@ impl Machine {
                                     image.cpl0_syscall_entry,
                                 )?;
                                 let ap_worker = ap_ctx.epoch.admit_arc(id, ())?;
-                                slot.ap = Some(Ap {
+                                let ap_state = Ap {
                                     resume,
                                     stack: regs.rsp,
                                     argument: regs.rsi,
                                     park: None,
                                     last_continuation: None,
-                                });
+                                };
+                                #[cfg(all(gdb, not(loom)))]
+                                if let Some((dbg, _)) = ap_ctx.debug.as_ref() {
+                                    dbg.record_ap_initialized(
+                                        id,
+                                        build_kvm_parked_ap_snapshot(
+                                            &slot.fd,
+                                            id as u8,
+                                            &ap_state,
+                                            image.layout.get_pt_base_gpa(),
+                                        ),
+                                    );
+                                }
+                                slot.ap = Some(ap_state);
                                 ap_ctx.online.fetch_or(1 << id, Ordering::Release);
                                 Ok(ap_worker)
                             },
@@ -1146,6 +1685,10 @@ pub(crate) struct SmpSandbox {
     external_resources_clean: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
     pub(super) wait_for_park: bool,
+    #[cfg(crashdump)]
+    last_crashdump: Option<RetainedCrashDump>,
+    #[cfg(all(gdb, not(loom)))]
+    debug_session: Option<std::sync::Arc<SmpDebugSession>>,
     retired_stats: KvmSmpExitStats,
     machine: Option<Machine>,
     kvm: Kvm,
@@ -1181,14 +1724,15 @@ impl SmpSandbox {
         initrd: Option<(u64, SealedKvmSmpInitrd)>,
         cpl0_syscalls: bool,
     ) -> Result<Self> {
-        Self::with_privatization(
-            bytes,
-            cfg,
-            Privatization::HostCow,
-            registry,
-            initrd,
-            cpl0_syscalls,
-        )
+        #[cfg(gdb)]
+        let mode = if cfg.get_guest_debug_info().is_some() {
+            Privatization::DebugPrivate
+        } else {
+            Privatization::HostCow
+        };
+        #[cfg(not(gdb))]
+        let mode = Privatization::HostCow;
+        Self::with_privatization(bytes, cfg, mode, registry, initrd, cpl0_syscalls)
     }
 
     pub(super) fn with_privatization(
@@ -1204,6 +1748,14 @@ impl SmpSandbox {
         let initrd = initrd
             .map(|(gpa, sealed)| image.attach_sealed_initrd(gpa, sealed, kvm.get_nr_memslots()))
             .transpose()?;
+        let interrupt = std::sync::Arc::new(SmpInterrupt::new());
+        #[cfg(all(gdb, not(loom)))]
+        let debug_session = cfg.get_guest_debug_info().and_then(|info| {
+            let count = image.layout.get_transport_arena().num_vcpus();
+            let session = SmpDebugSession::bind(info.port, count, image.layout.get_pt_base_gpa())?;
+            interrupt.set_debug_session(std::sync::Arc::downgrade(&session));
+            Some(session)
+        });
         Ok(Self {
             initrd,
             registry: std::sync::Arc::new(registry),
@@ -1211,12 +1763,16 @@ impl SmpSandbox {
             external_resources_clean: None,
             #[cfg(test)]
             wait_for_park: false,
+            #[cfg(crashdump)]
+            last_crashdump: None,
+            #[cfg(all(gdb, not(loom)))]
+            debug_session,
             retired_stats: KvmSmpExitStats::default(),
             machine: None,
             image: std::sync::Arc::new(image),
             kvm,
             cfg,
-            interrupt: std::sync::Arc::new(SmpInterrupt::new()),
+            interrupt,
         })
     }
 
@@ -1228,6 +1784,10 @@ impl SmpSandbox {
             approved_stopped_move_profile: self.approved_stopped_move_profile,
             external_resources_clean: self.external_resources_clean.clone(),
             wait_for_park: self.wait_for_park,
+            #[cfg(crashdump)]
+            last_crashdump: None,
+            #[cfg(all(gdb, not(loom)))]
+            debug_session: None,
             retired_stats: KvmSmpExitStats::default(),
             machine: None,
             image: self.image.clone(),
@@ -1301,46 +1861,144 @@ impl SmpSandbox {
         Some(m)
     }
 
+    #[cfg(crashdump)]
+    fn emit_auto_crashdump_and_retain(&mut self, machine: Machine) {
+        if !self.cfg.get_guest_core_dump() {
+            return;
+        }
+        let Some(retained) = machine.into_retained_crashdump(&self.image, self.initrd.clone())
+        else {
+            tracing::error!("Failed to capture KVM SMP crashdump state");
+            return;
+        };
+        match build_kvm_smp_crashdump_context(
+            &self.image,
+            &retained.backing,
+            &retained.scratch,
+            retained.initrd.as_ref(),
+            retained.threads.clone(),
+            retained.root_pt,
+        ) {
+            Ok(ctx) => {
+                if let Err(e) =
+                    crate::hypervisor::crashdump::write_crashdump_context(Some(ctx), None)
+                {
+                    tracing::error!("Failed to write KVM SMP crashdump: {e:?}");
+                }
+            }
+            Err(e) => tracing::error!("Failed to build KVM SMP crashdump context: {e:?}"),
+        }
+        self.last_crashdump = Some(retained);
+    }
+
+    #[cfg(crashdump)]
+    pub(crate) fn generate_crashdump(
+        &mut self,
+        override_dir: Option<std::path::PathBuf>,
+    ) -> Result<()> {
+        if !self.cfg.get_guest_core_dump() {
+            return Ok(());
+        }
+        let ctx = if let Some(machine) = self.machine.as_ref() {
+            let Some(backing) = machine.partition.image.as_ref() else {
+                return Err(new_error!("missing KVM SMP image backing for crashdump"));
+            };
+            let (threads, root_pt) = machine.capture_crash_threads(&self.image)?;
+            build_kvm_smp_crashdump_context(
+                &self.image,
+                backing,
+                &machine.partition.scratch,
+                self.initrd.as_ref(),
+                threads,
+                root_pt,
+            )?
+        } else if let Some(retained) = self.last_crashdump.as_ref() {
+            build_kvm_smp_crashdump_context(
+                &self.image,
+                &retained.backing,
+                &retained.scratch,
+                retained.initrd.as_ref(),
+                retained.threads.clone(),
+                retained.root_pt,
+            )?
+        } else {
+            return Err(crate::HyperlightError::UnrecoverableSandbox);
+        };
+        crate::hypervisor::crashdump::write_crashdump_context(Some(ctx), override_dir)
+    }
+
     /// Boot a fresh instance. Calls never enter this path.
     pub(crate) fn boot(&mut self, deadline: Instant) -> Result<kvm_regs> {
         let reuse = self.take_machine().and_then(Machine::into_backing);
-        let (machine, regs) = self.interrupt.operation(|op_id| {
+        #[cfg(crashdump)]
+        {
+            self.last_crashdump = None;
+        }
+        let mut crashed_machine = None;
+        let outcome = self.interrupt.operation(|op_id| {
             let mut machine = self.image.prepare_with_scratch(
                 &self.kvm,
                 &self.cfg,
                 reuse,
                 self.initrd.as_ref(),
             )?;
-            let regs = machine.run(
-                (&self.interrupt, op_id),
-                &self.image,
-                &self.kvm,
-                &self.registry,
-                deadline,
-                #[cfg(test)]
-                self.wait_for_park,
-            )?;
-            if machine
-                .mailbox
-                .read::<u64>(self.image.layout.mbx_scratch_offset())?
-                != hyperlight_common::transport::MailboxValue::InitComplete.raw()
-                || !self.image.contains(regs.rax, false, true)
-                || !regs.rsp.is_multiple_of(16)
-                || regs
-                    .rsp
-                    .checked_sub(1)
-                    .is_none_or(|sp| !self.image.contains(sp, true, false))
-            {
-                return Err(new_error!(
-                    "SMP guest did not publish valid initialization state"
-                ));
+            let run_res = (|| -> Result<kvm_regs> {
+                let regs = machine.run(
+                    (&self.interrupt, op_id),
+                    &self.image,
+                    &self.kvm,
+                    &self.registry,
+                    deadline,
+                    #[cfg(all(gdb, not(loom)))]
+                    self.initrd.as_ref(),
+                    #[cfg(all(gdb, not(loom)))]
+                    self.debug_session.as_ref(),
+                    #[cfg(test)]
+                    self.wait_for_park,
+                )?;
+                if machine
+                    .mailbox
+                    .read::<u64>(self.image.layout.mbx_scratch_offset())?
+                    != hyperlight_common::transport::MailboxValue::InitComplete.raw()
+                    || !self.image.contains(regs.rax, false, true)
+                    || !regs.rsp.is_multiple_of(16)
+                    || regs
+                        .rsp
+                        .checked_sub(1)
+                        .is_none_or(|sp| !self.image.contains(sp, true, false))
+                {
+                    return Err(new_error!(
+                        "SMP guest did not publish valid initialization state"
+                    ));
+                }
+                machine.dispatch = Some((regs.rax, regs.rsp));
+                machine.continuations[0] = Some(FrozenContinuation::CompletedBspHalt);
+                Ok(regs)
+            })();
+            match run_res {
+                Ok(regs) => Ok((machine, regs)),
+                Err(err) => {
+                    crashed_machine = Some(machine);
+                    Err(err)
+                }
             }
-            machine.dispatch = Some((regs.rax, regs.rsp));
-            machine.continuations[0] = Some(FrozenContinuation::CompletedBspHalt);
-            Ok((machine, regs))
-        })?;
-        self.machine = Some(machine);
-        Ok(regs)
+        });
+        match outcome {
+            Ok((machine, regs)) => {
+                self.machine = Some(machine);
+                Ok(regs)
+            }
+            Err(err) => {
+                if let Some(machine) = crashed_machine.take() {
+                    machine.fold_stats_into(&mut self.retired_stats);
+                    #[cfg(crashdump)]
+                    if !matches!(err, crate::HyperlightError::ExecutionCanceledByHost()) {
+                        self.emit_auto_crashdump_and_retain(machine);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     pub(crate) fn call(
@@ -1352,6 +2010,10 @@ impl SmpSandbox {
             .machine
             .take()
             .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        #[cfg(crashdump)]
+        {
+            self.last_crashdump = None;
+        }
         self.retired_stats.host_calls += 1;
         let mut unchanged = false;
         let result = self.interrupt.operation(|op_id| {
@@ -1368,6 +2030,10 @@ impl SmpSandbox {
                 &self.kvm,
                 &self.registry,
                 deadline,
+                #[cfg(all(gdb, not(loom)))]
+                self.initrd.as_ref(),
+                #[cfg(all(gdb, not(loom)))]
+                self.debug_session.as_ref(),
                 #[cfg(test)]
                 self.wait_for_park,
             )?;
@@ -1387,6 +2053,13 @@ impl SmpSandbox {
             self.machine = Some(machine);
         } else {
             machine.fold_stats_into(&mut self.retired_stats);
+            #[cfg(crashdump)]
+            if !matches!(
+                result,
+                Err(crate::HyperlightError::ExecutionCanceledByHost())
+            ) {
+                self.emit_auto_crashdump_and_retain(machine);
+            }
         }
         result
     }
@@ -2392,6 +3065,10 @@ impl SmpSandbox {
 
 impl Drop for SmpSandbox {
     fn drop(&mut self) {
+        #[cfg(all(gdb, not(loom)))]
+        if let Some(dbg) = self.debug_session.as_ref() {
+            dbg.mark_dropped();
+        }
         self.interrupt.mark_dropped();
     }
 }

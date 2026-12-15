@@ -186,12 +186,7 @@ impl SandboxBuilder {
     ) -> Result<crate::hypervisor::virtual_machine::kvm::SmpSandbox> {
         use crate::hypervisor::virtual_machine::kvm::SmpSandbox;
         use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
-        #[cfg(gdb)]
-        if self.cfg.get_guest_debug_info().is_some() {
-            return Err(crate::new_error!(
-                "SMP execution does not support a guest debugger"
-            ));
-        }
+
         if self.cfg.get_memory_reset_strategy() != MemoryResetStrategy::PlatformDefault
             || self.cfg.get_interrupt_retry_delay()
                 != SandboxConfiguration::default().get_interrupt_retry_delay()
@@ -356,12 +351,6 @@ impl SandboxBuilder {
         use crate::hypervisor::virtual_machine::hvf::smp::SmpSandbox;
         use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
 
-        #[cfg(gdb)]
-        if self.cfg.get_guest_debug_info().is_some() {
-            return Err(crate::new_error!(
-                "SMP execution does not support a guest debugger"
-            ));
-        }
         if self.cfg.get_memory_reset_strategy() != MemoryResetStrategy::PlatformDefault
             || self.cfg.get_interrupt_retry_delay()
                 != SandboxConfiguration::default().get_interrupt_retry_delay()

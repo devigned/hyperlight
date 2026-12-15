@@ -3,6 +3,8 @@
 
 pub(crate) mod arch;
 mod event_loop;
+#[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+pub(crate) mod smp;
 mod x86_64_target;
 
 use std::io::{self, ErrorKind};

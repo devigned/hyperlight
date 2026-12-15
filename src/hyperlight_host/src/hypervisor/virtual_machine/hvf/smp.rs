@@ -8,7 +8,7 @@ mod boot;
 mod image;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) use boot::SmpSandbox;
@@ -53,6 +53,7 @@ impl VcpuExitStats {
 /// Batched `hv_vcpus_exit` kick table for one HVF SMP partition incarnation.
 pub(super) struct HvfKicks {
     targets: [AtomicU64; 8],
+    pending_kicks: AtomicU8,
     non_kill_fenced: AtomicBool,
     tombstoned: AtomicBool,
 }
@@ -61,13 +62,19 @@ impl HvfKicks {
     fn new() -> Self {
         Self {
             targets: std::array::from_fn(|_| AtomicU64::new(NO_TARGET)),
+            pending_kicks: AtomicU8::new(0),
             non_kill_fenced: AtomicBool::new(false),
             tombstoned: AtomicBool::new(false),
         }
     }
 
     pub(super) fn reset_for_epoch(&self) {
+        self.pending_kicks.store(0, Ordering::Release);
         self.non_kill_fenced.store(false, Ordering::Release);
+    }
+
+    pub(super) fn consume_kick(&self, id: usize) -> bool {
+        id < 8 && (self.pending_kicks.fetch_and(!(1 << id), Ordering::AcqRel) & (1 << id)) != 0
     }
 
     pub(super) fn fence_non_kill(&self) {
@@ -80,6 +87,7 @@ impl HvfKicks {
         }
         let mut ids = [bindings::hv_vcpu_t(0); 8];
         let mut n = 0usize;
+        let mut sent_mask = 0u8;
         for id in 0..8usize {
             if mask & (1 << id) == 0 {
                 continue;
@@ -87,10 +95,12 @@ impl HvfKicks {
             let raw = self.targets[id].load(Ordering::SeqCst);
             if raw != NO_TARGET {
                 ids[n] = bindings::hv_vcpu_t(raw);
+                sent_mask |= 1 << id;
                 n += 1;
             }
         }
         if n != 0 {
+            self.pending_kicks.fetch_or(sent_mask, Ordering::Release);
             // SAFETY: `ids[..n]` contains live `hv_vcpu_t` handles owned by this partition's
             // resident vCPU threads, which cannot exit or call `hv_vcpu_destroy` until after
             // every epoch completes and `Machine` drops.
@@ -110,6 +120,7 @@ impl HvfKicks {
         }
         let raw = self.targets[id].load(Ordering::SeqCst);
         if raw != NO_TARGET {
+            self.pending_kicks.fetch_or(1 << id, Ordering::Release);
             let mut hv_id = bindings::hv_vcpu_t(raw);
             // SAFETY: `hv_id` belongs to this partition's live resident owner thread.
             unsafe { bindings::hv_vcpus_exit(&raw mut hv_id, 1) }
@@ -156,7 +167,7 @@ impl Drop for TargetGuard<'_> {
 pub(super) struct Partition {
     pub(super) count: usize,
     pub(super) space: Arc<MemorySpace>,
-    #[cfg_attr(not(all(test, not(loom))), allow(dead_code))]
+    #[cfg_attr(not(any(crashdump, gdb, all(test, not(loom)))), allow(dead_code))]
     pub(super) backing: image::Backing,
     pub(super) scratch: HostSharedMemory,
     pub(super) kicks: Arc<HvfKicks>,
@@ -165,6 +176,20 @@ pub(super) struct Partition {
 }
 
 impl Partition {
+    #[cfg(crashdump)]
+    pub(super) fn into_crash_backings(self) -> (image::Backing, HostSharedMemory) {
+        let Self {
+            space,
+            backing,
+            scratch,
+            _cpu_reservation,
+            ..
+        } = self;
+        drop(space);
+        drop(_cpu_reservation);
+        (backing, scratch)
+    }
+
     pub(super) fn new(
         count: usize,
         space: Arc<MemorySpace>,
@@ -790,5 +815,665 @@ mod tests {
             .unwrap();
         let ok_val: u32 = sbox_after.call("step", 7u32).unwrap();
         assert_eq!(ok_val, 17);
+    }
+
+    #[cfg(any(crashdump, gdb))]
+    fn elf_symbol_addr(elf_bytes: &[u8], name: &str) -> u64 {
+        let parsed = goblin::elf::Elf::parse(elf_bytes).unwrap();
+        parsed
+            .syms
+            .iter()
+            .find_map(|sym| {
+                (parsed.strtab.get_at(sym.st_name) == Some(name)).then_some(sym.st_value)
+            })
+            .unwrap_or_else(|| panic!("symbol `{name}` missing from test ELF"))
+    }
+
+    #[cfg(crashdump)]
+    type ParsedCoreDump = (Vec<u8>, Vec<(u32, [u64; 34])>, Vec<Vec<u8>>, Option<u64>);
+
+    #[cfg(crashdump)]
+    fn parse_aarch64_core_in_dir(dir: &std::path::Path) -> ParsedCoreDump {
+        let mut core_files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("hl_core_") && n.ends_with(".elf"))
+            })
+            .collect();
+        assert_eq!(
+            core_files.len(),
+            1,
+            "expected exactly 1 hl_core_*.elf in {}, got {core_files:?}",
+            dir.display()
+        );
+        let bytes = std::fs::read(core_files.pop().unwrap()).unwrap();
+        let elf = goblin::elf::Elf::parse(&bytes).unwrap();
+        assert_eq!(elf.header.e_type, goblin::elf::header::ET_CORE);
+        assert_eq!(elf.header.e_machine, goblin::elf::header::EM_AARCH64);
+
+        let mut prstatus = Vec::new();
+        let mut fpregs = Vec::new();
+        let mut auxv_entry = None;
+
+        for note in elf.iter_note_headers(&bytes).unwrap() {
+            let note = note.unwrap();
+            match (note.name, note.n_type) {
+                ("CORE", 1) => {
+                    assert_eq!(note.desc.len(), 392);
+                    let pid = u32::from_le_bytes(note.desc[32..36].try_into().unwrap());
+                    let mut regs = [0u64; 34];
+                    for (i, slot) in regs.iter_mut().enumerate() {
+                        let off = 112 + i * 8;
+                        *slot = u64::from_le_bytes(note.desc[off..off + 8].try_into().unwrap());
+                    }
+                    prstatus.push((pid, regs));
+                }
+                ("CORE", 2) => {
+                    assert_eq!(note.desc.len(), 528);
+                    fpregs.push(note.desc.to_vec());
+                }
+                ("CORE", 6) => {
+                    for chunk in note.desc.as_chunks::<16>().0 {
+                        let k = u64::from_le_bytes(chunk[..8].try_into().unwrap());
+                        let v = u64::from_le_bytes(chunk[8..].try_into().unwrap());
+                        if k == 9 {
+                            auxv_entry = Some(v);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (bytes, prstatus, fpregs, auxv_entry)
+    }
+
+    #[cfg(crashdump)]
+    fn read_core_pt_load(bytes: &[u8], vaddr: u64, len: usize) -> Option<Vec<u8>> {
+        let elf = goblin::elf::Elf::parse(bytes).unwrap();
+        let end = vaddr.checked_add(len as u64)?;
+        let ph = elf.program_headers.iter().find(|ph| {
+            ph.p_type == goblin::elf::program_header::PT_LOAD
+                && ph.p_vaddr <= vaddr
+                && end <= ph.p_vaddr + ph.p_filesz
+        })?;
+        let off = usize::try_from(ph.p_offset + (vaddr - ph.p_vaddr)).ok()?;
+        Some(bytes[off..off + len].to_vec())
+    }
+
+    #[cfg(crashdump)]
+    #[test]
+    fn hvf_crashdump_1_2_4_vcpus_explicit_and_post_fault() {
+        use std::collections::HashSet;
+
+        // 1. 1-vCPU Apple Silicon HVF explicit crashdump.
+        let dir1 = tempfile::tempdir().unwrap();
+        let mut sbox1 = SandboxBuilder::from_file(hyperlight_testing::simple_guest_as_pathbuf())
+            .guest_core_dump(true)
+            .build()
+            .unwrap();
+        let echoed: String = sbox1.call("Echo", "crashdump-1vcpu".to_string()).unwrap();
+        assert_eq!(echoed, "crashdump-1vcpu");
+        sbox1.generate_crashdump_to_dir(dir1.path()).unwrap();
+        let (core1, pr1, fp1, entry1) = parse_aarch64_core_in_dir(dir1.path());
+        assert_eq!(pr1.len(), 1);
+        assert_eq!(fp1.len(), 1);
+        assert_eq!(pr1[0].0, 1);
+        let sp1 = pr1[0].1[31];
+        let pc1 = pr1[0].1[32];
+        assert_ne!(sp1, 0);
+        assert_ne!(pc1, 0);
+        assert!(entry1.is_some_and(|e| e != 0));
+        assert!(
+            read_core_pt_load(&core1, sp1 - 32, 32).is_some(),
+            "1-vCPU stack {sp1:#x} missing from PT_LOAD"
+        );
+        drop(sbox1);
+
+        // 2. Multi-vCPU (2 and 4 vCPUs) Apple Silicon HVF explicit crashdumps.
+        let elf = hvf_smp_fixture(&[], &[], &[]);
+        let sym_start = elf_symbol_addr(&elf, "_start");
+        let sym_ap_resume = elf_symbol_addr(&elf, "_hyperlight_ap_resume");
+
+        for count in [2usize, 4] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut sbox = SandboxBuilder::from_bytes(elf.clone())
+                .scratch_size(0x20_0000)
+                .num_vcpus(count as u32)
+                .unwrap()
+                .guest_core_dump(true)
+                .concurrent_host_function("echo", |v: u32| v + 10)
+                .build_hvf_smp(Duration::from_secs(5))
+                .unwrap();
+            let res: u32 = sbox.call("gang", 7u32).unwrap();
+            assert_eq!(res, 17);
+
+            sbox.generate_crashdump_to_dir(dir.path()).unwrap();
+            let (core, pr, fp, entry) = parse_aarch64_core_in_dir(dir.path());
+            assert_eq!(pr.len(), count);
+            assert_eq!(fp.len(), count);
+            assert_eq!(entry, Some(sym_start));
+
+            let mut seen_sps = HashSet::new();
+            for (idx, (pid, regs)) in pr.iter().enumerate() {
+                assert_eq!(*pid, (idx + 1) as u32);
+                let sp = regs[31];
+                let pc = regs[32];
+                assert_ne!(sp, 0);
+                assert_ne!(pc, 0);
+                assert!(seen_sps.insert(sp), "duplicate SP {sp:#x} across vCPUs");
+                assert!(
+                    read_core_pt_load(&core, sp - 64, 64).is_some(),
+                    "vCPU {idx} stack {sp:#x} missing from PT_LOAD"
+                );
+                if idx > 0 {
+                    assert_eq!(regs[0], idx as u64);
+                    assert_eq!(pc, sym_ap_resume);
+                }
+            }
+        }
+
+        // 3. Automatic + retained post-fault (`__builtin_trap()` / `brk #1` -> `on_sync_el1h`)
+        // crashdump on 2-vCPU HVF SMP.
+        let sym_dispatch = elf_symbol_addr(&elf, "c_bsp_dispatch");
+        let tmp_dir = std::env::temp_dir();
+        let pre_existing: HashSet<_> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("hl_core_") && n.ends_with(".elf"))
+            })
+            .collect();
+
+        let crash_dir = tempfile::tempdir().unwrap();
+        let mut crash_sbox = SandboxBuilder::from_bytes(elf)
+            .scratch_size(0x20_0000)
+            .num_vcpus(2)
+            .unwrap()
+            .guest_core_dump(true)
+            .concurrent_host_function("echo", |v: u32| v + 10)
+            .build_hvf_smp(Duration::from_secs(5))
+            .unwrap();
+        assert!(crash_sbox.call::<u32>("boom", 7u32).is_err());
+
+        // Verify automatic crashdump wrote a valid 2-thread `hl_core_*.elf` to `temp_dir()`,
+        // then remove it so `$TMPDIR` stays clean.
+        let auto_files: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("hl_core_") && n.ends_with(".elf"))
+                    && !pre_existing.contains(p)
+            })
+            .collect();
+        assert_eq!(auto_files.len(), 1, "expected 1 auto crashdump in temp_dir");
+        let auto_bytes = std::fs::read(&auto_files[0]).unwrap();
+        let _ = std::fs::remove_file(&auto_files[0]);
+        let auto_elf = goblin::elf::Elf::parse(&auto_bytes).unwrap();
+        assert_eq!(auto_elf.header.e_type, goblin::elf::header::ET_CORE);
+        assert_eq!(auto_elf.header.e_machine, goblin::elf::header::EM_AARCH64);
+
+        crash_sbox
+            .generate_crashdump_to_dir(crash_dir.path())
+            .unwrap();
+        let (crash_core, crash_pr, crash_fp, crash_entry) =
+            parse_aarch64_core_in_dir(crash_dir.path());
+        assert_eq!(crash_pr.len(), 2);
+        assert_eq!(crash_fp.len(), 2);
+        assert_eq!(crash_entry, Some(sym_start));
+        assert_eq!(crash_pr[0].0, 1);
+        assert_eq!(crash_pr[1].0, 2);
+        let fault_pc = crash_pr[0].1[32];
+        let saved_elr = crash_pr[0].1[23];
+        assert!(
+            (sym_start..sym_dispatch + 0x1000).contains(&fault_pc),
+            "expected BSP fault PC inside guest text ({sym_start:#x}..{:#x}), got {fault_pc:#x}",
+            sym_dispatch + 0x1000
+        );
+        assert!(
+            (sym_dispatch..sym_dispatch + 0x400).contains(&saved_elr),
+            "expected saved ELR_EL1 (x23) inside c_bsp_dispatch ({sym_dispatch:#x}), got {saved_elr:#x}"
+        );
+        assert!(read_core_pt_load(&crash_core, crash_pr[0].1[31] - 32, 32).is_some());
+    }
+
+    #[cfg(gdb)]
+    struct RspClient {
+        stream: std::net::TcpStream,
+    }
+
+    #[cfg(gdb)]
+    impl RspClient {
+        fn connect(port: u16, timeout: Duration) -> Self {
+            use std::net::{TcpStream, ToSocketAddrs};
+
+            let addrs: Vec<_> = ("localhost", port).to_socket_addrs().unwrap().collect();
+            let deadline = Instant::now() + timeout;
+            let stream = loop {
+                let mut connected = None;
+                let mut last_err = None;
+                for addr in &addrs {
+                    match TcpStream::connect_timeout(addr, Duration::from_millis(50)) {
+                        Ok(s) => {
+                            connected = Some(s);
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if let Some(s) = connected {
+                    break s;
+                }
+                if Instant::now() >= deadline {
+                    panic!(
+                        "failed to connect to GDB RSP on localhost:{port}: {:?}",
+                        last_err
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream.set_nodelay(true).unwrap();
+            Self { stream }
+        }
+
+        fn send_cmd(&mut self, payload: &str) -> String {
+            use std::io::Write;
+
+            let sum: u8 = payload.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+            let frame = format!("${payload}#{sum:02x}");
+            self.stream.write_all(frame.as_bytes()).unwrap();
+            self.stream.flush().unwrap();
+            self.recv_packet()
+        }
+
+        fn recv_packet(&mut self) -> String {
+            use std::io::{Read, Write};
+
+            let mut byte = [0u8; 1];
+            loop {
+                self.stream.read_exact(&mut byte).unwrap();
+                match byte[0] {
+                    b'+' => continue,
+                    b'$' => break,
+                    other => panic!("unexpected GDB RSP framing byte: {other:#x}"),
+                }
+            }
+            let mut raw = Vec::new();
+            loop {
+                self.stream.read_exact(&mut byte).unwrap();
+                if byte[0] == b'#' {
+                    break;
+                }
+                raw.push(byte[0]);
+            }
+            let mut csum = [0u8; 2];
+            self.stream.read_exact(&mut csum).unwrap();
+            self.stream.write_all(b"+").unwrap();
+            self.stream.flush().unwrap();
+
+            // Expand GDB RSP run-length encoding (`<prev>*<repeat>`).
+            let mut expanded = Vec::with_capacity(raw.len());
+            let mut i = 0;
+            while i < raw.len() {
+                if raw[i] == b'*' && i + 1 < raw.len() && !expanded.is_empty() {
+                    let prev = *expanded.last().unwrap();
+                    let count = usize::from(raw[i + 1] - 29);
+                    expanded.extend(std::iter::repeat_n(prev, count));
+                    i += 2;
+                } else {
+                    expanded.push(raw[i]);
+                    i += 1;
+                }
+            }
+            String::from_utf8(expanded).unwrap()
+        }
+
+        fn query_threads(&mut self) -> Vec<u32> {
+            let mut tids = Vec::new();
+            let mut reply = self.send_cmd("qfThreadInfo");
+            while let Some(rest) = reply.strip_prefix('m') {
+                for tok in rest.split(',') {
+                    tids.push(u32::from_str_radix(tok, 16).unwrap());
+                }
+                reply = self.send_cmd("qsThreadInfo");
+            }
+            assert_eq!(reply, "l");
+            tids
+        }
+
+        /// Select thread `tid` via `Hg<tid>` and decode `(x0, x30/lr, sp, pc)` from `g`.
+        fn read_aarch64_x0_lr_sp_pc(&mut self, tid: u32) -> (u64, u64, u64, u64) {
+            assert_eq!(self.send_cmd(&format!("Hg{tid:x}")), "OK");
+            let hex = self.send_cmd("g");
+            // AArch64 `g` layout: x[0..31] (31 * 16 hex chars), sp (16), pc (16), cpsr (8), ...
+            assert!(
+                hex.len() >= 33 * 16,
+                "unexpected AArch64 `g` packet length {}: {hex}",
+                hex.len()
+            );
+            let parse_le64 = |reg_idx: usize| -> u64 {
+                let sub = &hex[reg_idx * 16..(reg_idx + 1) * 16];
+                let mut bytes = [0u8; 8];
+                for (i, slot) in bytes.iter_mut().enumerate() {
+                    *slot = u8::from_str_radix(&sub[i * 2..i * 2 + 2], 16).unwrap();
+                }
+                u64::from_le_bytes(bytes)
+            };
+            (
+                parse_le64(0),
+                parse_le64(30),
+                parse_le64(31),
+                parse_le64(32),
+            )
+        }
+
+        fn read_aarch64_x0_sp_pc(&mut self, tid: u32) -> (u64, u64, u64) {
+            let (x0, _lr, sp, pc) = self.read_aarch64_x0_lr_sp_pc(tid);
+            (x0, sp, pc)
+        }
+
+        fn read_mem(&mut self, tid: u32, addr: u64, len: usize) -> Vec<u8> {
+            assert_eq!(self.send_cmd(&format!("Hg{tid:x}")), "OK");
+            let hex = self.send_cmd(&format!("m{addr:x},{len:x}"));
+            assert!(
+                !hex.starts_with('E'),
+                "GDB memory read failed at {addr:#x}: {hex}"
+            );
+            assert_eq!(hex.len(), len * 2);
+            (0..len)
+                .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+                .collect()
+        }
+    }
+
+    #[cfg(gdb)]
+    fn alloc_debug_port() -> u16 {
+        let listener = std::net::TcpListener::bind("localhost:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[cfg(gdb)]
+    #[test]
+    fn hvf_gdb_rsp_1_vcpu_and_2_4_vcpu_all_stop_over_tcp() {
+        use std::collections::HashSet;
+
+        use crate::sandbox::config::DebugInfo;
+
+        // 1. 1-vCPU Apple Silicon HVF GDB RSP over TCP (breakpoints + single-step + continue).
+        {
+            let port = alloc_debug_port();
+            let client_handle = std::thread::spawn(move || {
+                let mut rsp = RspClient::connect(port, Duration::from_secs(15));
+                let _ = rsp.send_cmd("qSupported:multiprocess-;swbreak+;hwbreak+");
+                let stop = rsp.send_cmd("?");
+                assert!(
+                    stop.starts_with("T05") || stop.starts_with("S05"),
+                    "got {stop}"
+                );
+                assert_eq!(rsp.query_threads(), vec![1]);
+
+                let (_x0, sp0, pc0) = rsp.read_aarch64_x0_sp_pc(1);
+                assert_ne!(pc0, 0);
+                assert_ne!(sp0, 0);
+                assert_eq!(rsp.read_mem(1, pc0, 4).len(), 4);
+
+                // Single-step 1 instruction (`vCont;s:1`) and verify PC advances.
+                let step_stop = rsp.send_cmd("vCont;s:1");
+                assert!(
+                    step_stop.contains("T05") && step_stop.contains("thread:01;"),
+                    "unexpected 1-vCPU step stop: {step_stop}"
+                );
+                let (_x0_s, _sp_s, pc1) = rsp.read_aarch64_x0_sp_pc(1);
+                assert_ne!(pc1, pc0, "1-vCPU single-step did not advance PC");
+
+                // Plant a software breakpoint (`BRK #0`) at `pc1 + 4`, continue to hit it,
+                // and detach (`D`) WITHOUT removing `z0` first (`F3` regression check:
+                // `DisableDebug` must restore `BRK #0` before resuming!).
+                let sw_bp_addr = pc1 + 4;
+                assert_eq!(rsp.send_cmd(&format!("Z0,{sw_bp_addr:x},4")), "OK");
+                let sw_stop = rsp.send_cmd("vCont;c");
+                assert!(
+                    sw_stop.contains("T05") && sw_stop.contains("thread:01;"),
+                    "unexpected 1-vCPU SW BP stop: {sw_stop}"
+                );
+                let (_x0_b, _sp_b, pc_bp) = rsp.read_aarch64_x0_sp_pc(1);
+                assert_eq!(pc_bp, sw_bp_addr);
+                assert_eq!(rsp.send_cmd("D"), "OK");
+            });
+
+            let mut sbox = SandboxBuilder::from_file(hyperlight_testing::simple_guest_as_pathbuf())
+                .guest_debug_info(DebugInfo { port })
+                .build()
+                .unwrap();
+            client_handle.join().unwrap();
+            let echoed: String = sbox.call("Echo", "gdb-1vcpu".to_string()).unwrap();
+            assert_eq!(echoed, "gdb-1vcpu");
+        }
+
+        // 2. Multi-vCPU (2 and 4 vCPUs) Apple Silicon HVF SMP all-stop GDB RSP over TCP.
+        let elf = hvf_smp_fixture(&[], &[], &[]);
+        let sym_start = elf_symbol_addr(&elf, "_start");
+        let sym_dispatch = elf_symbol_addr(&elf, "c_bsp_dispatch");
+        let sym_ap_resume = elf_symbol_addr(&elf, "_hyperlight_ap_resume");
+        let sym_c_on_ipi = elf_symbol_addr(&elf, "c_on_ipi");
+
+        for count in [2usize, 4] {
+            let port = alloc_debug_port();
+            let boot_done = Arc::new(Barrier::new(2));
+            let boot_done_client = boot_done.clone();
+
+            let client_handle = std::thread::spawn(move || {
+                let mut rsp = RspClient::connect(port, Duration::from_secs(5));
+                let _ = rsp.send_cmd("qSupported:multiprocess-;swbreak+;hwbreak+");
+                let stop0 = rsp.send_cmd("?");
+                assert!(stop0.starts_with("T05") || stop0.starts_with("S05"));
+
+                // At initial entry before StartVcpu, only Tid(1) (BSP) is initialized.
+                assert_eq!(rsp.query_threads(), vec![1]);
+                let (_x0_entry, sp_entry, pc_entry) = rsp.read_aarch64_x0_sp_pc(1);
+                assert_eq!(pc_entry, sym_start);
+                assert_ne!(sp_entry, 0);
+
+                // Plant a software breakpoint on `c_bsp_dispatch` (called only during `call`,
+                // not during `boot`), then continue boot to completion.
+                assert_eq!(rsp.send_cmd(&format!("Z0,{sym_dispatch:x},4")), "OK");
+
+                // Send `vCont;c` asynchronously: boot finishes and the next stop arrives when
+                // `sbox.call(...)` enters `c_bsp_dispatch`.
+                use std::io::Write;
+                let cmd = "vCont;c";
+                let sum: u8 = cmd.bytes().fold(0u8, |a, b| a.wrapping_add(b));
+                rsp.stream
+                    .write_all(format!("${cmd}#{sum:02x}").as_bytes())
+                    .unwrap();
+                rsp.stream.flush().unwrap();
+
+                // Wait for host thread to confirm `build_hvf_smp` finished and `call` started.
+                boot_done_client.wait();
+
+                // 2a. Hit software breakpoint on BSP (`tid = 1`) at `c_bsp_dispatch`.
+                let sw_stop = rsp.recv_packet();
+                assert!(
+                    sw_stop.contains("T05") && sw_stop.contains("thread:01;"),
+                    "expected SW BP stop on tid 1, got {sw_stop}"
+                );
+                let expected_tids: Vec<u32> = (1..=count as u32).collect();
+                assert_eq!(rsp.query_threads(), expected_tids);
+
+                // Verify distinct per-vCPU PC/SP and live stack memory reads across all `1..=N`.
+                let mut sps = HashSet::new();
+                for tid in 1..=count as u32 {
+                    let (x0, sp, pc) = rsp.read_aarch64_x0_sp_pc(tid);
+                    assert_ne!(sp, 0);
+                    assert!(sps.insert(sp), "duplicate SP {sp:#x} on tid {tid}");
+                    assert_eq!(rsp.read_mem(tid, sp - 32, 32).len(), 32);
+                    if tid == 1 {
+                        assert_eq!(pc, sym_dispatch);
+                    } else {
+                        assert!(
+                            (sym_start..sym_dispatch + 0x1000).contains(&pc),
+                            "AP tid {tid} PC {pc:#x} outside guest text"
+                        );
+                        if pc == sym_ap_resume {
+                            assert_eq!(x0, u64::from(tid - 1));
+                        }
+                    }
+                }
+                // Verify scheduler-locked `vCont;s:2` while AP 1 is parked/dormant returns
+                // an immediate trap on `tid=2` without deadlocking (`F2` regression check).
+                let (_, _, ap1_pc_pre) = rsp.read_aarch64_x0_sp_pc(2);
+                if ap1_pc_pre == sym_ap_resume {
+                    let parked_step = rsp.send_cmd("vCont;s:2");
+                    assert!(
+                        parked_step.contains("T05") && parked_step.contains("thread:02;"),
+                        "expected immediate stop on parked tid 2, got {parked_step}"
+                    );
+                }
+
+                assert_eq!(rsp.send_cmd(&format!("z0,{sym_dispatch:x},4")), "OK");
+
+                // 2b. Plant hardware breakpoint on `_hyperlight_ap_resume` and continue (`vCont;c`):
+                // on 2-vCPU `step` wakes AP 1 (`tid == 2`); on 4-vCPU any AP (`2..=4`) may hit first.
+                assert_eq!(rsp.send_cmd(&format!("Z1,{sym_ap_resume:x},4")), "OK");
+                let hw_stop = rsp.send_cmd("vCont;c");
+                assert!(
+                    hw_stop.contains("T05") && hw_stop.contains("hwbreak:"),
+                    "expected HW BP hit on an AP, got {hw_stop}"
+                );
+                let ap_tid = {
+                    let after = hw_stop.split("thread:").nth(1).unwrap();
+                    let hex_tid = after.split(';').next().unwrap();
+                    u32::from_str_radix(hex_tid, 16).unwrap()
+                };
+                if count == 2 {
+                    assert_eq!(ap_tid, 2);
+                } else {
+                    assert!((2..=count as u32).contains(&ap_tid));
+                }
+                let (_ap_x0, _ap_sp, ap_pc0) = rsp.read_aarch64_x0_sp_pc(ap_tid);
+                assert_eq!(ap_pc0, sym_ap_resume);
+                let (_bsp_x0, _bsp_sp, bsp_pc_before_step) = rsp.read_aarch64_x0_sp_pc(1);
+
+                // Remove the hardware breakpoint and run a scheduler-locked single-step
+                // (`vCont;s:<ap_tid>`) — `ap_tid` advances 1 instruction while BSP (`tid=1`)
+                // stays frozen at `bsp_pc_before_step`.
+                assert_eq!(rsp.send_cmd(&format!("z1,{sym_ap_resume:x},4")), "OK");
+                let expected_tag = format!("thread:{ap_tid:02x};");
+                let step_stop = rsp.send_cmd(&format!("vCont;s:{ap_tid:x}"));
+                assert!(
+                    step_stop.contains("T05") && step_stop.contains(&expected_tag),
+                    "expected DoneStep on tid {ap_tid}, got {step_stop}"
+                );
+                let (_ap_x0_after, _ap_sp_after, ap_pc1) = rsp.read_aarch64_x0_sp_pc(ap_tid);
+                assert_eq!(
+                    ap_pc1,
+                    ap_pc0 + 4,
+                    "scheduler-locked single-step on tid {ap_tid} did not advance PC by 4 bytes"
+                );
+                let (_bsp_x0_after, _bsp_sp_after, bsp_pc_after_step) =
+                    rsp.read_aarch64_x0_sp_pc(1);
+                assert_eq!(
+                    bsp_pc_after_step, bsp_pc_before_step,
+                    "BSP moved during scheduler-locked single-step of tid {ap_tid}"
+                );
+
+                // 2c. Also verify mixed `vCont;s:<ap_tid>;c` (step `ap_tid` while continuing peers).
+                let mixed_stop = rsp.send_cmd(&format!("vCont;s:{ap_tid:x};c"));
+                assert!(
+                    mixed_stop.contains("T05") && mixed_stop.contains(&expected_tag),
+                    "expected DoneStep on tid {ap_tid} from vCont;s:{ap_tid:x};c, got {mixed_stop}"
+                );
+                let (_ap_x0_m, _ap_sp_m, ap_pc2) = rsp.read_aarch64_x0_sp_pc(ap_tid);
+                assert_ne!(ap_pc2, ap_pc1, "vCont;s:{ap_tid:x};c did not advance PC");
+
+                // 2d. `F5` regression check: catch AP 1 (`tid = 2`) returning from `c_on_ipi`
+                // (after `irq_count` was incremented, while AP 1 is still active inside `on_ipi`
+                // before `ParkVcpu`), plant `Z0` at `sym_dispatch` for call #2, and send
+                // scheduler-locked `vCont;c:1` so BSP `0` runs to `Action::Halt` while AP 1 stays
+                // frozen at `park_at_barrier`!
+                assert_eq!(rsp.send_cmd(&format!("Z1,{sym_c_on_ipi:x},4")), "OK");
+                let ipi_lr = loop {
+                    let s = rsp.send_cmd("vCont;c");
+                    assert!(s.contains("T05") && s.contains("hwbreak:"), "got {s}");
+                    if s.contains("thread:02;") {
+                        let (_x0, lr, _sp, pc) = rsp.read_aarch64_x0_lr_sp_pc(2);
+                        assert_eq!(pc, sym_c_on_ipi);
+                        break lr;
+                    }
+                    // Step any peer AP that had a leftover boot wake past `sym_c_on_ipi`.
+                    let other_tid = {
+                        let after = s.split("thread:").nth(1).unwrap();
+                        u32::from_str_radix(after.split(';').next().unwrap(), 16).unwrap()
+                    };
+                    assert_eq!(rsp.send_cmd(&format!("z1,{sym_c_on_ipi:x},4")), "OK");
+                    let _ = rsp.send_cmd(&format!("vCont;s:{other_tid:x}"));
+                    assert_eq!(rsp.send_cmd(&format!("Z1,{sym_c_on_ipi:x},4")), "OK");
+                };
+                assert_eq!(rsp.send_cmd(&format!("z1,{sym_c_on_ipi:x},4")), "OK");
+                assert_eq!(rsp.send_cmd(&format!("Z1,{ipi_lr:x},4")), "OK");
+                loop {
+                    let s = rsp.send_cmd("vCont;c");
+                    assert!(s.contains("T05") && s.contains("hwbreak:"), "got {s}");
+                    if s.contains("thread:02;") {
+                        break;
+                    }
+                    let other_tid = {
+                        let after = s.split("thread:").nth(1).unwrap();
+                        u32::from_str_radix(after.split(';').next().unwrap(), 16).unwrap()
+                    };
+                    assert_eq!(rsp.send_cmd(&format!("z1,{ipi_lr:x},4")), "OK");
+                    let _ = rsp.send_cmd(&format!("vCont;s:{other_tid:x}"));
+                    assert_eq!(rsp.send_cmd(&format!("Z1,{ipi_lr:x},4")), "OK");
+                }
+                assert_eq!(rsp.send_cmd(&format!("z1,{ipi_lr:x},4")), "OK");
+
+                // Re-arm `Z0` at `sym_dispatch` for call #2 and send scheduler-locked `vCont;c:1`:
+                // BSP `0` (`tid=1`) finishes call #1 through `Action::Halt` while AP `1` (`tid=2`)
+                // remains frozen at `park_at_barrier`.
+                assert_eq!(rsp.send_cmd(&format!("Z0,{sym_dispatch:x},4")), "OK");
+                let cmd_c1 = "vCont;c:1";
+                let sum_c1: u8 = cmd_c1.bytes().fold(0u8, |a, b| a.wrapping_add(b));
+                rsp.stream
+                    .write_all(format!("${cmd_c1}#{sum_c1:02x}").as_bytes())
+                    .unwrap();
+                rsp.stream.flush().unwrap();
+
+                // Call #2 enters `c_bsp_dispatch` and hits `Z0`; detach (`D`) without `z0` (`F3`
+                // check on SMP) so call #2 runs to completion.
+                let call2_stop = rsp.recv_packet();
+                assert!(
+                    call2_stop.contains("T05") && call2_stop.contains("thread:01;"),
+                    "expected call #2 SW BP stop on tid 1, got {call2_stop}"
+                );
+                assert_eq!(rsp.send_cmd("D"), "OK");
+            });
+
+            let mut sbox = SandboxBuilder::from_bytes(elf.clone())
+                .scratch_size(0x20_0000)
+                .num_vcpus(count as u32)
+                .unwrap()
+                .guest_debug_info(DebugInfo { port })
+                .concurrent_host_function("echo", |v: u32| v + 10)
+                .build_hvf_smp(Duration::from_secs(10))
+                .unwrap();
+            boot_done.wait();
+            let step_res1: u32 = sbox.call("step", 7u32).unwrap();
+            assert_eq!(step_res1, 17);
+            let step_res2: u32 = sbox.call("step", 7u32).unwrap();
+            assert_eq!(step_res2, 18);
+            client_handle.join().unwrap();
+        }
     }
 }

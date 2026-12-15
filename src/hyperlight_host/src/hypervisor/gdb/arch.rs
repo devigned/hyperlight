@@ -79,7 +79,10 @@ pub(crate) fn vcpu_stop_reason(
 
 /// Translate `gva` to `gpa` by walking the guest Stage-1 page tables rooted at `root_pt`
 /// using `resolve_gpa` to read 4 KiB physical page-table frames.
-#[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+#[cfg_attr(
+    not(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))),
+    allow(dead_code)
+)]
 pub(crate) fn translate_stage1_gva(
     root_pt: u64,
     gva: u64,
