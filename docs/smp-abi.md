@@ -47,10 +47,9 @@ vCPUs on Linux x86-64 KVM (`KVM_CAP_SPLIT_IRQCHIP` with 24 routes,
 `KVM_CAP_SIGNAL_MSI`, `KVM_CAP_EXCEPTION_PAYLOAD`, `KVM_CAP_SREGS2`,
 `KVM_CAP_XSAVE2`, `KVM_CAP_SYNC_REGS`, `KVM_CAP_IMMEDIATE_EXIT`, and
 `KVM_CAP_X86_MSR_FILTER`). Other backends return `MultiVcpuUnsupported`.
-Dynamic external mappings, debuggers, custom guest MSRs, log-level
-overrides, core dumps, and 1-to-N clone snapshots are unsupported on SMP
-sandboxes. Worker threads must leave the configured kick signal
-unblocked.
+Dynamic external mappings, custom guest MSRs, log-level overrides, and
+1-to-N clone snapshots are unsupported on SMP sandboxes. Worker threads
+must leave the configured kick signal unblocked.
 
 `build_kvm_smp_with_initrd(timeout, gpa, bytes)` maps one non-empty
 read-only archive at a fixed GPA. `SealedKvmSmpInitrd` (`new` or
@@ -234,6 +233,36 @@ tables enforce 4 KiB permissions.
 
 `PausedMachine` live move requires two concurrent VM instances and is
 not supported on HVF, which permits one VM per process.
+
+### Crash dumps and GDB debugging
+
+The `crashdump` Cargo feature enables ELF64 `ET_CORE` core dumps on
+single-vCPU and SMP sandboxes across x86-64 and AArch64.
+`Sandbox::generate_crashdump` and `Sandbox::generate_crashdump_to_dir`
+write one `NT_PRSTATUS` note and one extended floating-point note
+(`NT_X86_XSTATE` on x86-64, `NT_PRFPREG` on AArch64) for each
+initialized vCPU (`tid = vcpu_id + 1`), `NT_AUXV` (`AT_ENTRY`), and
+page-aligned `PT_LOAD` segments resolved from the guest Stage-1 page
+tables. Parked APs emit their warm-resume register frames. Automatic
+core dumps also run when `SandboxBuilder::guest_core_dump(true)` is set
+and a guest faults during boot or call.
+
+The `gdb` Cargo feature (in debug builds) enables a multi-thread
+all-stop GDB Remote Serial Protocol stub (`DebugInfo { port }`) across
+single-vCPU and 2 to 8 vCPU sandboxes on x86-64 and AArch64 HVF:
+
+* Threads map to initialized vCPUs (`tid = 1..=N`), omitting never-started
+  offline APs until `StartVcpu` runs.
+* When any vCPU hits a software breakpoint, hardware breakpoint,
+  single-step trap, crash, or debugger interrupt, active peer vCPUs stop
+  at an owner-thread barrier while parked APs expose their warm-resume
+  state.
+* Software breakpoints (`INT3` on x86-64, `BRK #0` with instruction-cache
+  invalidation on AArch64) copy all ELF segments into private memory per
+  sandbox so shared image templates remain untouched.
+* `vCont` supports continuing all vCPUs (`vCont;c`), stepping one vCPU
+  while continuing others (`vCont;s:<tid>;c`), and scheduler-locked
+  single-stepping (`vCont;s:<tid>`).
 
 ## SEE ALSO
 

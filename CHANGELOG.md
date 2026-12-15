@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add linear single-use 1-to-1 stopped-machine live move (`PausedMachine`, `StoppedMoveGuestProfile`, `FrozenContinuation`, `Sandbox::{pause_kvm_smp, resume_paused_kvm_smp, move_kvm_smp}`, and `SandboxBuilder::{restore_paused_kvm_smp, restore_paused_kvm_smp_with_sealed_initrd}`) with sparse 4 KiB zero-page elision and persistent `InterruptHandle` cancellation. See [SMP ABI](docs/smp-abi.md).
 * Add `register_concurrent_host_function` and `SandboxBuilder::concurrent_host_function` to run `Fn + Send + Sync` host functions concurrently across vCPUs while keeping `FnMut` registrations serialized per function.
 * Add `SandboxBuilder::build_hvf_smp`, `build_hvf_smp_with_initrd`, `build_hvf_smp_with_sealed_initrd`, `SealedHvfSmpInitrd`, and `Sandbox::hvf_smp_exit_stats` to run 2 to 8 vCPU AArch64 SMP ELF guests on macOS Apple Silicon HVF with `TPIDRRO_EL0` vCPU identity, `VcpuIpiControl` paravirtualized IPIs, and file-backed copy-on-write image segments. See [SMP ABI](docs/smp-abi.md).
+* Add multi-vCPU ELF `ET_CORE` crashdumps (`crashdump` feature) and multi-thread all-stop GDB debugging (`gdb` feature in debug builds) across x86-64 and AArch64, covering single-vCPU sandboxes as well as 2 to 8 vCPU Linux x86-64 KVM and macOS Apple Silicon HVF SMP sandboxes. See [SMP ABI](docs/smp-abi.md).
 
 ### Changed
 * **Breaking:** Windows `HandleWrapper` conversions use raw handles (`*mut c_void`)
@@ -70,6 +71,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * A mapping the hypervisor rejects in `Sandbox::map_region` or `Sandbox::map_file_cow` no longer uses up a memory slot.
 * `Sandbox::restore` no longer poisons the sandbox for a snapshot with incompatible MSRs or APIC base.
 * ARM64 `CommonSpecialRegisters` preserves banked `SP_EL0`, `SP_EL1`, `TPIDR_EL0`, `TPIDR_EL1`, `TPIDRRO_EL0`, `ELR_EL1`, and `SPSR_EL1` without shadowing `SP_EL0` and `SP_EL1` when `SPSel == 1`.
+* x86-64 GDB register serialization maps `rbx` (`regs[1]`) and `rbp` (`regs[6]`) to their architectural RSP slots instead of duplicating `rbp`.
 
 ## [v0.20.0] - 2026-12-09
 
