@@ -522,40 +522,10 @@ impl HyperlightVm {
     ) -> std::result::Result<Option<crate::hypervisor::crashdump::CrashDumpContext>, CrashDumpError>
     {
         if self.guest_core_dump {
-            let mut regs = [0; 27];
-
             let vcpu_regs = self.vm.regs()?;
             let sregs = self.vm.sregs()?;
             let xsave = self.vm.xsave()?;
-
-            // Set up the registers for the crash dump
-            regs[0] = vcpu_regs.r15; // r15
-            regs[1] = vcpu_regs.r14; // r14
-            regs[2] = vcpu_regs.r13; // r13
-            regs[3] = vcpu_regs.r12; // r12
-            regs[4] = vcpu_regs.rbp; // rbp
-            regs[5] = vcpu_regs.rbx; // rbx
-            regs[6] = vcpu_regs.r11; // r11
-            regs[7] = vcpu_regs.r10; // r10
-            regs[8] = vcpu_regs.r9; // r9
-            regs[9] = vcpu_regs.r8; // r8
-            regs[10] = vcpu_regs.rax; // rax
-            regs[11] = vcpu_regs.rcx; // rcx
-            regs[12] = vcpu_regs.rdx; // rdx
-            regs[13] = vcpu_regs.rsi; // rsi
-            regs[14] = vcpu_regs.rdi; // rdi
-            regs[15] = 0; // orig rax
-            regs[16] = vcpu_regs.rip; // rip
-            regs[17] = sregs.cs.selector as u64; // cs
-            regs[18] = vcpu_regs.rflags; // eflags
-            regs[19] = vcpu_regs.rsp; // rsp
-            regs[20] = sregs.ss.selector as u64; // ss
-            regs[21] = sregs.fs.base; // fs_base
-            regs[22] = sregs.gs.base; // gs_base
-            regs[23] = sregs.ds.selector as u64; // ds
-            regs[24] = sregs.es.selector as u64; // es
-            regs[25] = sregs.fs.selector as u64; // fs
-            regs[26] = sregs.gs.selector as u64; // gs
+            let thread = crashdump::VcpuCrashState::from_x86_64(0, &vcpu_regs, &sregs, xsave);
 
             // GDB derives the PIE load offset from AT_ENTRY. `next_action`
             // holds the dispatch address after init, so use the ELF entry.
@@ -570,10 +540,9 @@ impl HyperlightVm {
                 .get_guest_memory_regions(root_pt, &mmap_regions)
                 .map_err(|e| CrashDumpError::AccessPageTable(Box::new(e)))?;
 
-            Ok(Some(crashdump::CrashDumpContext::new(
+            Ok(Some(crashdump::CrashDumpContext::new_threads(
                 regions,
-                regs,
-                xsave.to_vec(),
+                vec![thread],
                 entry,
             )))
         } else {

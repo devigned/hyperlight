@@ -29,7 +29,7 @@ use crate::sandbox::snapshot::{NextAction, Snapshot, SnapshotMemoryBacking};
 use crate::{HyperlightError, Result, new_error};
 
 #[cfg(crashdump)]
-fn mapping_kind_to_flags(kind: &MappingKind) -> (MemoryRegionFlags, MemoryRegionType) {
+pub(crate) fn mapping_kind_to_flags(kind: &MappingKind) -> (MemoryRegionFlags, MemoryRegionType) {
     match kind {
         MappingKind::Basic(BasicMapping {
             readable,
@@ -82,7 +82,7 @@ fn mapping_kind_to_flags(kind: &MappingKind) -> (MemoryRegionFlags, MemoryRegion
 ///
 /// Returns `true` if the region was coalesced, `false` if a new region is needed.
 #[cfg(crashdump)]
-fn try_coalesce_region(
+pub(crate) fn try_coalesce_region(
     regions: &mut [CrashDumpRegion],
     virt_base: usize,
     virt_end: usize,
@@ -1555,60 +1555,20 @@ impl SandboxMemoryManager<HostSharedMemory> {
         root_pt: u64,
         mmap_regions: &[MemoryRegion],
     ) -> Result<Vec<CrashDumpRegion>> {
-        use crate::sandbox::snapshot::PageTableReader;
+        let dyn_bytes: usize = mmap_regions.iter().map(|r| r.guest_region.len()).sum();
+        let physical_bytes = self
+            .shared_mem
+            .gpa_span_len()
+            .saturating_add(self.scratch_mem.mem_size())
+            .saturating_add(dyn_bytes);
+        let max_dumped_bytes = physical_bytes.saturating_mul(4).max(64 * 1024 * 1024);
 
-        let len = hyperlight_common::layout::SCRATCH_TOP_GVA;
         self.with_guest_memory(mmap_regions, |memory| {
-            let pt_buf = PageTableReader::new(memory, root_pt);
-            let mut regions: Vec<CrashDumpRegion> = Vec::new();
-            let mut saw_mapping = false;
-            // SAFETY: Crash handling runs with the vCPU stopped, so its page tables
-            // cannot change during the walk.
-            for mapping in unsafe { hyperlight_common::vmem::virt_to_phys(&pt_buf, 0, len as u64) }
-            {
-                saw_mapping = true;
-                let (flags, region_type) = mapping_kind_to_flags(&mapping.kind);
-                let mut mapped = 0usize;
-                let mapping_len = usize::try_from(mapping.len)?;
-                while mapped < mapping_len {
-                    let chunk_len = (mapping_len - mapped).min(hyperlight_common::vmem::PAGE_SIZE);
-                    let gpa = mapping
-                        .phys_base
-                        .checked_add(u64::try_from(mapped)?)
-                        .ok_or_else(|| new_error!("crash-dump GPA overflows"))?;
-                    let Some(host_region) = memory.host_range(gpa, chunk_len).ok() else {
-                        mapped += chunk_len;
-                        continue;
-                    };
-                    let virt_base = usize::try_from(mapping.virt_base)?
-                        .checked_add(mapped)
-                        .ok_or_else(|| new_error!("crash-dump GVA overflows"))?;
-                    let virt_end = virt_base
-                        .checked_add(chunk_len)
-                        .ok_or_else(|| new_error!("crash-dump GVA range overflows"))?;
-
-                    if !try_coalesce_region(
-                        &mut regions,
-                        virt_base,
-                        virt_end,
-                        host_region.start,
-                        flags,
-                    ) {
-                        regions.push(CrashDumpRegion {
-                            guest_region: virt_base..virt_end,
-                            host_region,
-                            flags,
-                            region_type,
-                        });
-                    }
-                    mapped += chunk_len;
-                }
-            }
-            if !saw_mapping {
-                return Err(new_error!("No page table mappings found (len {len})",));
-            }
-
-            Ok(regions)
+            crate::hypervisor::crashdump::walk_stage1_regions(
+                root_pt,
+                max_dumped_bytes,
+                |gpa, len| memory.host_range(gpa, len).ok(),
+            )
         })
     }
 
