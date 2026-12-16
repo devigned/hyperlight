@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -82,6 +82,7 @@ pub(crate) struct SmpDebugSession {
     count: usize,
     dropped: AtomicBool,
     enabled_fast: AtomicBool,
+    dirty_regs_fast: AtomicU8,
     inner: Mutex<SmpDebugInner>,
     cv: Condvar,
 }
@@ -150,6 +151,7 @@ impl SmpDebugSession {
             count,
             dropped: AtomicBool::new(false),
             enabled_fast: AtomicBool::new(true),
+            dirty_regs_fast: AtomicU8::new(0),
             inner: Mutex::new(SmpDebugInner {
                 gdb_conn: Some(gdb_conn),
                 enabled: true,
@@ -178,6 +180,10 @@ impl SmpDebugSession {
         self.enabled_fast.load(Ordering::Acquire)
     }
 
+    pub(crate) fn has_dirty_regs(&self, id: usize) -> bool {
+        id < self.count && (self.dirty_regs_fast.load(Ordering::Acquire) & (1 << id)) != 0
+    }
+
     pub(crate) fn mark_dropped(&self) {
         self.dropped.store(true, Ordering::Release);
         let mut guard = self.inner.lock();
@@ -198,6 +204,7 @@ impl SmpDebugSession {
         guard.frozen_mask = 0;
         guard.step_mask = 0;
         guard.dirty_regs_mask = 0;
+        self.dirty_regs_fast.store(0, Ordering::Release);
         guard.stop_pending = None;
         guard.leader_serviced = false;
         guard.epoch_closing = false;
@@ -314,6 +321,8 @@ impl SmpDebugSession {
             if (guard.dirty_regs_mask & (1 << id)) != 0 {
                 let snap = guard.snapshots[id].clone();
                 guard.dirty_regs_mask &= !(1 << id);
+                self.dirty_regs_fast
+                    .store(guard.dirty_regs_mask, Ordering::Release);
                 drop(guard);
                 ops.write_state(&snap.regs, &snap.fpu)?;
             }
@@ -391,6 +400,22 @@ impl SmpDebugSession {
         kicks: &dyn EpochKicker,
     ) -> Result<Option<(bool, [Option<u64>; MAX_NO_OF_HW_BP])>> {
         if !self.is_enabled() {
+            let writeback = if self.has_dirty_regs(id) {
+                let mut guard = self.inner.lock();
+                if (guard.dirty_regs_mask & (1 << id)) != 0 {
+                    guard.dirty_regs_mask &= !(1 << id);
+                    self.dirty_regs_fast
+                        .store(guard.dirty_regs_mask, Ordering::Release);
+                    Some(guard.snapshots[id].clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(snap) = writeback {
+                ops.write_state(&snap.regs, &snap.fpu)?;
+            }
             ops.apply_debug(false, false, &[None; MAX_NO_OF_HW_BP])?;
             return Ok(None);
         }
@@ -440,6 +465,8 @@ impl SmpDebugSession {
             }
             let wb = if (guard.dirty_regs_mask & (1 << id)) != 0 {
                 guard.dirty_regs_mask &= !(1 << id);
+                self.dirty_regs_fast
+                    .store(guard.dirty_regs_mask, Ordering::Release);
                 Some(guard.snapshots[id].clone())
             } else {
                 None
@@ -650,6 +677,8 @@ impl SmpDebugSession {
                         guard.snapshots[idx].regs = r;
                         guard.snapshots[idx].fpu = f;
                         guard.dirty_regs_mask |= 1 << idx;
+                        self.dirty_regs_fast
+                            .store(guard.dirty_regs_mask, Ordering::Release);
                         DebugResponse::WriteRegisters
                     } else {
                         DebugResponse::ErrorOccurred
@@ -706,8 +735,10 @@ impl SmpDebugSession {
                         let root_pt = Self::effective_root_pt(guard, 0, mem);
                         match Self::read_gva_bytes(root_pt, gva, SW_BP_SIZE, mem) {
                             Ok(orig) => {
-                                let saved: [u8; SW_BP_SIZE] = orig.try_into().unwrap();
-                                if Self::write_gva_bytes(root_pt, gva, &SW_BP, mem, true).is_ok() {
+                                if let Ok(saved) = orig.try_into()
+                                    && Self::write_gva_bytes(root_pt, gva, &SW_BP, mem, true)
+                                        .is_ok()
+                                {
                                     guard.sw_breakpoints.insert(gva, saved);
                                     DebugResponse::AddSwBreakpoint(true)
                                 } else {
@@ -874,5 +905,132 @@ impl SmpDebugSession {
                 .ok_or(DebugMemoryAccessError::TranslateGuestAddress(gva))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use crate::mem::shared_mem::ExclusiveSharedMemory;
+
+    struct DummyOps {
+        regs: CommonRegisters,
+        fpu: CommonFpu,
+        write_count: usize,
+        last_apply: Option<(bool, bool, [Option<u64>; MAX_NO_OF_HW_BP])>,
+    }
+
+    impl SmpDebugVcpuOps for DummyOps {
+        fn read_state(&mut self) -> Result<(CommonRegisters, CommonFpu, u64)> {
+            Ok((self.regs, self.fpu, 0x1000))
+        }
+
+        fn write_state(&mut self, regs: &CommonRegisters, fpu: &CommonFpu) -> Result<()> {
+            self.regs = *regs;
+            self.fpu = *fpu;
+            self.write_count += 1;
+            Ok(())
+        }
+
+        fn apply_debug(
+            &mut self,
+            enabled: bool,
+            single_step: bool,
+            hw_breakpoints: &[Option<u64>; MAX_NO_OF_HW_BP],
+        ) -> Result<()> {
+            self.last_apply = Some((enabled, single_step, *hw_breakpoints));
+            Ok(())
+        }
+    }
+
+    struct DummyMem;
+
+    impl SmpDebugMemOps for DummyMem {
+        fn code_section_offset(&self) -> u64 {
+            0
+        }
+
+        fn default_root_pt(&self) -> u64 {
+            0x1000
+        }
+
+        fn resolve_gpa(
+            &self,
+            _gpa: u64,
+            _len: usize,
+            _allow_code_bp: bool,
+        ) -> Option<(Range<usize>, bool)> {
+            None
+        }
+    }
+
+    struct DummyKicks;
+
+    impl EpochKicker for DummyKicks {
+        fn send_kick(&self, _mask: u8) -> Result<()> {
+            Ok(())
+        }
+
+        fn tombstone_kicks(&self) {}
+    }
+
+    #[test]
+    fn detach_flushes_pending_dirty_regs_and_scrubs_debug_state() {
+        let port = std::net::TcpListener::bind("localhost:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let session = SmpDebugSession::bind(port, 2, 0x1000).unwrap();
+        let mut edited = CommonRegisters::default();
+        #[cfg(target_arch = "x86_64")]
+        {
+            edited.r13 = 0xdead_beef_cafe_002a;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            edited.x[19] = 0xdead_beef_cafe_002a;
+        }
+        session.record_ap_initialized(
+            1,
+            VcpuDebugSnapshot {
+                regs: CommonRegisters::default(),
+                fpu: CommonFpu::default(),
+                root_pt: 0x1000,
+            },
+        );
+        {
+            let mut guard = session.inner.lock();
+            guard.snapshots[1].regs = edited;
+            guard.dirty_regs_mask |= 1 << 1;
+            session
+                .dirty_regs_fast
+                .store(guard.dirty_regs_mask, Ordering::Release);
+            guard.enabled = false;
+            guard.gdb_conn = None;
+            session.enabled_fast.store(false, Ordering::Release);
+        }
+        assert!(session.has_dirty_regs(1));
+        assert!(!session.has_dirty_regs(0));
+
+        let scratch = ExclusiveSharedMemory::new(0x10_000).unwrap().build().0;
+        let epoch = Epoch::new(2, &scratch).unwrap();
+        let mut ops = DummyOps {
+            regs: CommonRegisters::default(),
+            fpu: CommonFpu::default(),
+            write_count: 0,
+            last_apply: None,
+        };
+        let res = session
+            .before_vcpu_enter(1, &mut ops, &epoch, &DummyMem, &DummyKicks)
+            .unwrap();
+        assert!(res.is_none());
+        assert!(!session.has_dirty_regs(1));
+        assert_eq!(ops.write_count, 1);
+        assert_eq!(ops.regs, edited);
+        assert_eq!(
+            ops.last_apply,
+            Some((false, false, [None; MAX_NO_OF_HW_BP]))
+        );
     }
 }

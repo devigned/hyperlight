@@ -5,14 +5,15 @@
 
 use std::ops::Range;
 
-use hyperlight_common::layout::{XAPIC_BASE_GPA, scratch_base_gva};
-use hyperlight_common::vmem::{self, BasicMapping, Mapping, MappingKind, MmioMapping, PAGE_SIZE};
+use hyperlight_common::vmem::{BasicMapping, PAGE_SIZE};
 use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, KVM_MEM_READONLY, kvm_userspace_memory_region};
 
 use super::Partition;
-use crate::mem::elf::ElfInfo;
+use crate::hypervisor::virtual_machine::x86_64::smp_common::{
+    check_sealed_initrd_lengths, contains_x86_smp_va, initialize_x86_smp_scratch,
+    parse_and_stage_x86_smp_elf, validate_x86_ap_start,
+};
 use crate::mem::layout::SandboxMemoryLayout;
-use crate::mem::mgr::GuestPageTableBuffer;
 use crate::mem::shared_mem::{
     ExclusiveSharedMemory, GuestSharedMemory, PrivateFileView, ReadonlySharedMemory, SharedMemory,
 };
@@ -67,22 +68,7 @@ const _: () = {
 
 impl SealedKvmSmpInitrd {
     fn check_lengths(orig_len: usize) -> Result<usize> {
-        use crate::mem::layout::KVM_SMP_HIGH_INITRD_LIMIT;
-
-        if orig_len == 0 {
-            return Err(new_error!("SMP initrd must not be empty"));
-        }
-        orig_len
-            .checked_next_multiple_of(PAGE_SIZE)
-            .filter(|&padded| {
-                padded.is_multiple_of(page_size::get())
-                    && padded as u64 <= KVM_SMP_HIGH_INITRD_LIMIT
-            })
-            .ok_or_else(|| {
-                new_error!(
-                    "SMP initrd of {orig_len:#x} bytes exceeds {KVM_SMP_HIGH_INITRD_LIMIT:#x}"
-                )
-            })
+        check_sealed_initrd_lengths(orig_len)
     }
 
     /// Seal `bytes` once into an immutable page-padded `memfd` and cache its SHA-256 digest.
@@ -239,211 +225,54 @@ impl Image {
         mode: Privatization,
         cpl0_syscalls: bool,
     ) -> Result<Self> {
-        use goblin::elf::header::{
-            EI_CLASS, EI_DATA, ELFCLASS64, ELFDATA2LSB, EM_X86_64, ET_DYN, ET_EXEC,
-        };
-        let header = goblin::elf64::header::Header::parse(&bytes)?;
-        if header.e_ident[EI_CLASS] != ELFCLASS64
-            || header.e_ident[EI_DATA] != ELFDATA2LSB
-            || header.e_machine != EM_X86_64
-            || !matches!(header.e_type, ET_DYN | ET_EXEC)
-        {
-            return Err(new_error!(
-                "SMP boot requires a little-endian x86-64 ELF executable"
-            ));
-        }
-        let elf_sha256 = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
-        let elf = ElfInfo::new(bytes)?;
-        let count = config.get_num_vcpus();
-        if !(2..=8).contains(&count) {
-            return Err(new_error!(
-                "SMP execution requires 2 to 8 vCPUs, got {count}"
-            ));
-        }
-        let Some(max) = elf.guest_features().and_then(|f| f.smp_max_vcpus()) else {
-            return Err(crate::HyperlightError::GuestNotSmpCapable { requested: count });
-        };
-        if count > max {
-            return Err(crate::HyperlightError::InvalidVcpuCount {
-                requested: count,
-                max,
-            });
-        }
-        if elf
-            .guest_bin_version()
-            .is_some_and(|v| v != env!("CARGO_PKG_VERSION"))
-        {
-            return Err(new_error!("incompatible SMP ELF version"));
-        }
-        let segments = elf.smp_segments()?;
-        let len = elf
-            .get_va_size()
-            .checked_next_multiple_of(PAGE_SIZE)
-            .ok_or_else(|| new_error!("SMP image length overflows"))?;
-        let mut layout = SandboxMemoryLayout::new(config, len)?;
-        let gpa = layout.get_guest_code_gpa() as u64;
-        let base = if elf.is_pie() { gpa } else { elf.get_base_va() };
-        if base == 0
-            || base.checked_add(len as u64).is_none_or(|end| {
-                end > (1 << 47)
-                    || end > scratch_base_gva(layout.get_scratch_size())
-                    || (base < XAPIC_BASE_GPA + PAGE_SIZE as u64 && end > XAPIC_BASE_GPA)
-            })
-            || gpa
-                .checked_add(len as u64)
-                .is_none_or(|end| end > XAPIC_BASE_GPA)
-        {
-            return Err(new_error!("SMP ELF overlaps a reserved address range"));
-        }
-        layout.set_code_gva(base)?;
-        let entry_offset = elf
-            .entrypoint_va()
-            .checked_sub(elf.get_base_va())
-            .and_then(|offset| usize::try_from(offset).ok())
-            .filter(|offset| {
-                segments
-                    .iter()
-                    .any(|(range, perms)| perms.executable && range.contains(offset))
-            })
-            .ok_or_else(|| new_error!("SMP ELF entry is outside executable pages"))?;
-        let entry = base + entry_offset as u64;
-        let cpl0_syscall_entry = cpl0_syscalls
-            .then(|| elf.smp_cpl0_syscall_entry(base))
-            .transpose()?;
-        let guest_features = elf.guest_features().map_or(0, |f| f.features);
-        let stopped_move_capable = elf.guest_features().is_some_and(|f| f.smp_stopped_move());
-
-        let mut staged = ExclusiveSharedMemory::new(len)?;
-        elf.load_at(base, staged.as_mut_slice())?;
+        let parsed = parse_and_stage_x86_smp_elf(bytes, config, cpl0_syscalls)?;
         #[cfg(gdb)]
         let debug_private_all = matches!(mode, Privatization::DebugPrivate);
         let sealed = match mode {
             Privatization::Eager => None,
             #[cfg(gdb)]
             Privatization::DebugPrivate => None,
-            Privatization::HostCow => match ReadonlySharedMemory::sealed(staged.as_slice()) {
-                Ok(sealed) => Some(sealed),
-                Err(e) => {
-                    log::warn!("SMP host copy-on-write unavailable, copying eagerly: {e}");
-                    None
+            Privatization::HostCow => {
+                match ReadonlySharedMemory::sealed(parsed.staged.as_slice()) {
+                    Ok(sealed) => Some(sealed),
+                    Err(e) => {
+                        log::warn!("SMP host copy-on-write unavailable, copying eagerly: {e}");
+                        None
+                    }
                 }
-            },
+            }
         };
         let (template, baseline) = match sealed {
             Some((template, file)) => (template, Some(file)),
-            None => (staged.freeze(len)?, None),
+            None => (parsed.staged.freeze(parsed.staged_len)?, None),
         };
-        let tables = Self::build_tables(&layout, &segments, base)?;
         Ok(Self {
-            elf_sha256,
-            guest_features,
-            stopped_move_capable,
+            elf_sha256: parsed.elf_sha256,
+            guest_features: parsed.guest_features,
+            stopped_move_capable: parsed.stopped_move_capable,
             template,
             baseline,
             #[cfg(gdb)]
             debug_private_all,
-            segments,
-            base,
-            entry,
-            cpl0_syscall_entry,
-            layout,
-            tables,
+            segments: parsed.segments,
+            base: parsed.base,
+            entry: parsed.entry,
+            cpl0_syscall_entry: parsed.cpl0_syscall_entry,
+            layout: parsed.layout,
+            tables: parsed.tables,
         })
-    }
-
-    fn build_tables(
-        layout: &SandboxMemoryLayout,
-        segments: &[(Range<usize>, BasicMapping)],
-        base: u64,
-    ) -> Result<Box<[u8]>> {
-        let gpa = layout.get_guest_code_gpa() as u64;
-        let pt = GuestPageTableBuffer::new(layout.get_pt_base_gpa() as usize);
-        for (r, perms) in segments {
-            let mapping = Mapping {
-                phys_base: gpa + r.start as u64,
-                virt_base: base + r.start as u64,
-                len: r.len() as u64,
-                kind: MappingKind::Basic(*perms),
-            };
-            // SAFETY: The fresh table buffer owns its pages. ELF ranges are aligned and disjoint.
-            unsafe { vmem::map(&pt, mapping) };
-        }
-        crate::sandbox::snapshot::map_specials(&pt, layout.get_scratch_size());
-        // SAFETY: The checked image and scratch ranges exclude the aligned APIC page.
-        unsafe {
-            vmem::map(
-                &pt,
-                Mapping {
-                    phys_base: XAPIC_BASE_GPA,
-                    virt_base: XAPIC_BASE_GPA,
-                    len: PAGE_SIZE as u64,
-                    kind: MappingKind::Mmio(MmioMapping { writable: true }),
-                },
-            );
-        }
-        let tables = pt.into_bytes();
-        layout.ensure_page_tables_fit(tables.len())?;
-        Ok(tables)
     }
 
     pub(super) fn initialize_scratch(&self, scratch: &mut ExclusiveSharedMemory) -> Result<()> {
-        if scratch.mem_size() != self.layout.get_scratch_size() {
-            return Err(new_error!("SMP image scratch size mismatch"));
-        }
-        use hyperlight_common::layout::*;
-        let size = scratch.mem_size();
-        let arena = self.layout.get_transport_arena();
-        for (offset, value) in [
-            (SCRATCH_TOP_NUM_VCPUS_OFFSET, arena.num_vcpus() as u64),
-            (SCRATCH_TOP_SIZE_OFFSET, size as u64),
-            (SCRATCH_TOP_TRANSPORT_ARENA_GPA_OFFSET, arena.base_addr()),
-            (
-                SCRATCH_TOP_G2H_QUEUE_SIZE_OFFSET,
-                self.layout.get_g2h_queue_size() as u64,
-            ),
-            (
-                SCRATCH_TOP_H2G_QUEUE_SIZE_OFFSET,
-                self.layout.get_h2g_queue_size() as u64,
-            ),
-            (
-                SCRATCH_TOP_G2H_POOL_PAGES_OFFSET,
-                self.layout.get_g2h_pool_pages() as u64,
-            ),
-            (
-                SCRATCH_TOP_H2G_POOL_PAGES_OFFSET,
-                self.layout.get_h2g_pool_pages() as u64,
-            ),
-            (
-                SCRATCH_TOP_G2H_BUFFER_SIZE_OFFSET,
-                self.layout.get_g2h_buffer_size() as u64,
-            ),
-            (
-                SCRATCH_TOP_H2G_BUFFER_SIZE_OFFSET,
-                self.layout.get_h2g_buffer_size() as u64,
-            ),
-            (
-                SCRATCH_TOP_ALLOCATOR_OFFSET,
-                self.layout.get_pt_base_gpa() + self.tables.len() as u64,
-            ),
-            (
-                SCRATCH_TOP_SNAPSHOT_PT_GPA_BASE_OFFSET,
-                self.layout.get_pt_base_gpa(),
-            ),
-        ] {
-            scratch.copy_from_slice(&value.to_le_bytes(), size - offset as usize)?;
-        }
-        Ok(scratch.copy_from_slice(&self.tables, self.layout.get_pt_base_scratch_offset())?)
+        initialize_x86_smp_scratch(&self.layout, &self.tables, scratch)
+    }
+
+    pub(super) fn segments(&self) -> &[(Range<usize>, BasicMapping)] {
+        &self.segments
     }
 
     pub(super) fn contains(&self, va: u64, writable: bool, executable: bool) -> bool {
-        let Some(offset) = va.checked_sub(self.base) else {
-            return false;
-        };
-        self.segments.iter().any(|(r, p)| {
-            r.contains(&(offset as usize))
-                && (!writable || p.writable)
-                && (!executable || p.executable)
-        })
+        contains_x86_smp_va(self.base, &self.segments, va, writable, executable)
     }
 
     /// Decode an immutable 32-bit scalar `OUT` (`0xEF` or `0xE7 ib`) at flat `rip`,
@@ -489,33 +318,17 @@ impl Image {
         id: u8,
         block: [u64; 8],
     ) -> Result<(kvm_bindings::kvm_regs, u64, u64)> {
-        let [entry, resume, stack, gs, arg, ..] = block;
-        if id == 0
-            || usize::from(id) >= self.layout.get_transport_arena().num_vcpus()
-            || entry == 0
-            || resume == 0
-            || stack == 0
-            || stack >= (1 << 47)
-            || !stack.is_multiple_of(16)
-            || !self.contains(entry, false, true)
-            || !self.contains(resume, false, true)
-            || !self.contains(stack - 1, true, false)
-            || (gs != 0 && !self.contains(gs, true, false))
-            || (arg != 0 && !self.contains(arg, false, false))
-        {
-            return Err(new_error!("invalid SMP ELF start block for vCPU {id}"));
-        }
+        let start = validate_x86_ap_start(
+            self.base,
+            &self.segments,
+            self.layout.get_transport_arena().num_vcpus(),
+            id,
+            block,
+        )?;
         Ok((
-            kvm_bindings::kvm_regs {
-                rip: entry,
-                rsp: stack,
-                rdi: id.into(),
-                rsi: arg,
-                rflags: 2,
-                ..Default::default()
-            },
-            gs,
-            resume,
+            (&start.initial_common_regs(id)).into(),
+            start.gs,
+            start.resume,
         ))
     }
 

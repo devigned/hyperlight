@@ -338,7 +338,12 @@ impl Image {
         }
         let gpa = layout.get_guest_code_gpa() as u64;
         let base = if elf.is_pie() { gpa } else { elf.get_base_va() };
-        let io_page_gva = const { io_page().unwrap().1 };
+        let io_page_gva = const {
+            match io_page() {
+                Some((_, gva)) => gva,
+                None => 0,
+            }
+        };
         let overlaps =
             |a_start: u64, a_end: u64, b_start: u64, b_end: u64| a_start < b_end && b_start < a_end;
         if base == 0

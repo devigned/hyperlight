@@ -39,7 +39,7 @@ mod sync {
             Self(parking_lot::Condvar::new())
         }
 
-        #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+        #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
         pub(super) fn notify_one(&self) {
             self.0.notify_one();
         }
@@ -73,10 +73,10 @@ mod sync {
         }
     }
 
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(super) type JoinHandle<T> = std::thread::JoinHandle<T>;
 
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(super) fn spawn_worker(
         name: &str,
         f: impl FnOnce() + Send + 'static,
@@ -208,7 +208,7 @@ pub(crate) struct StoppedCpu {
     pub(crate) used_completion_permit: bool,
 }
 
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+#[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
 pub(crate) enum IpiPrep {
     Coalesced(Option<Worker<'static, ()>>),
     Send { pre_gen: Option<u64> },
@@ -323,7 +323,10 @@ impl Epoch {
     }
 
     /// The permit owns the worker's lease until the final exit handler returns.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, all(smp_backend, target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
     pub(crate) fn admit<L>(&self, id: usize, lease: L) -> Result<Worker<'_, L>> {
         let mut state = self.state.lock();
         if state.closed
@@ -346,7 +349,7 @@ impl Epoch {
     }
 
     /// Admit an owned `'static` worker handle backed by an `Arc<Epoch>`.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn admit_arc<L>(
         self: &std::sync::Arc<Self>,
         id: usize,
@@ -374,7 +377,7 @@ impl Epoch {
 
     /// Register an online untimed-parked AP (`wakes == 0`) as dormant at epoch start
     /// without waking its resident OS thread unless `wake_or_activate(id)` occurs.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn register_dormant(&self, id: usize) -> Result<()> {
         let mut state = self.state.lock();
         if state.closed
@@ -398,7 +401,7 @@ impl Epoch {
     /// kernel LAPIC `IRR` with zero intervening `KVM_RUN` entries. Otherwise records
     /// `run_gen[id]` prior to `KVM_SIGNAL_MSI` so [`Self::wake_or_activate`] never
     /// latches `latched_irr` across a concurrent `InRun` cycle.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn prepare_ipi(
         self: &std::sync::Arc<Self>,
         id: usize,
@@ -445,7 +448,7 @@ impl Epoch {
     /// atomically promoting a dormant AP into `Admitted` if the epoch is still open.
     /// Sets `latched_irr[id][vector]` if and only if `pre_gen == Some(state.run_gen[id])`
     /// and `workers[id]` is neither `InRun` nor `Completing`.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn wake_or_activate(
         self: &std::sync::Arc<Self>,
         id: usize,
@@ -487,7 +490,7 @@ impl Epoch {
 
     /// Sleep until `due` when the per-target IPI burst budget is exhausted,
     /// waking early if the epoch is killed, cancelled, aborted, or tombstoned.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn pace_until(&self, due: Instant) -> Result<()> {
         if Instant::now() >= due {
             return Ok(());
@@ -508,7 +511,7 @@ impl Epoch {
     }
 
     /// Arm a per-worker abort guard that wakes all barrier waiters if dropped early.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn arm_abort_guard(&self) -> AbortGuard<'_> {
         AbortGuard {
             epoch: self,
@@ -517,7 +520,7 @@ impl Epoch {
     }
 
     /// Mark this epoch aborted, clearing `finishing` and waking all waiters.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn abort(&self) {
         let mut state = self.state.lock();
         if !state.finished_frozen {
@@ -543,7 +546,7 @@ impl Epoch {
         self.state.lock().tombstoned
     }
 
-    #[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(smp_backend), allow(dead_code))]
     pub(crate) fn is_closed(&self) -> bool {
         self.state.lock().closed
     }
@@ -578,7 +581,7 @@ impl Epoch {
         Ok(state.running())
     }
 
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn kill_active(&self) -> bool {
         let mut state = self.state.lock();
         if state.tombstoned
@@ -595,7 +598,7 @@ impl Epoch {
         true
     }
 
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn killed(&self) -> bool {
         self.state.lock().killed
     }
@@ -649,7 +652,7 @@ impl Epoch {
     /// Transition `Active -> Finishing` (`closed = true, finishing = true`),
     /// preventing normal re-entry while keeping `finishing == true` until
     /// `AllEffectsSettled` so admitted exit effects can settle.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn finish_runs(
         &self,
         deadline: Instant,
@@ -706,7 +709,7 @@ impl Epoch {
     /// `Active` or `Finishing`. Peers continue executing in `InRun`, while
     /// `AllEffectsSettled`, `verify_all_stopped`, `drain`, and `wait_idle` wait
     /// until the returned [`CopyPermit`] drops.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn enter_window_copy(&self) -> Result<CopyPermit<'_>> {
         let mut state = self.state.lock();
         if state.tombstoned || state.killed || state.aborted || (state.closed && !state.finishing) {
@@ -786,7 +789,10 @@ impl Epoch {
     /// Verify `AllStopped -> Frozen`: every admitted vCPU produced a `Stopped`
     /// receipt, all workers joined, zero copies remain, and no kill/abort occurred.
     /// Returns the preserved `wakes` bitmask independently of LAPIC `IRR`.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, all(smp_backend, target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
     pub(crate) fn verify_all_stopped(&self) -> Result<u8> {
         let mut state = self.state.lock();
         if state.killed {
@@ -855,7 +861,7 @@ pub(crate) struct AbortGuard<'a> {
 }
 
 impl AbortGuard<'_> {
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn disarm(mut self) {
         self.armed = false;
     }
@@ -894,9 +900,12 @@ impl Drop for CopyPermit<'_> {
 }
 
 enum EpochRef<'a> {
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, all(smp_backend, target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
     Borrowed(&'a Epoch),
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     Shared(std::sync::Arc<Epoch>),
 }
 
@@ -964,7 +973,7 @@ impl Drop for Completing<'_> {
 
 impl<'a, L> Worker<'a, L> {
     /// Replace the worker's lease payload without releasing its `Epoch` admission.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn with_lease<L2>(self, lease: L2) -> Worker<'a, L2> {
         let Self {
             lease: old_lease,
@@ -1051,7 +1060,7 @@ impl<'a, L> Worker<'a, L> {
 
     /// Transition `Finishing -> EffectsSettled(cpu)` and block until the
     /// partition-wide `AllEffectsSettled` fence holds across all admitted vCPUs.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn settle_effects(
         self,
         mut fence_non_kill: impl FnMut(),
@@ -1141,7 +1150,7 @@ impl<'a, L> SettledWorker<'a, L> {
     }
 
     /// Record `Stopped(cpu)` after optional completion retirement and release the worker lease.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn mark_stopped(self) -> Result<StoppedCpu> {
         let Self {
             worker,
@@ -1185,7 +1194,7 @@ impl Drop for Admission<'_> {
 }
 
 /// Terminal outcome produced by a resident AP worker thread for one epoch.
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+#[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
 pub(crate) enum ApRunOutcome<T> {
     Completed(Result<T>),
     #[cfg(not(loom))]
@@ -1214,7 +1223,10 @@ struct ApWorkerEntry<S, C, T> {
 }
 
 enum ApRunner<S, C, T, L> {
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, all(smp_backend, target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
     Stateless(fn(u8, &mut S, C, Worker<'static, ()>) -> Result<T>),
     #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
     Local(fn(u8, &mut L, &mut S, C, Worker<'static, ()>) -> Result<T>),
@@ -1226,14 +1238,7 @@ struct ApPoolInner<S, C, T, L = ()> {
 }
 
 /// Cloneable epoch-scoped handle for activating dormant or offline APs in [`ApPool`].
-#[cfg_attr(
-    not(any(
-        test,
-        all(kvm, target_arch = "x86_64"),
-        all(hvf, target_arch = "aarch64")
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
 pub(crate) struct ApPoolHandle<S, C, T, L = ()> {
     inner: std::sync::Arc<ApPoolInner<S, C, T, L>>,
 }
@@ -1248,14 +1253,7 @@ impl<S, C, T, L> Clone for ApPoolHandle<S, C, T, L> {
 
 /// Persistent resident OS worker pool for APs `1..count`, parked on a `Condvar`
 /// between epochs and joined deterministically on `Drop`.
-#[cfg_attr(
-    not(any(
-        test,
-        all(kvm, target_arch = "x86_64"),
-        all(hvf, target_arch = "aarch64")
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
 pub(crate) struct ApPool<S, C, T, L = ()>
 where
     S: Send + 'static,
@@ -1342,10 +1340,16 @@ where
             staged: Some((slot, ctx)),
         };
         let worker = {
-            let (slot_ref, ctx_ref) = guard.staged.as_mut().unwrap();
+            let (slot_ref, ctx_ref) = guard
+                .staged
+                .as_mut()
+                .ok_or_else(|| new_error!("missing staged AP slot"))?;
             init(slot_ref, ctx_ref)?
         };
-        let (slot, ctx) = guard.staged.take().unwrap();
+        let (slot, ctx) = guard
+            .staged
+            .take()
+            .ok_or_else(|| new_error!("missing staged AP slot"))?;
         let mut state = entry.state.lock();
         if matches!(*state, ApWorkerState::Shutdown) {
             return Err(new_error!("AP worker pool shut down"));
@@ -1356,7 +1360,10 @@ where
     }
 }
 
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(smp_backend, target_arch = "x86_64"))),
+    allow(dead_code)
+)]
 impl<S, C, T> ApPoolHandle<S, C, T, ()>
 where
     S: Send + 'static,
@@ -1415,7 +1422,10 @@ where
     }
 }
 
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(smp_backend, target_arch = "x86_64"))),
+    allow(dead_code)
+)]
 impl<S, C, T> ApPool<S, C, T, ()>
 where
     S: Send + 'static,
@@ -1540,14 +1550,7 @@ where
     }
 }
 
-#[cfg_attr(
-    not(any(
-        test,
-        all(kvm, target_arch = "x86_64"),
-        all(hvf, target_arch = "aarch64")
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
 impl<S, C, T, L> ApPool<S, C, T, L>
 where
     S: Send + 'static,
@@ -1671,7 +1674,11 @@ fn ap_worker_loop<S, C, T, L>(
             loop {
                 match &mut *state {
                     ApWorkerState::Shutdown => return,
-                    ApWorkerState::Running(job @ Some(_)) => break job.take().unwrap(),
+                    ApWorkerState::Running(job_slot) if job_slot.is_some() => {
+                        if let Some(job) = job_slot.take() {
+                            break job;
+                        }
+                    }
                     _ => entry.cv.wait(&mut state),
                 }
             }
@@ -1709,7 +1716,7 @@ fn ap_worker_loop<S, C, T, L>(
 }
 
 /// Backend vCPU kick channel bound to one SMP partition incarnation.
-#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(smp_backend), allow(dead_code))]
 pub(crate) trait EpochKicker: Send + Sync {
     fn send_kick(&self, mask: u8) -> Result<()>;
     fn tombstone_kicks(&self);
@@ -1725,14 +1732,17 @@ enum InterruptSlot {
     Preparing {
         op_id: u64,
     },
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     Staging {
         op_id: u64,
         source_epoch: std::sync::Weak<Epoch>,
         source_kicks: std::sync::Weak<dyn EpochKicker>,
     },
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     Replacing {
         op_id: u64,
     },
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     DestinationBarrier {
         op_id: u64,
         dest_epoch: std::sync::Weak<Epoch>,
@@ -1768,17 +1778,13 @@ impl std::fmt::Debug for InterruptSlot {
 }
 
 /// Persistent caller-facing interrupt handle across calls and 1-to-1 live moves.
-#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(smp_backend), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct SmpInterrupt {
     state: crate::hypervisor::InterruptHandleStateMachine,
     next_op: AtomicU64,
     slot: Mutex<InterruptSlot>,
-    #[cfg(all(
-        gdb,
-        not(loom),
-        any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))
-    ))]
+    #[cfg(all(gdb, not(loom), smp_backend))]
     debug_session: Mutex<Option<std::sync::Weak<crate::hypervisor::gdb::smp::SmpDebugSession>>>,
 }
 
@@ -1808,27 +1814,19 @@ fn slot_op_id(slot: &InterruptSlot) -> Option<u64> {
     }
 }
 
-#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(smp_backend), allow(dead_code))]
 impl SmpInterrupt {
     pub(crate) fn new() -> Self {
         Self {
             state: crate::hypervisor::InterruptHandleStateMachine::new(),
             next_op: AtomicU64::new(1),
             slot: Mutex::new(InterruptSlot::Idle),
-            #[cfg(all(
-                gdb,
-                not(loom),
-                any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))
-            ))]
+            #[cfg(all(gdb, not(loom), smp_backend))]
             debug_session: Mutex::new(None),
         }
     }
 
-    #[cfg(all(
-        gdb,
-        not(loom),
-        any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))
-    ))]
+    #[cfg(all(gdb, not(loom), smp_backend))]
     pub(crate) fn set_debug_session(
         &self,
         session: std::sync::Weak<crate::hypervisor::gdb::smp::SmpDebugSession>,
@@ -1880,6 +1878,7 @@ impl SmpInterrupt {
 
     /// Execute a pause, resume, or live-move operation, invoking `quarantine_on_cancel`
     /// whenever an accepted `kill()` aborts the operation.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     pub(crate) fn move_operation<S, T>(
         &self,
         owner: &mut S,
@@ -1897,6 +1896,7 @@ impl SmpInterrupt {
     }
 
     /// Transition `Preparing(op_id) -> Staging(op_id, source_weak)`.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     pub(crate) fn begin_staging(
         &self,
         op_id: u64,
@@ -1922,6 +1922,7 @@ impl SmpInterrupt {
 
     /// Transition `Staging(op_id) -> Replacing(op_id)` and tombstone only the
     /// retired source `(Epoch, Kicks)` incarnation.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     pub(crate) fn commit_replacing(
         &self,
         op_id: u64,
@@ -1953,6 +1954,7 @@ impl SmpInterrupt {
     }
 
     /// Optionally enter `DestinationBarrier(op_id)` before releasing caller input.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     pub(crate) fn enter_destination_barrier(
         &self,
         op_id: u64,
@@ -1978,6 +1980,7 @@ impl SmpInterrupt {
 
     /// Verify no latched `kill()` arrived across `Preparing`/`Staging`/`Replacing`/`DestinationBarrier`.
     /// Must be checked strictly before `write_bsp_call` or returning `DestinationOnly` to `Idle`.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     pub(crate) fn check_not_cancelled(&self, op_id: u64) -> Result<()> {
         let slot = self.slot.lock();
         match *slot {
@@ -2081,11 +2084,7 @@ impl crate::hypervisor::InterruptHandleInternal for SmpInterrupt {
         let Some((epoch, kicks)) = active_target else {
             return true;
         };
-        #[cfg(all(
-            gdb,
-            not(loom),
-            any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))
-        ))]
+        #[cfg(all(gdb, not(loom), smp_backend))]
         if let Some(dbg) = self.debug_session.lock().as_ref().and_then(|w| w.upgrade()) {
             dbg.release_all_for_epoch_end();
         }
@@ -2113,28 +2112,19 @@ pub(crate) const IPI_BURST_CAPACITY: u64 = 256;
 const IPI_BURST_TOLERANCE: Duration = Duration::from_micros(2 * (IPI_BURST_CAPACITY - 1));
 
 /// Per-target GCRA token bucket (`256`-IPI burst at `0 ns` delay, `500,000 IPIs/s` sustained).
-#[cfg_attr(
-    not(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(smp_backend), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct IpiPacer {
     tat: Option<Instant>,
 }
 
 impl IpiPacer {
-    #[cfg_attr(
-        not(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(smp_backend), allow(dead_code))]
     pub(crate) fn reset(&mut self) {
         self.tat = None;
     }
 
-    #[cfg_attr(
-        not(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64"))),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(smp_backend), allow(dead_code))]
     pub(crate) fn acquire(&mut self, now: Instant, deadline: Instant) -> Result<Option<Instant>> {
         let base = self.tat.map_or(now, |tat| tat.max(now));
         let due = base.checked_sub(IPI_BURST_TOLERANCE).unwrap_or(now);
@@ -2149,6 +2139,7 @@ impl IpiPacer {
     }
 }
 
+#[cfg(all(hvf, target_arch = "aarch64"))]
 struct ArmedEpoch {
     seq: u64,
     deadline: Instant,
@@ -2157,6 +2148,7 @@ struct ArmedEpoch {
     kicks: std::sync::Weak<dyn EpochKicker>,
 }
 
+#[cfg(all(hvf, target_arch = "aarch64"))]
 struct WatchdogState {
     next_seq: u64,
     armed: Option<ArmedEpoch>,
@@ -2164,26 +2156,28 @@ struct WatchdogState {
     shutdown: bool,
 }
 
+#[cfg(all(hvf, target_arch = "aarch64"))]
 struct WatchdogShared {
     state: parking_lot::Mutex<WatchdogState>,
     cv: parking_lot::Condvar,
 }
 
 /// Persistent deadline watchdog thread shared across all epochs of an SMP machine.
-#[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+#[cfg(all(hvf, target_arch = "aarch64"))]
 pub(crate) struct DeadlineWatchdog {
     shared: std::sync::Arc<WatchdogShared>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(all(hvf, target_arch = "aarch64"))]
 pub(crate) struct WatchdogArmGuard {
     shared: std::sync::Arc<WatchdogShared>,
     seq: u64,
     disarmed: bool,
 }
 
+#[cfg(all(hvf, target_arch = "aarch64"))]
 impl WatchdogArmGuard {
-    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
     pub(crate) fn disarm(&mut self) -> bool {
         if self.disarmed {
             return false;
@@ -2197,13 +2191,14 @@ impl WatchdogArmGuard {
     }
 }
 
+#[cfg(all(hvf, target_arch = "aarch64"))]
 impl Drop for WatchdogArmGuard {
     fn drop(&mut self) {
         let _ = self.disarm();
     }
 }
 
-#[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+#[cfg(all(hvf, target_arch = "aarch64"))]
 impl DeadlineWatchdog {
     pub(crate) fn new() -> Self {
         Self {
@@ -2261,6 +2256,7 @@ impl DeadlineWatchdog {
     }
 }
 
+#[cfg(all(hvf, target_arch = "aarch64"))]
 impl Drop for DeadlineWatchdog {
     fn drop(&mut self) {
         {
@@ -2275,6 +2271,7 @@ impl Drop for DeadlineWatchdog {
     }
 }
 
+#[cfg(all(hvf, target_arch = "aarch64"))]
 fn watchdog_loop(shared: std::sync::Arc<WatchdogShared>) {
     let mut state = shared.state.lock();
     loop {

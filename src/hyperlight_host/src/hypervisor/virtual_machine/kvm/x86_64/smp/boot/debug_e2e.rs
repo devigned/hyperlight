@@ -603,12 +603,14 @@ fn kvm_smp_gdb_rsp_1_vcpu_and_2_4_vcpu_all_stop_over_tcp() {
                 .unwrap();
             rsp.stream.flush().unwrap();
 
-            // Call #2 hits `Z0` at `dispatch`; detach (`D`) without `z0` so call #2 completes.
+            // Call #2 hits `Z0` at `dispatch`; leave both `Z0` and `Z1` armed across detach (`D`)
+            // so call #2 and a subsequent post-detach call #3 verify full breakpoint scrubbing.
             let call2_stop = rsp.recv_packet();
             assert!(
                 call2_stop.contains("T05") && call2_stop.contains("thread:01;"),
                 "expected call #2 SW BP hit on tid 1, got {call2_stop}"
             );
+            assert_eq!(rsp.send_cmd(&format!("Z1,{sym_on_ipi:x},1")), "OK");
             assert_eq!(rsp.send_cmd("D"), "OK");
         });
 
@@ -626,5 +628,7 @@ fn kvm_smp_gdb_rsp_1_vcpu_and_2_4_vcpu_all_stop_over_tcp() {
         let step2: u32 = sbox.call("step", 7u32).unwrap();
         assert_eq!(step2, 18);
         client_handle.join().unwrap();
+        let step3: u32 = sbox.call("step", 7u32).unwrap();
+        assert_eq!(step3, 17);
     }
 }

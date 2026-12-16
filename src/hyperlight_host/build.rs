@@ -158,6 +158,18 @@ fn main() -> Result<()> {
         unshared_snapshot_mem: { gdb },
     }
 
+    println!("cargo:rustc-check-cfg=cfg(smp_backend)");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS")?;
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH")?;
+    let has_smp_backend = match (target_os.as_str(), target_arch.as_str()) {
+        ("linux", "x86_64") => std::env::var_os("CARGO_FEATURE_KVM").is_some(),
+        ("macos", "aarch64") => std::env::var_os("CARGO_FEATURE_HVF").is_some(),
+        _ => false,
+    };
+    if has_smp_backend {
+        println!("cargo:rustc-cfg=smp_backend");
+    }
+
     #[cfg(feature = "build-metadata")]
     write_built_file()?;
 

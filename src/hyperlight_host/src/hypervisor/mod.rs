@@ -25,11 +25,7 @@ pub(crate) mod crashdump;
 
 pub(crate) mod hyperlight_vm;
 
-#[cfg(any(
-    test,
-    all(kvm, target_arch = "x86_64"),
-    all(hvf, target_arch = "aarch64")
-))]
+#[cfg(any(test, smp_backend))]
 #[cfg_attr(loom, allow(dead_code))]
 pub(crate) mod epoch;
 

@@ -569,7 +569,9 @@ fn port_value(port: u16, bytes: &[u8]) -> Result<u32> {
     if bytes.len() < 4 {
         return Err(new_error!("SMP port {port} requires at least 4 bytes"));
     }
-    Ok(u32::from_le_bytes(bytes[..4].try_into().unwrap()))
+    let mut raw = [0u8; 4];
+    raw.copy_from_slice(&bytes[..4]);
+    Ok(u32::from_le_bytes(raw))
 }
 
 #[cfg(all(gdb, not(loom)))]
@@ -663,7 +665,9 @@ impl EpochContext {
         let self_ctl = &ipi_controls[id];
 
         #[cfg(all(gdb, not(loom)))]
-        let armed_dbg = if let Some((dbg, _)) = self.debug.as_ref() {
+        let armed_dbg = if let Some((dbg, _)) = self.debug.as_ref()
+            && (dbg.is_enabled() || dbg.has_dirty_regs(id))
+        {
             dbg.before_vcpu_enter(id, cpu, &self.epoch, self, &*self.kicks)?
                 .map(
                     |(single_step, hw_breakpoints)| super::super::HvfDebugState {
@@ -1478,7 +1482,7 @@ impl Machine {
         )?;
 
         #[cfg(all(gdb, not(loom)))]
-        let debug_ctx = if let Some(dbg) = debug_session.filter(|d| d.is_enabled()) {
+        let debug_ctx = if let Some(dbg) = debug_session {
             dbg.begin_epoch(Arc::downgrade(&kicks_dyn))?;
             if let Some(bases) = partition.backing.debug_all_bases() {
                 Some((
@@ -1496,7 +1500,7 @@ impl Machine {
             None
         };
         #[cfg(all(gdb, not(loom)))]
-        let gdb_active = debug_ctx.is_some();
+        let gdb_active = debug_ctx.as_ref().is_some_and(|(d, _)| d.is_enabled());
 
         let start_blocks_for_bsp = startup.then(|| self.start_blocks.clone());
         let ctx = Arc::new(EpochContext {
@@ -1641,14 +1645,18 @@ impl Machine {
                     if is_dormant {
                         epoch.register_dormant(id)?;
                     }
-                    let slot = guard.unstaged[id].take().unwrap();
+                    let slot = guard.unstaged[id]
+                        .take()
+                        .ok_or_else(|| new_error!("missing HVF AP {id}"))?;
                     guard.pool.stage_dormant(id, slot, ctx.clone())?;
                 } else {
                     if (prior_wakes & (1 << id)) != 0 {
                         epoch.wake_or_activate(id, None)?;
                     }
                     let ap_worker = epoch.admit_arc(id, ())?;
-                    let slot = guard.unstaged[id].take().unwrap();
+                    let slot = guard.unstaged[id]
+                        .take()
+                        .ok_or_else(|| new_error!("missing HVF AP {id}"))?;
                     guard
                         .pool
                         .stage_running_eager(id, slot, ctx.clone(), ap_worker)?;
@@ -1665,7 +1673,10 @@ impl Machine {
                     Some(watchdog.arm(deadline, &epoch, Arc::downgrade(&kicks_dyn))?);
             }
 
-            let bsp_in = guard.bsp.take().unwrap();
+            let bsp_in = guard
+                .bsp
+                .take()
+                .ok_or_else(|| new_error!("missing HVF BSP"))?;
             let (bsp_out, bsp_outcome) = bsp_owner.run_epoch(
                 bsp_in,
                 ctx.clone(),

@@ -222,20 +222,7 @@ fn watchdog_loop(shared: std::sync::Arc<WatchdogShared>) {
 }
 
 fn port_value(port: u16, bytes: &[u8]) -> Result<u32> {
-    if ![
-        OutBAction::VirtqNotify as u16,
-        VmAction::Halt as u16,
-        VmAction::StartVcpu as u16,
-        VmAction::SendIpi as u16,
-        VmAction::ParkVcpu as u16,
-    ]
-    .contains(&port)
-    {
-        return Err(new_error!("unknown SMP port {port}"));
-    }
-    Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| {
-        new_error!("SMP port {port} requires a 32-bit write")
-    })?))
+    crate::hypervisor::virtual_machine::x86_64::smp_common::decode_x86_smp_port_value(port, bytes)
 }
 
 fn install_ap_resume_regs(fd: &VcpuFd, id: u8, ap: &Ap) -> Result<()> {
@@ -257,6 +244,28 @@ struct VcpuSlot {
     queue: G2hConsumer,
     ap: Option<Ap>,
     stats: super::VcpuExitStats,
+    #[cfg(all(gdb, not(loom)))]
+    debug_armed: KvmDebugArmed,
+}
+
+#[cfg(all(gdb, not(loom)))]
+#[derive(Clone, Copy, Default)]
+struct KvmDebugArmed {
+    guestdbg: bool,
+    tf: bool,
+}
+
+#[cfg(all(gdb, not(loom)))]
+impl KvmDebugArmed {
+    fn any(self) -> bool {
+        self.guestdbg || self.tf
+    }
+}
+
+#[cfg(all(gdb, not(loom)))]
+struct KvmDebugVcpu<'a> {
+    fd: &'a VcpuFd,
+    armed: &'a mut KvmDebugArmed,
 }
 
 type ApWorkerPool = ApPool<VcpuSlot, std::sync::Arc<EpochContext>, FrozenContinuation>;
@@ -316,15 +325,18 @@ impl SmpDebugMemOps for EpochContext {
 }
 
 #[cfg(all(gdb, not(loom)))]
-impl SmpDebugVcpuOps for VcpuFd {
+impl SmpDebugVcpuOps for KvmDebugVcpu<'_> {
     fn read_state(&mut self) -> Result<(CommonRegisters, CommonFpu, u64)> {
         let regs = self
+            .fd
             .get_regs()
             .map_err(|e| new_error!("read KVM vCPU regs for GDB: {e}"))?;
         let fpu = self
+            .fd
             .get_fpu()
             .map_err(|e| new_error!("read KVM vCPU FPU for GDB: {e}"))?;
         let sregs = self
+            .fd
             .get_sregs()
             .map_err(|e| new_error!("read KVM vCPU sregs for GDB: {e}"))?;
         Ok((
@@ -337,9 +349,11 @@ impl SmpDebugVcpuOps for VcpuFd {
     fn write_state(&mut self, regs: &CommonRegisters, fpu: &CommonFpu) -> Result<()> {
         let kregs: kvm_regs = regs.into();
         let kfpu: kvm_bindings::kvm_fpu = fpu.into();
-        self.set_regs(&kregs)
+        self.fd
+            .set_regs(&kregs)
             .map_err(|e| new_error!("write KVM vCPU regs for GDB: {e}"))?;
-        self.set_fpu(&kfpu)
+        self.fd
+            .set_fpu(&kfpu)
             .map_err(|e| new_error!("write KVM vCPU FPU for GDB: {e}"))
     }
 
@@ -354,6 +368,9 @@ impl SmpDebugVcpuOps for VcpuFd {
             KVM_GUESTDBG_USE_SW_BP, kvm_guest_debug,
         };
 
+        if !enabled && !self.armed.any() {
+            return Ok(());
+        }
         let mut dbg = kvm_guest_debug::default();
         if enabled {
             dbg.control = KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_HW_BP | KVM_GUESTDBG_USE_SW_BP;
@@ -367,18 +384,28 @@ impl SmpDebugVcpuOps for VcpuFd {
                 }
             }
         }
-        self.set_guest_debug(&dbg)
+        self.fd
+            .set_guest_debug(&dbg)
             .map_err(|e| new_error!("set KVM vCPU guest debug: {e}"))?;
-        let mut regs = self
-            .get_regs()
-            .map_err(|e| new_error!("read KVM vCPU regs for TF: {e}"))?;
-        if enabled && single_step {
-            regs.rflags |= 1 << 8;
-        } else {
-            regs.rflags &= !(1 << 8);
+        self.armed.guestdbg = enabled;
+
+        let want_tf = enabled && single_step;
+        if want_tf || self.armed.tf {
+            let mut regs = self
+                .fd
+                .get_regs()
+                .map_err(|e| new_error!("read KVM vCPU regs for TF: {e}"))?;
+            if want_tf {
+                regs.rflags |= 1 << 8;
+            } else {
+                regs.rflags &= !(1 << 8);
+            }
+            self.fd
+                .set_regs(&regs)
+                .map_err(|e| new_error!("write KVM vCPU regs for TF: {e}"))?;
+            self.armed.tf = want_tf;
         }
-        self.set_regs(&regs)
-            .map_err(|e| new_error!("write KVM vCPU regs for TF: {e}"))
+        Ok(())
     }
 }
 
@@ -482,7 +509,14 @@ fn run_ap_worker(
             &ctx.kicks,
         );
         let worker_with_queue = worker.with_lease(&mut slot.queue);
-        ctx.run_ap(&mut cpu, worker_with_queue, ap, &mut slot.stats)
+        ctx.run_ap(
+            &mut cpu,
+            worker_with_queue,
+            ap,
+            &mut slot.stats,
+            #[cfg(all(gdb, not(loom)))]
+            &mut slot.debug_armed,
+        )
     };
     match &result {
         Ok(cont) => {
@@ -500,6 +534,7 @@ fn run_ap_worker(
 }
 
 impl EpochContext {
+    #[allow(clippy::too_many_arguments)]
     fn step<'w, 'q>(
         &self,
         cpu: &mut Cpu<'_>,
@@ -508,6 +543,7 @@ impl EpochContext {
         stats: &mut super::VcpuExitStats,
         owed_out: &mut Option<super::OwedOut>,
         installed_without_entry: &mut bool,
+        #[cfg(all(gdb, not(loom)))] debug_armed: &mut KvmDebugArmed,
     ) -> Result<Action> {
         let id = usize::from(cpu.id);
         let control = cpu.scratch.clone();
@@ -524,12 +560,16 @@ impl EpochContext {
         worker.check_cpu(cpu.epoch, id)?;
         #[cfg(all(gdb, not(loom)))]
         if let Some((dbg, _)) = self.debug.as_ref()
-            && dbg.is_enabled()
+            && (dbg.is_enabled() || debug_armed.any() || dbg.has_dirty_regs(id))
         {
             if let Some(owed) = owed_out.take() {
                 cpu.complete_scalar_out(&self.image, owed, self.startup, stats)?;
             }
-            let _ = dbg.before_vcpu_enter(id, cpu.fd, &self.epoch, self, &*self.kicks)?;
+            let mut vcpu_dbg = KvmDebugVcpu {
+                fd: cpu.fd,
+                armed: debug_armed,
+            };
+            let _ = dbg.before_vcpu_enter(id, &mut vcpu_dbg, &self.epoch, self, &*self.kicks)?;
         }
 
         enum StepExit {
@@ -807,6 +847,7 @@ impl EpochContext {
         mut worker: Worker<'w, &'q mut G2hConsumer>,
         ap: &mut Ap,
         stats: &mut super::VcpuExitStats,
+        #[cfg(all(gdb, not(loom)))] debug_armed: &mut KvmDebugArmed,
     ) -> Result<FrozenContinuation> {
         #[cfg(all(gdb, not(loom)))]
         let _dbg_loop_guard = DebugLoopGuard::enter(
@@ -821,6 +862,14 @@ impl EpochContext {
         let mut exit_after_reenter = false;
 
         if let Some(ApPark::RetiredUnclaimed { deadline }) = ap.park {
+            #[cfg(all(gdb, not(loom)))]
+            if debug_armed.any() {
+                KvmDebugVcpu {
+                    fd: cpu.fd,
+                    armed: debug_armed,
+                }
+                .apply_debug(false, false, &[None; 4])?;
+            }
             #[cfg(all(gdb, not(loom)))]
             if let Some((dbg, _)) = self.debug.as_ref() {
                 dbg.leave_for_park(
@@ -846,9 +895,13 @@ impl EpochContext {
                         installed_without_entry = true;
                         #[cfg(all(gdb, not(loom)))]
                         if let Some((dbg, _)) = self.debug.as_ref() {
+                            let mut vcpu_dbg = KvmDebugVcpu {
+                                fd: cpu.fd,
+                                armed: debug_armed,
+                            };
                             match dbg.reenter_from_park(
                                 usize::from(cpu.id),
-                                cpu.fd,
+                                &mut vcpu_dbg,
                                 &self.epoch,
                                 self,
                                 &*self.kicks,
@@ -875,14 +928,20 @@ impl EpochContext {
                     stats,
                     &mut owed_out,
                     &mut installed_without_entry,
+                    #[cfg(all(gdb, not(loom)))]
+                    debug_armed,
                 ) {
                     Err(crate::HyperlightError::ExecutionCanceledByHost()) => break,
                     Err(e) => {
                         #[cfg(all(gdb, not(loom)))]
                         if let Some((dbg, _)) = self.debug.as_ref() {
+                            let mut vcpu_dbg = KvmDebugVcpu {
+                                fd: cpu.fd,
+                                armed: debug_armed,
+                            };
                             dbg.on_crash(
                                 usize::from(cpu.id),
-                                cpu.fd,
+                                &mut vcpu_dbg,
                                 &self.epoch,
                                 self,
                                 &*self.kicks,
@@ -911,6 +970,47 @@ impl EpochContext {
                     }
                     Ok(Action::Park(deadline)) => {
                         #[cfg(all(gdb, not(loom)))]
+                        if debug_armed.any() {
+                            if debug_armed.tf
+                                && let Some(owed) = owed_out.take()
+                            {
+                                let mut owed_slot = Some(owed);
+                                match worker.cycle(
+                                    || {
+                                        let o = owed_slot
+                                            .take()
+                                            .ok_or_else(|| new_error!("missing owed AP OUT"))?;
+                                        cpu.complete_scalar_out(&self.image, o, self.startup, stats)
+                                    },
+                                    |res, _| res,
+                                ) {
+                                    Ok(completed) => {
+                                        completed?;
+                                    }
+                                    Err(crate::HyperlightError::ExecutionCanceledByHost())
+                                        if owed_slot.is_some() =>
+                                    {
+                                        owed_out = owed_slot;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            if owed_out.is_none() {
+                                KvmDebugVcpu {
+                                    fd: cpu.fd,
+                                    armed: debug_armed,
+                                }
+                                .apply_debug(false, false, &[None; 4])?;
+                            } else if debug_armed.guestdbg {
+                                cpu.fd
+                                    .set_guest_debug(&kvm_bindings::kvm_guest_debug::default())
+                                    .map_err(|e| {
+                                        new_error!("clear KVM vCPU guest debug before park: {e}")
+                                    })?;
+                                debug_armed.guestdbg = false;
+                            }
+                        }
+                        #[cfg(all(gdb, not(loom)))]
                         if let Some((dbg, _)) = self.debug.as_ref() {
                             dbg.leave_for_park(
                                 usize::from(cpu.id),
@@ -932,37 +1032,47 @@ impl EpochContext {
                                     claimed_park_needs_install = true;
                                     break;
                                 }
-                                let owed = owed_out
-                                    .take()
-                                    .ok_or_else(|| new_error!("missing owed AP ParkVcpu OUT"))?;
-                                let mut owed_slot = Some(owed);
-                                match worker.cycle(
-                                    || {
-                                        let o = owed_slot.take().unwrap();
-                                        cpu.complete_scalar_out(&self.image, o, self.startup, stats)
-                                    },
-                                    |res, _| res,
-                                ) {
-                                    Ok(completed) => {
-                                        completed?;
+                                if let Some(owed) = owed_out.take() {
+                                    let mut owed_slot = Some(owed);
+                                    match worker.cycle(
+                                        || {
+                                            let o = owed_slot
+                                                .take()
+                                                .ok_or_else(|| new_error!("missing owed AP OUT"))?;
+                                            cpu.complete_scalar_out(
+                                                &self.image,
+                                                o,
+                                                self.startup,
+                                                stats,
+                                            )
+                                        },
+                                        |res, _| res,
+                                    ) {
+                                        Ok(completed) => {
+                                            completed?;
+                                        }
+                                        Err(crate::HyperlightError::ExecutionCanceledByHost())
+                                            if owed_slot.is_some() =>
+                                        {
+                                            owed_out = owed_slot;
+                                            claimed_park_needs_install = true;
+                                            break;
+                                        }
+                                        Err(e) => return Err(e),
                                     }
-                                    Err(crate::HyperlightError::ExecutionCanceledByHost())
-                                        if owed_slot.is_some() =>
-                                    {
-                                        owed_out = owed_slot;
-                                        claimed_park_needs_install = true;
-                                        break;
-                                    }
-                                    Err(e) => return Err(e),
                                 }
                                 install_ap_resume_regs(cpu.fd, cpu.id, ap)?;
                                 ap.park = None;
                                 installed_without_entry = true;
                                 #[cfg(all(gdb, not(loom)))]
                                 if let Some((dbg, _)) = self.debug.as_ref() {
+                                    let mut vcpu_dbg = KvmDebugVcpu {
+                                        fd: cpu.fd,
+                                        armed: debug_armed,
+                                    };
                                     match dbg.reenter_from_park(
                                         usize::from(cpu.id),
-                                        cpu.fd,
+                                        &mut vcpu_dbg,
                                         &self.epoch,
                                         self,
                                         &*self.kicks,
@@ -1047,6 +1157,8 @@ impl Image {
                     queue,
                     ap: None,
                     stats: super::VcpuExitStats::default(),
+                    #[cfg(all(gdb, not(loom)))]
+                    debug_armed: KvmDebugArmed::default(),
                 })
             })
             .collect::<Result<_>>()?;
@@ -1274,25 +1386,27 @@ impl Machine {
             }
         }
         #[cfg(all(gdb, not(loom)))]
-        let debug = if let Some(dbg) = debug_session.filter(|d| d.is_enabled()) {
+        let debug = if let Some(dbg) = debug_session {
             if startup {
                 dbg.reset_for_boot(image.layout.get_pt_base_gpa());
             }
             dbg.begin_epoch(std::sync::Arc::downgrade(&dyn_kicks))?;
             if let Some(bases) = partition.image.as_ref().and_then(|b| b.debug_all_bases()) {
-                for (id, slot) in self.cpus.iter().enumerate().skip(1) {
-                    if let Some(ap) = slot.ap.as_ref()
-                        && matches!(ap.park, Some(ApPark::RetiredUnclaimed { .. }))
-                    {
-                        dbg.record_ap_initialized(
-                            id,
-                            build_kvm_parked_ap_snapshot(
-                                &slot.fd,
-                                id as u8,
-                                ap,
-                                image.layout.get_pt_base_gpa(),
-                            ),
-                        );
+                if dbg.is_enabled() {
+                    for (id, slot) in self.cpus.iter().enumerate().skip(1) {
+                        if let Some(ap) = slot.ap.as_ref()
+                            && matches!(ap.park, Some(ApPark::RetiredUnclaimed { .. }))
+                        {
+                            dbg.record_ap_initialized(
+                                id,
+                                build_kvm_parked_ap_snapshot(
+                                    &slot.fd,
+                                    id as u8,
+                                    ap,
+                                    image.layout.get_pt_base_gpa(),
+                                ),
+                            );
+                        }
                     }
                 }
                 Some((
@@ -1456,11 +1570,15 @@ impl Machine {
                 };
 
                 if is_offline {
-                    let slot = guard.unstaged[id].take().unwrap();
+                    let slot = guard.unstaged[id]
+                        .take()
+                        .ok_or_else(|| new_error!("missing AP {id}"))?;
                     guard.pool.stage_dormant(id, slot, ctx.clone())?;
                 } else if is_dormant_park {
                     epoch.register_dormant(id)?;
-                    let slot = guard.unstaged[id].take().unwrap();
+                    let slot = guard.unstaged[id]
+                        .take()
+                        .ok_or_else(|| new_error!("missing AP {id}"))?;
                     guard.pool.stage_dormant(id, slot, ctx.clone())?;
                 } else {
                     if (self.wakes & (1 << id)) != 0 {
@@ -1468,7 +1586,9 @@ impl Machine {
                     }
                     let ap_worker = epoch.admit_arc(id, ())?;
                     guard.pool.ensure_spawned(id)?;
-                    let mut slot = guard.unstaged[id].take().unwrap();
+                    let mut slot = guard.unstaged[id]
+                        .take()
+                        .ok_or_else(|| new_error!("missing AP {id}"))?;
                     if let Some(ap) = slot.ap.as_mut() {
                         ap.last_continuation = None;
                     }
@@ -1477,14 +1597,17 @@ impl Machine {
             }
 
             #[cfg(all(gdb, not(loom)))]
-            let arm_watchdog = ctx.debug.is_none();
+            let arm_watchdog = ctx.debug.as_ref().is_none_or(|(d, _)| !d.is_enabled());
             #[cfg(not(all(gdb, not(loom))))]
             let arm_watchdog = true;
             if arm_watchdog {
                 guard.watchdog_arm = Some(self.watchdog.arm(deadline, &epoch, &partition.kicks)?);
             }
 
-            let bsp_slot = guard.bsp.as_mut().unwrap();
+            let bsp_slot = guard
+                .bsp
+                .as_mut()
+                .ok_or_else(|| new_error!("missing BSP"))?;
             let mut bsp_cpu = Cpu::from_parts(
                 &epoch,
                 0,
@@ -1538,6 +1661,8 @@ impl Machine {
                     &mut bsp_slot.stats,
                     &mut bsp_owed_out,
                     &mut bsp_installed,
+                    #[cfg(all(gdb, not(loom)))]
+                    &mut bsp_slot.debug_armed,
                 ) {
                     Ok(action) => action,
                     Err(err) => {
@@ -1545,7 +1670,11 @@ impl Machine {
                         if !matches!(err, crate::HyperlightError::ExecutionCanceledByHost())
                             && let Some((dbg, _)) = ctx.debug.as_ref()
                         {
-                            dbg.on_crash(0, bsp_cpu.fd, &ctx.epoch, &*ctx, &*ctx.kicks);
+                            let mut vcpu_dbg = KvmDebugVcpu {
+                                fd: bsp_cpu.fd,
+                                armed: &mut bsp_slot.debug_armed,
+                            };
+                            dbg.on_crash(0, &mut vcpu_dbg, &ctx.epoch, &*ctx, &*ctx.kicks);
                         }
                         return Err(err);
                     }
@@ -1623,12 +1752,11 @@ impl Machine {
                                 if let Some((dbg, _)) = ap_ctx.debug.as_ref() {
                                     dbg.record_ap_initialized(
                                         id,
-                                        build_kvm_parked_ap_snapshot(
-                                            &slot.fd,
-                                            id as u8,
-                                            &ap_state,
-                                            image.layout.get_pt_base_gpa(),
-                                        ),
+                                        VcpuDebugSnapshot {
+                                            regs: CommonRegisters::from(&regs),
+                                            fpu: CommonFpu::default(),
+                                            root_pt: image.layout.get_pt_base_gpa(),
+                                        },
                                     );
                                 }
                                 slot.ap = Some(ap_state);
@@ -1956,21 +2084,14 @@ impl SmpSandbox {
                     #[cfg(test)]
                     self.wait_for_park,
                 )?;
-                if machine
-                    .mailbox
-                    .read::<u64>(self.image.layout.mbx_scratch_offset())?
-                    != hyperlight_common::transport::MailboxValue::InitComplete.raw()
-                    || !self.image.contains(regs.rax, false, true)
-                    || !regs.rsp.is_multiple_of(16)
-                    || regs
-                        .rsp
-                        .checked_sub(1)
-                        .is_none_or(|sp| !self.image.contains(sp, true, false))
-                {
-                    return Err(new_error!(
-                        "SMP guest did not publish valid initialization state"
-                    ));
-                }
+                crate::hypervisor::virtual_machine::x86_64::smp_common::validate_x86_bsp_init_halt(
+                    self.image.base,
+                    self.image.segments(),
+                    &self.image.layout,
+                    &machine.mailbox,
+                    regs.rax,
+                    regs.rsp,
+                )?;
                 machine.dispatch = Some((regs.rax, regs.rsp));
                 machine.continuations[0] = Some(FrozenContinuation::CompletedBspHalt);
                 Ok(regs)
@@ -3036,6 +3157,8 @@ impl SmpSandbox {
                 queue,
                 ap,
                 stats: super::VcpuExitStats::default(),
+                #[cfg(all(gdb, not(loom)))]
+                debug_armed: KvmDebugArmed::default(),
             });
         }
 

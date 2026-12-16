@@ -940,6 +940,7 @@ impl HyperlightVm {
                         self.send_dbg_msg(DebugResponse::VcpuStopped(1, VcpuStopReason::Crash))?;
                     }
                     if detach {
+                        self.gdb_conn = None;
                         break;
                     }
                 }
@@ -952,6 +953,7 @@ impl HyperlightVm {
                         Ok(req) => req,
                         Err(_) => {
                             self.restore_all_sw_breakpoints(&mem_access);
+                            let _ = self.vm.set_single_step(false);
                             let _ = self.vm.set_debug(false);
                             self.gdb_conn = None;
                             break;
@@ -968,6 +970,7 @@ impl HyperlightVm {
                         Err(e) => return Err(HandleDebugError::ProcessRequest(e)),
                     };
 
+                    let is_disable = matches!(response, DebugResponse::DisableDebug);
                     let cont = matches!(
                         response,
                         DebugResponse::Resume | DebugResponse::DisableDebug
@@ -975,9 +978,13 @@ impl HyperlightVm {
 
                     if self.send_dbg_msg(response).is_err() {
                         self.restore_all_sw_breakpoints(&mem_access);
+                        let _ = self.vm.set_single_step(false);
                         let _ = self.vm.set_debug(false);
                         self.gdb_conn = None;
                         break;
+                    }
+                    if is_disable {
+                        self.gdb_conn = None;
                     }
                     if cont {
                         break;
@@ -1036,6 +1043,7 @@ pub(super) mod debug {
                 )),
                 DebugMsg::DisableDebug => {
                     self.restore_all_sw_breakpoints(mem_access);
+                    self.vm.set_single_step(false)?;
                     self.vm.set_debug(false)?;
                     Ok(DebugResponse::DisableDebug)
                 }

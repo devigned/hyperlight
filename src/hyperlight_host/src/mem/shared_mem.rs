@@ -1593,11 +1593,7 @@ impl HostSharedMemory {
     }
 
     /// Authorize VM entry on the mapping reserved by this window.
-    #[cfg(any(
-        test,
-        all(kvm, target_arch = "x86_64"),
-        all(hvf, target_arch = "aarch64")
-    ))]
+    #[cfg(any(test, smp_backend))]
     pub(crate) fn with_partition_run<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
         let window = self
             .window

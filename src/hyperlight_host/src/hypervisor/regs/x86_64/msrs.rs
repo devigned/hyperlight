@@ -119,6 +119,7 @@ pub(crate) const MSR_SPEC_CTRL: u32 = 0x48;
 pub(crate) const MSR_UMWAIT_CONTROL: u32 = 0xE1;
 pub(crate) const MSR_MPERF: u32 = 0xE7;
 pub(crate) const MSR_APERF: u32 = 0xE8;
+#[cfg(any(mshv3, target_os = "windows"))]
 pub(crate) const MSR_MTRR_CAP: u32 = 0xFE;
 pub(crate) const MSR_TSX_CTRL: u32 = 0x122;
 pub(crate) const MSR_SYSENTER_CS: u32 = 0x174;
@@ -149,6 +150,7 @@ pub(crate) const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
 pub(crate) const MSR_TSC_AUX: u32 = 0xC000_0103;
 pub(crate) const MSR_VIRT_SPEC_CTRL: u32 = 0xC001_011F;
 
+#[cfg(any(mshv3, target_os = "windows", test))]
 const HYPERV_VARIABLE_MTRR_COUNT: u8 = 16;
 
 // Every guest-writable retained value must be host-readable and host-writable.
@@ -203,6 +205,7 @@ const NON_MTRR_RESETTABLE_MSRS: &[u32] = &[
 
 // State exposed through Hyper-V's VP register API, but not through an
 // architectural RDMSR/WRMSR pair suitable for allow_msrs.
+#[cfg(any(mshv3, target_os = "windows", test))]
 const HYPERV_ONLY_RESETTABLE_MSRS: &[u32] = &[MSR_IA32_SSP];
 
 const MTRR_RESET_INDICES: &[u32] = &[
@@ -259,6 +262,7 @@ pub(crate) fn is_resettable_msr(index: u32) -> bool {
 }
 
 /// Returns non-MTRR candidates probed by filterless Hyper-V backends.
+#[cfg(any(mshv3, target_os = "windows"))]
 pub(crate) fn filterless_core_reset_candidates() -> impl Iterator<Item = u32> {
     NON_MTRR_RESETTABLE_MSRS
         .iter()
@@ -275,6 +279,7 @@ pub(crate) fn resettable_msr_indices() -> impl Iterator<Item = u32> {
         .copied()
 }
 
+#[cfg(any(mshv3, target_os = "windows", test))]
 pub(crate) fn hyperv_mtrr_reset_indices(
     mtrr_cap: u64,
 ) -> Result<Vec<u32>, crate::hypervisor::virtual_machine::CreateVmError> {

@@ -786,18 +786,13 @@ impl<'a> Cpu<'a> {
             .fd
             .get_lapic()
             .map_err(|e| new_error!("read LAPIC: {e}"))?;
-        for (reg, value) in [
-            (0x80, 0u32),
-            (0xf0, 0x1ff),
-            (0x320, 1 << 16),
-            (0x330, 1 << 16),
-            (0x340, 1 << 16),
-            (0x350, 1 << 16),
-            (0x360, 1 << 16),
-            (0x370, 1 << 16),
-        ] {
-            lapic.regs[reg..reg + 4].copy_from_slice(&value.to_le_bytes().map(|b| b as i8));
-        }
+        // SAFETY: `[c_char; 1024]` and `[u8; 1024]` have identical size and alignment.
+        let lapic_bytes: &mut [u8; 1024] =
+            unsafe { &mut *(&raw mut lapic.regs).cast::<[u8; 1024]>() };
+        crate::hypervisor::virtual_machine::x86_64::smp_common::init_x86_smp_lapic_page(
+            lapic_bytes,
+            self.id,
+        );
         self.fd
             .set_lapic(&lapic)
             .map_err(|e| new_error!("install LAPIC: {e}"))?;
@@ -819,17 +814,13 @@ impl<'a> Cpu<'a> {
             .set_regs(&regs)
             .map_err(|e| new_error!("set SMP registers: {e}"))?;
         if let Some(entry) = cpl0_syscall_entry {
-            use crate::hypervisor::regs::{MSR_LSTAR, MSR_SFMASK, MSR_STAR};
-            let star = (8 << 48) | (8 << 32);
-            let mask = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 18);
             let entries =
-                [(MSR_STAR, star), (MSR_LSTAR, entry), (MSR_SFMASK, mask)].map(|(index, data)| {
-                    kvm_msr_entry {
+                crate::hypervisor::virtual_machine::x86_64::smp_common::cpl0_syscall_msrs(entry)
+                    .map(|(index, data)| kvm_msr_entry {
                         index,
                         data,
                         ..Default::default()
-                    }
-                });
+                    });
             let msrs = Msrs::from_entries(&entries)
                 .map_err(|e| new_error!("build CPL0 syscall MSRs: {e}"))?;
             if self

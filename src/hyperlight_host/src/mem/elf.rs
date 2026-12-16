@@ -154,7 +154,7 @@ impl framehop::ModuleSectionInfo<Vec<u8>> for &UnwindInfo {
 }
 
 impl ElfInfo {
-    #[cfg(all(kvm, target_arch = "x86_64"))]
+    #[cfg(all(smp_backend, target_arch = "x86_64"))]
     pub(crate) fn smp_cpl0_syscall_entry(&self, base: u64) -> Result<u64> {
         use goblin::elf::section_header::{
             SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHN_LORESERVE, SHT_PROGBITS,
@@ -206,11 +206,7 @@ impl ElfInfo {
 
     /// Page ranges relative to the loaded image. SMP memslots cannot give
     /// two segments different permissions on the same physical page.
-    #[cfg(any(
-        test,
-        all(kvm, target_arch = "x86_64"),
-        all(hvf, target_arch = "aarch64")
-    ))]
+    #[cfg(any(test, smp_backend))]
     pub(crate) fn smp_segments(
         &self,
     ) -> Result<

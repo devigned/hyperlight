@@ -549,7 +549,7 @@ impl SparsePageBuilder {
     #[inline]
     fn push_page(&mut self, page: &[u8]) {
         let idx = self.page_idx;
-        self.page_idx = self.page_idx.checked_add(1).expect("checked total_pages");
+        self.page_idx = self.page_idx.saturating_add(1);
         if is_all_zero_slice(page) {
             return;
         }
@@ -1215,7 +1215,11 @@ pub(crate) struct PausedVcpuState {
 impl PausedVcpuState {
     #[inline]
     pub(crate) fn sregs2_u64(&self, off: usize) -> u64 {
-        u64::from_le_bytes(self.sregs2_bytes[off..off + 8].try_into().unwrap())
+        let mut raw = [0u8; 8];
+        if let Some(src) = self.sregs2_bytes.get(off..off + 8) {
+            raw.copy_from_slice(src);
+        }
+        u64::from_le_bytes(raw)
     }
 
     #[inline]
@@ -1496,12 +1500,18 @@ impl PausedMachineConfig {
                 ) if (dispatch_rip, dispatch_rsp) == self.dispatch => {}
                 (0, _) => return Err(invalid("BSP must hold CompletedBspHalt continuation")),
                 (_, ContinuationTag::RetiredParkUnclaimed { .. }) => {
-                    let (rip, rsp, arg) = vcpu.continuation.ap_resume_tuple().unwrap();
+                    let (rip, rsp, arg) = vcpu
+                        .continuation
+                        .ap_resume_tuple()
+                        .ok_or_else(|| invalid("missing AP resume tuple"))?;
                     check_ap_resume(rip, rsp, arg)?;
                     verify_park_hygiene(vcpu.regs.rflags, vcpu.debug_regs.dr7)?;
                 }
                 (_, ContinuationTag::ClaimedWakeInstalled { .. }) => {
-                    let (rip, rsp, arg) = vcpu.continuation.ap_resume_tuple().unwrap();
+                    let (rip, rsp, arg) = vcpu
+                        .continuation
+                        .ap_resume_tuple()
+                        .ok_or_else(|| invalid("missing AP resume tuple"))?;
                     check_ap_resume(rip, rsp, arg)?;
                     if vcpu.regs.rip != rip
                         || vcpu.regs.rsp != rsp
@@ -1513,7 +1523,10 @@ impl PausedMachineConfig {
                     }
                 }
                 (_, ContinuationTag::RunningOrInterrupted { .. }) => {
-                    let (rip, rsp, arg) = vcpu.continuation.ap_resume_tuple().unwrap();
+                    let (rip, rsp, arg) = vcpu
+                        .continuation
+                        .ap_resume_tuple()
+                        .ok_or_else(|| invalid("missing AP resume tuple"))?;
                     check_ap_resume(rip, rsp, arg)?;
                 }
                 (_, ContinuationTag::CompletedBspHalt { .. }) => {
@@ -1554,8 +1567,13 @@ impl PausedMachineConfig {
             if vcpu.lapic_bytes.len() != 1024 {
                 return Err(invalid("LAPIC register page must be 1024 bytes"));
             }
-            let lapic_u32 =
-                |off: usize| u32::from_le_bytes(vcpu.lapic_bytes[off..off + 4].try_into().unwrap());
+            let lapic_u32 = |off: usize| -> u32 {
+                let mut raw = [0u8; 4];
+                if let Some(src) = vcpu.lapic_bytes.get(off..off + 4) {
+                    raw.copy_from_slice(src);
+                }
+                u32::from_le_bytes(raw)
+            };
             let apic_id = lapic_u32(0x20);
             let spiv = lapic_u32(0xf0);
             let lvtt = lapic_u32(0x320);

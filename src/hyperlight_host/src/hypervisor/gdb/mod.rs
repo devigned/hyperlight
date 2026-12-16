@@ -3,7 +3,7 @@
 
 pub(crate) mod arch;
 mod event_loop;
-#[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+#[cfg(smp_backend)]
 pub(crate) mod smp;
 mod x86_64_target;
 
