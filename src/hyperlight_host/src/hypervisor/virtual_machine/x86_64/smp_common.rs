@@ -19,6 +19,10 @@ use crate::mem::mgr::GuestPageTableBuffer;
 use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory, SharedMemory};
 use crate::{Result, new_error};
 
+/// QEMU debugcon port rejected on all x86-64 SMP partitions.
+#[cfg(any(mshv3, target_os = "windows"))]
+pub(crate) const FORBIDDEN_PIO_PORT: u16 = 0x7e;
+
 /// Validated x86-64 SMP ELF image staged in host memory together with its
 /// canonical 4-level Stage-1 page tables.
 pub(crate) struct ParsedX86SmpElf {
@@ -389,6 +393,181 @@ pub(crate) const fn cpl0_syscall_msrs(entry: u64) -> [(u32, u64); 3] {
     let star = (8u64 << 48) | (8u64 << 32);
     let mask = (1u64 << 8) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 18);
     [(MSR_STAR, star), (MSR_LSTAR, entry), (MSR_SFMASK, mask)]
+}
+
+#[cfg(any(mshv3, target_os = "windows"))]
+struct ArmedEpoch<K: crate::hypervisor::epoch::EpochKicker + 'static> {
+    seq: u64,
+    deadline: std::time::Instant,
+    timed_out: bool,
+    epoch: std::sync::Weak<crate::hypervisor::epoch::Epoch>,
+    kicks: std::sync::Weak<K>,
+}
+
+#[cfg(any(mshv3, target_os = "windows"))]
+struct WatchdogState<K: crate::hypervisor::epoch::EpochKicker + 'static> {
+    next_seq: u64,
+    armed: Option<ArmedEpoch<K>>,
+    sleeping_until: Option<std::time::Instant>,
+    shutdown: bool,
+}
+
+#[cfg(any(mshv3, target_os = "windows"))]
+struct WatchdogShared<K: crate::hypervisor::epoch::EpochKicker + 'static> {
+    state: parking_lot::Mutex<WatchdogState<K>>,
+    cv: parking_lot::Condvar,
+}
+
+/// Persistent deadline watchdog thread shared across all epochs of an x86-64 SMP machine.
+#[cfg(any(mshv3, target_os = "windows"))]
+pub(crate) struct SmpDeadlineWatchdog<K: crate::hypervisor::epoch::EpochKicker + 'static> {
+    shared: std::sync::Arc<WatchdogShared<K>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(mshv3, target_os = "windows"))]
+pub(crate) struct SmpWatchdogArmGuard<K: crate::hypervisor::epoch::EpochKicker + 'static> {
+    shared: std::sync::Arc<WatchdogShared<K>>,
+    seq: u64,
+    disarmed: bool,
+}
+
+#[cfg(any(mshv3, target_os = "windows"))]
+impl<K: crate::hypervisor::epoch::EpochKicker + 'static> SmpWatchdogArmGuard<K> {
+    pub(crate) fn disarm(&mut self) -> bool {
+        if self.disarmed {
+            return false;
+        }
+        self.disarmed = true;
+        let mut state = self.shared.state.lock();
+        if state.armed.as_ref().is_some_and(|a| a.seq == self.seq) {
+            return state.armed.take().is_some_and(|a| a.timed_out);
+        }
+        false
+    }
+}
+
+#[cfg(any(mshv3, target_os = "windows"))]
+impl<K: crate::hypervisor::epoch::EpochKicker + 'static> Drop for SmpWatchdogArmGuard<K> {
+    fn drop(&mut self) {
+        let _ = self.disarm();
+    }
+}
+
+#[cfg(any(mshv3, target_os = "windows"))]
+impl<K: crate::hypervisor::epoch::EpochKicker + 'static> SmpDeadlineWatchdog<K> {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: std::sync::Arc::new(WatchdogShared {
+                state: parking_lot::Mutex::new(WatchdogState {
+                    next_seq: 0,
+                    armed: None,
+                    sleeping_until: None,
+                    shutdown: false,
+                }),
+                cv: parking_lot::Condvar::new(),
+            }),
+            thread: None,
+        }
+    }
+
+    pub(crate) fn arm(
+        &mut self,
+        deadline: std::time::Instant,
+        epoch: &std::sync::Arc<crate::hypervisor::epoch::Epoch>,
+        kicks: &std::sync::Arc<K>,
+    ) -> Result<SmpWatchdogArmGuard<K>> {
+        if self.thread.is_none() {
+            let shared = self.shared.clone();
+            let handle = std::thread::Builder::new()
+                .name("hl-smp-wd".into())
+                .spawn(move || smp_watchdog_loop(shared))
+                .map_err(|e| new_error!("spawn SMP deadline watchdog: {e}"))?;
+            self.thread = Some(handle);
+        }
+        let seq = {
+            let mut state = self.shared.state.lock();
+            state.next_seq = state.next_seq.wrapping_add(1);
+            let seq = state.next_seq;
+            state.armed = Some(ArmedEpoch {
+                seq,
+                deadline,
+                timed_out: false,
+                epoch: std::sync::Arc::downgrade(epoch),
+                kicks: std::sync::Arc::downgrade(kicks),
+            });
+            if state
+                .sleeping_until
+                .is_none_or(|wake_at| deadline < wake_at)
+            {
+                self.shared.cv.notify_one();
+            }
+            seq
+        };
+        Ok(SmpWatchdogArmGuard {
+            shared: self.shared.clone(),
+            seq,
+            disarmed: false,
+        })
+    }
+}
+
+#[cfg(any(mshv3, target_os = "windows"))]
+impl<K: crate::hypervisor::epoch::EpochKicker + 'static> Drop for SmpDeadlineWatchdog<K> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.state.lock();
+            state.armed = None;
+            state.shutdown = true;
+            self.shared.cv.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(any(mshv3, target_os = "windows"))]
+fn smp_watchdog_loop<K: crate::hypervisor::epoch::EpochKicker + 'static>(
+    shared: std::sync::Arc<WatchdogShared<K>>,
+) {
+    let mut state = shared.state.lock();
+    loop {
+        if state.shutdown {
+            return;
+        }
+        match &mut state.armed {
+            None => {
+                state.sleeping_until = None;
+                shared.cv.wait(&mut state);
+            }
+            Some(armed) if armed.timed_out => {
+                state.sleeping_until = None;
+                shared.cv.wait(&mut state);
+            }
+            Some(armed) => {
+                let deadline = armed.deadline;
+                if std::time::Instant::now() < deadline {
+                    state.sleeping_until = Some(deadline);
+                    let _ = shared.cv.wait_until(&mut state, deadline);
+                    state.sleeping_until = None;
+                    continue;
+                }
+                let epoch = armed.epoch.clone();
+                let kicks = armed.kicks.clone();
+                armed.timed_out = true;
+                state.sleeping_until = None;
+                drop(state);
+                if let (Some(epoch), Some(kicks)) = (epoch.upgrade(), kicks.upgrade()) {
+                    let _ = epoch.cancel_runs(
+                        std::time::Instant::now() + std::time::Duration::from_secs(2),
+                        |mask| kicks.send_kick(mask),
+                    );
+                }
+                state = shared.state.lock();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

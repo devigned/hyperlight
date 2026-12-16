@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+pub(crate) mod smp;
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hyperlight_common::outb::VmAction;
+pub use smp::SealedWhpSmpInitrd;
+pub(crate) use smp::SmpSandbox;
 #[cfg(feature = "trace_guest")]
 use tracing::Span;
 #[cfg(feature = "trace_guest")]
@@ -63,7 +66,7 @@ pub(crate) fn is_hypervisor_present() -> bool {
 }
 
 /// Maps an MSR index to the WHP register used for host reset.
-fn msr_to_whv_register_name(index: u32) -> Option<WHV_REGISTER_NAME> {
+pub(super) fn msr_to_whv_register_name(index: u32) -> Option<WHV_REGISTER_NAME> {
     Some(match index {
         MSR_MTRR_CAP => WHvX64RegisterMsrMtrrCap,
         MSR_SYSENTER_CS => WHvX64RegisterSysenterCs,
@@ -209,10 +212,10 @@ static NO_SURROGATE_VM_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// it on drop. Stored as a field on `WhpVm` so the flag stays set for
 /// exactly the lifetime of the VM.
 #[derive(Debug)]
-struct NoSurrogateGuard;
+pub(super) struct NoSurrogateGuard;
 
 impl NoSurrogateGuard {
-    fn acquire() -> Result<Self, CreateVmError> {
+    pub(super) fn acquire() -> Result<Self, CreateVmError> {
         if NO_SURROGATE_VM_ACTIVE.swap(true, Ordering::SeqCst) {
             return Err(CreateVmError::SurrogateProcess(
                 "HYPERLIGHT_MAX_SURROGATES=0 limits the process to a single VM; \
@@ -329,7 +332,7 @@ impl WhpVm {
 
     /// `TscAdjustSupport` makes a write to `TSC` or `TSC_ADJUST` move the other
     /// by the same amount, so restoring both would undo the TSC rewind.
-    fn disable_tsc_adjust(partition: WHV_PARTITION_HANDLE) -> Result<(), CreateVmError> {
+    pub(super) fn disable_tsc_adjust(partition: WHV_PARTITION_HANDLE) -> Result<(), CreateVmError> {
         // Bit 18 of `WHV_PROCESSOR_FEATURES1`, the second bank.
         const TSC_ADJUST_SUPPORT: u64 = 1 << 18;
 
@@ -1485,7 +1488,7 @@ impl Drop for WhpVm {
 // with an error about a missing entrypoint
 // This function should always succeed since before we get here we have already checked that the hypervisor is present and
 // that we are on a supported version of windows.
-type WHvMapGpaRange2Func = unsafe extern "C" fn(
+pub(super) type WHvMapGpaRange2Func = unsafe extern "C" fn(
     WHV_PARTITION_HANDLE,
     HANDLE,
     *const c_void,
@@ -1494,7 +1497,7 @@ type WHvMapGpaRange2Func = unsafe extern "C" fn(
     WHV_MAP_GPA_RANGE_FLAGS,
 ) -> HRESULT;
 
-unsafe fn try_load_whv_map_gpa_range2() -> windows_result::Result<WHvMapGpaRange2Func> {
+pub(super) unsafe fn try_load_whv_map_gpa_range2() -> windows_result::Result<WHvMapGpaRange2Func> {
     let library = unsafe {
         LoadLibraryExA(
             s!("winhvplatform.dll"),

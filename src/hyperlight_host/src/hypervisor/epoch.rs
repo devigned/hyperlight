@@ -313,7 +313,13 @@ impl Epoch {
         })
     }
 
-    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            all(hvf, target_arch = "aarch64"),
+            all(any(mshv3, target_os = "windows"), target_arch = "x86_64")
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn is_finishing_or_settled(&self) -> bool {
         let state = self.state.lock();
         (state.finishing || state.all_settled)

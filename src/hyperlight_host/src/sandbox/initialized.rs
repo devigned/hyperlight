@@ -117,10 +117,135 @@ pub(crate) struct SingleCpu {
     vm: HyperlightVm,
 }
 
+#[cfg(smp_backend)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "SmpSandboxBackend is heap-allocated inside Backend::Smp"
+)]
+pub(crate) enum SmpSandboxBackend {
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    Kvm(crate::hypervisor::virtual_machine::kvm::SmpSandbox),
+    #[cfg(all(mshv3, target_arch = "x86_64"))]
+    Mshv(crate::hypervisor::virtual_machine::mshv::SmpSandbox),
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    Whp(crate::hypervisor::virtual_machine::whp::SmpSandbox),
+    #[cfg(all(hvf, target_arch = "aarch64"))]
+    Hvf(crate::hypervisor::virtual_machine::hvf::smp::SmpSandbox),
+}
+
 #[cfg(all(kvm, target_arch = "x86_64"))]
-type SmpSandboxBackend = crate::hypervisor::virtual_machine::kvm::SmpSandbox;
+impl From<crate::hypervisor::virtual_machine::kvm::SmpSandbox> for SmpSandboxBackend {
+    fn from(v: crate::hypervisor::virtual_machine::kvm::SmpSandbox) -> Self {
+        Self::Kvm(v)
+    }
+}
+
+#[cfg(all(mshv3, target_arch = "x86_64"))]
+impl From<crate::hypervisor::virtual_machine::mshv::SmpSandbox> for SmpSandboxBackend {
+    fn from(v: crate::hypervisor::virtual_machine::mshv::SmpSandbox) -> Self {
+        Self::Mshv(v)
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+impl From<crate::hypervisor::virtual_machine::whp::SmpSandbox> for SmpSandboxBackend {
+    fn from(v: crate::hypervisor::virtual_machine::whp::SmpSandbox) -> Self {
+        Self::Whp(v)
+    }
+}
+
 #[cfg(all(hvf, target_arch = "aarch64"))]
-type SmpSandboxBackend = crate::hypervisor::virtual_machine::hvf::smp::SmpSandbox;
+impl From<crate::hypervisor::virtual_machine::hvf::smp::SmpSandbox> for SmpSandboxBackend {
+    fn from(v: crate::hypervisor::virtual_machine::hvf::smp::SmpSandbox) -> Self {
+        Self::Hvf(v)
+    }
+}
+
+#[cfg(smp_backend)]
+impl SmpSandboxBackend {
+    fn registry(&self) -> &Arc<FunctionRegistry> {
+        match self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(s) => s.registry(),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(s) => s.registry(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(s) => s.registry(),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.registry(),
+        }
+    }
+
+    fn interrupt_handle(&self) -> Arc<dyn InterruptHandle> {
+        match self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(s) => s.interrupt_handle(),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(s) => s.interrupt_handle(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(s) => s.interrupt_handle(),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.interrupt_handle(),
+        }
+    }
+
+    fn exit_stats(&self) -> super::snapshot::KvmSmpExitStats {
+        match self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(s) => s.exit_stats(),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(s) => s.exit_stats(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(s) => s.exit_stats(),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.exit_stats(),
+        }
+    }
+
+    fn ready(&self) -> bool {
+        match self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(s) => s.ready(),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(s) => s.ready(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(s) => s.ready(),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.ready(),
+        }
+    }
+
+    fn call(
+        &mut self,
+        call: FunctionCall,
+        deadline: std::time::Instant,
+    ) -> Result<hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult> {
+        match self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(s) => s.call(call, deadline),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(s) => s.call(call, deadline),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(s) => s.call(call, deadline),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.call(call, deadline),
+        }
+    }
+
+    #[cfg(crashdump)]
+    fn generate_crashdump(&mut self, override_dir: Option<PathBuf>) -> Result<()> {
+        match self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(s) => s.generate_crashdump(override_dir),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(s) => s.generate_crashdump(override_dir),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(s) => s.generate_crashdump(override_dir),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.generate_crashdump(override_dir),
+        }
+    }
+}
 
 #[allow(
     clippy::large_enum_variant,
@@ -128,7 +253,7 @@ type SmpSandboxBackend = crate::hypervisor::virtual_machine::hvf::smp::SmpSandbo
 )]
 enum Backend {
     Single(SingleCpu),
-    #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+    #[cfg(smp_backend)]
     Smp(Box<SmpSandboxBackend>, std::time::Duration),
 }
 
@@ -136,7 +261,7 @@ impl Backend {
     fn check_snapshot_support(&self) -> Result<()> {
         match self {
             Self::Single(_) => Ok(()),
-            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+            #[cfg(smp_backend)]
             Self::Smp(..) => Err(HyperlightError::UnsupportedSmpOperation),
         }
     }
@@ -144,7 +269,7 @@ impl Backend {
     fn single(&self) -> Result<&SingleCpu> {
         match self {
             Self::Single(cpu) => Ok(cpu),
-            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+            #[cfg(smp_backend)]
             Self::Smp(..) => Err(HyperlightError::UnsupportedSmpOperation),
         }
     }
@@ -152,7 +277,7 @@ impl Backend {
     fn single_mut(&mut self) -> Result<&mut SingleCpu> {
         match self {
             Self::Single(cpu) => Ok(cpu),
-            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+            #[cfg(smp_backend)]
             Self::Smp(..) => Err(HyperlightError::UnsupportedSmpOperation),
         }
     }
@@ -243,7 +368,9 @@ impl Sandbox {
         profile: Option<super::snapshot::StoppedMoveGuestProfile>,
     ) -> Result<()> {
         #[cfg(all(kvm, target_arch = "x86_64"))]
-        if let Backend::Smp(cpu, _) = &mut self.backend {
+        if let Backend::Smp(smp, _) = &mut self.backend
+            && let SmpSandboxBackend::Kvm(cpu) = &mut **smp
+        {
             cpu.set_approved_stopped_move_profile(profile);
             return Ok(());
         }
@@ -260,7 +387,9 @@ impl Sandbox {
         guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<()> {
         #[cfg(all(kvm, target_arch = "x86_64"))]
-        if let Backend::Smp(cpu, _) = &mut self.backend {
+        if let Backend::Smp(smp, _) = &mut self.backend
+            && let SmpSandboxBackend::Kvm(cpu) = &mut **smp
+        {
             cpu.set_external_resources_clean_guard(guard);
             return Ok(());
         }
@@ -276,7 +405,9 @@ impl Sandbox {
         require_ready: bool,
         op: impl FnOnce(&mut crate::hypervisor::virtual_machine::kvm::SmpSandbox) -> Result<T>,
     ) -> Result<T> {
-        if let Backend::Smp(cpu, _) = &mut self.backend {
+        if let Backend::Smp(smp, _) = &mut self.backend
+            && let SmpSandboxBackend::Kvm(cpu) = &mut **smp
+        {
             if require_ready && !self.status.is_ready() {
                 return Err(HyperlightError::UnrecoverableSandbox);
             }
@@ -341,7 +472,9 @@ impl Sandbox {
     /// Return cumulative host call, VM exit, and IPI counters for an x86-64 KVM SMP sandbox.
     pub fn kvm_smp_exit_stats(&self) -> Result<super::snapshot::KvmSmpExitStats> {
         #[cfg(all(kvm, target_arch = "x86_64"))]
-        if let Backend::Smp(cpu, _) = &self.backend {
+        if let Backend::Smp(smp, _) = &self.backend
+            && let SmpSandboxBackend::Kvm(cpu) = &**smp
+        {
             return Ok(cpu.exit_stats());
         }
         Err(HyperlightError::NotSupported {
@@ -349,10 +482,38 @@ impl Sandbox {
         })
     }
 
+    /// Return cumulative host call, VM exit, and IPI counters for an x86-64 MSHV SMP sandbox.
+    pub fn mshv_smp_exit_stats(&self) -> Result<super::snapshot::KvmSmpExitStats> {
+        #[cfg(all(mshv3, target_arch = "x86_64"))]
+        if let Backend::Smp(smp, _) = &self.backend
+            && let SmpSandboxBackend::Mshv(cpu) = &**smp
+        {
+            return Ok(cpu.exit_stats());
+        }
+        Err(HyperlightError::NotSupported {
+            reason: "MSHV SMP exit counters require an x86-64 MSHV SMP sandbox",
+        })
+    }
+
+    /// Return cumulative host call, VM exit, and IPI counters for an x86-64 WHP SMP sandbox.
+    pub fn whp_smp_exit_stats(&self) -> Result<super::snapshot::KvmSmpExitStats> {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if let Backend::Smp(smp, _) = &self.backend
+            && let SmpSandboxBackend::Whp(cpu) = &**smp
+        {
+            return Ok(cpu.exit_stats());
+        }
+        Err(HyperlightError::NotSupported {
+            reason: "WHP SMP exit counters require an x86-64 WHP SMP sandbox",
+        })
+    }
+
     /// Return cumulative host call, VM exit, and IPI counters for a macOS HVF SMP sandbox.
     pub fn hvf_smp_exit_stats(&self) -> Result<super::snapshot::KvmSmpExitStats> {
         #[cfg(all(hvf, target_arch = "aarch64"))]
-        if let Backend::Smp(cpu, _) = &self.backend {
+        if let Backend::Smp(smp, _) = &self.backend
+            && let SmpSandboxBackend::Hvf(cpu) = &**smp
+        {
             return Ok(cpu.exit_stats());
         }
         Err(HyperlightError::NotSupported {
@@ -360,13 +521,23 @@ impl Sandbox {
         })
     }
 
-    #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+    /// Return cumulative host call, VM exit, and IPI counters for any SMP sandbox.
+    pub fn smp_exit_stats(&self) -> Option<super::snapshot::KvmSmpExitStats> {
+        #[cfg(smp_backend)]
+        if let Backend::Smp(smp, _) = &self.backend {
+            return Some(smp.exit_stats());
+        }
+        None
+    }
+
+    #[cfg(smp_backend)]
     #[allow(deprecated)]
     pub(crate) fn from_smp(
-        cpu: SmpSandboxBackend,
+        cpu: impl Into<SmpSandboxBackend>,
         config: super::SandboxConfiguration,
         timeout: std::time::Duration,
     ) -> Self {
+        let cpu = cpu.into();
         Self {
             host_funcs: cpu.registry().clone(),
             backend: Backend::Smp(Box::new(cpu), timeout),
@@ -1152,7 +1323,7 @@ impl Sandbox {
         let old = std::mem::replace(self, recreated);
         match old.backend {
             Backend::Single(cpu) => self.backend.single_mut()?.vm.adopt_interrupt_handle(cpu.vm),
-            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+            #[cfg(smp_backend)]
             Backend::Smp(..) => unreachable!("checked above"),
         }
         Ok(())
@@ -1517,7 +1688,7 @@ impl Sandbox {
         return_types: &[ValueType],
     ) -> Result<Values> {
         self.check_ready()?;
-        #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+        #[cfg(smp_backend)]
         if let Backend::Smp(cpu, timeout) = &mut self.backend {
             let deadline = std::time::Instant::now()
                 .checked_add(*timeout)
@@ -1676,7 +1847,7 @@ impl Sandbox {
     pub fn interrupt_handle(&self) -> Arc<dyn InterruptHandle> {
         match &self.backend {
             Backend::Single(cpu) => cpu.vm.interrupt_handle(),
-            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+            #[cfg(smp_backend)]
             Backend::Smp(cpu, _) => cpu.interrupt_handle(),
         }
     }
@@ -1723,7 +1894,7 @@ impl Sandbox {
             Backend::Single(cpu) => {
                 crate::hypervisor::crashdump::generate_crashdump(&cpu.vm, &mut cpu.mem_mgr, None)
             }
-            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+            #[cfg(smp_backend)]
             Backend::Smp(smp, _) => smp.generate_crashdump(None),
         }
     }
@@ -1742,7 +1913,7 @@ impl Sandbox {
             Backend::Single(cpu) => {
                 crate::hypervisor::crashdump::generate_crashdump(&cpu.vm, &mut cpu.mem_mgr, dir)
             }
-            #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+            #[cfg(smp_backend)]
             Backend::Smp(smp, _) => smp.generate_crashdump(dir),
         }
     }

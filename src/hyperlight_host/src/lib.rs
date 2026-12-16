@@ -116,6 +116,12 @@ pub use hypervisor::virtual_machine::is_hypervisor_present;
 /// Reusable sealed initrd archive for Linux x86-64 KVM SMP sandboxes.
 #[cfg(all(kvm, target_arch = "x86_64"))]
 pub use hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd;
+/// Reusable sealed initrd archive for Linux x86-64 MSHV SMP sandboxes.
+#[cfg(all(mshv3, target_arch = "x86_64"))]
+pub use hypervisor::virtual_machine::mshv::SealedMshvSmpInitrd;
+/// Reusable sealed initrd archive for Windows x86-64 WHP SMP sandboxes.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub use hypervisor::virtual_machine::whp::SealedWhpSmpInitrd;
 /// How writable guest memory is cleared during snapshot restore.
 pub use sandbox::MemoryResetStrategy;
 /// Deprecated name for [`Sandbox`].

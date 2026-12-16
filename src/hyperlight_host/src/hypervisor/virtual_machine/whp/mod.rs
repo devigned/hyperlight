@@ -9,6 +9,8 @@ use crate::hypervisor::wrappers::HandleWrapper;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 #[cfg(target_arch = "x86_64")]
+pub use x86_64::SealedWhpSmpInitrd;
+#[cfg(target_arch = "x86_64")]
 pub(crate) use x86_64::*;
 
 #[cfg(target_arch = "aarch64")]

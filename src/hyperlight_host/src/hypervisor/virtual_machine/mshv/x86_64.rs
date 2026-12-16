@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+pub(crate) mod smp;
 #[cfg(gdb)]
 use std::fmt::Debug;
 #[cfg(feature = "hw-interrupts")]
@@ -31,6 +32,8 @@ use mshv_bindings::{
 #[cfg(feature = "hw-interrupts")]
 use mshv_ioctls::InterruptRequest;
 use mshv_ioctls::{Mshv, VcpuFd, VmFd};
+pub use smp::SealedMshvSmpInitrd;
+pub(crate) use smp::SmpSandbox;
 use tracing::{Span, instrument};
 #[cfg(feature = "trace_guest")]
 use tracing_opentelemetry::OpenTelemetrySpanExt;
