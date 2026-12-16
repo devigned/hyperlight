@@ -24,7 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add linear single-use 1-to-1 stopped-machine live move (`PausedMachine`, `StoppedMoveGuestProfile`, `FrozenContinuation`, `Sandbox::{pause_kvm_smp, resume_paused_kvm_smp, move_kvm_smp}`, and `SandboxBuilder::{restore_paused_kvm_smp, restore_paused_kvm_smp_with_sealed_initrd}`) with sparse 4 KiB zero-page elision and persistent `InterruptHandle` cancellation. See [SMP ABI](docs/smp-abi.md).
 * Add `register_concurrent_host_function` and `SandboxBuilder::concurrent_host_function` to run `Fn + Send + Sync` host functions concurrently across vCPUs while keeping `FnMut` registrations serialized per function.
 * Add `SandboxBuilder::build_hvf_smp`, `build_hvf_smp_with_initrd`, `build_hvf_smp_with_sealed_initrd`, `SealedHvfSmpInitrd`, and `Sandbox::hvf_smp_exit_stats` to run 2 to 8 vCPU AArch64 SMP ELF guests on macOS Apple Silicon HVF with `TPIDRRO_EL0` vCPU identity, `VcpuIpiControl` paravirtualized IPIs, and file-backed copy-on-write image segments. See [SMP ABI](docs/smp-abi.md).
-* Add multi-vCPU ELF `ET_CORE` crashdumps (`crashdump` feature) and multi-thread all-stop GDB debugging (`gdb` feature in debug builds) across x86-64 and AArch64, covering single-vCPU sandboxes as well as 2 to 8 vCPU Linux x86-64 KVM and macOS Apple Silicon HVF SMP sandboxes. See [SMP ABI](docs/smp-abi.md).
+* Add `SandboxBuilder::build_mshv_smp`, `build_mshv_smp_with_initrd`, `build_mshv_smp_with_cpl0_syscalls`, `build_mshv_smp_with_sealed_initrd`, `SealedMshvSmpInitrd`, `SandboxBuilder::build_whp_smp`, `build_whp_smp_with_initrd`, `build_whp_smp_with_cpl0_syscalls`, `build_whp_smp_with_sealed_initrd`, `SealedWhpSmpInitrd`, and `Sandbox::{mshv_smp_exit_stats, whp_smp_exit_stats, smp_exit_stats}` to run 2 to 8 vCPU x86-64 SMP ELF guests on Linux MSHV and Windows WHP. See [SMP ABI](docs/smp-abi.md).
+* Add multi-vCPU ELF `ET_CORE` crashdumps (`crashdump` feature) and multi-thread all-stop GDB debugging (`gdb` feature in debug builds) across x86-64 and AArch64, covering single-vCPU sandboxes as well as 2 to 8 vCPU Linux x86-64 KVM, Linux x86-64 MSHV, Windows x86-64 WHP, and macOS Apple Silicon HVF SMP sandboxes. See [SMP ABI](docs/smp-abi.md).
 
 ### Changed
 * **Breaking:** Windows `HandleWrapper` conversions use raw handles (`*mut c_void`)
@@ -60,6 +61,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Saves reject nonregular or wrong-length memory blobs. Ordinary saves trust
   declared digests. Checked saves reject content mismatches without repair.
 * `SharedMemory::with_exclusivity` lends a mutable byte slice for the duration of the callback, and `GuestSharedMemory::execution_lock` exposes the guest execution lock.
+* Windows `SurrogateProcessManager` defaults `HYPERLIGHT_INITIAL_SURROGATES` to `0`, spawning `hyperlight_surrogate.exe` processes lazily on demand up to `HYPERLIGHT_MAX_SURROGATES` instead of pre-spawning `512` processes at first initialization. WHP guest memory mappings also advise `WHvAdviseGpaRange` (`WHvAdviseGpaRangeCodePopulate`) when supported by the host OS to populate SLAT entries up front and avoid per-page first-touch hypervisor exits.
 
 ### Removed
 * **Breaking:** The `TryFrom<ParameterValue>` and `TryFrom<ReturnValue>` impls of value types such as `i32` and `String`. Use `SupportedType::from_value`.

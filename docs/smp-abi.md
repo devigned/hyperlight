@@ -7,8 +7,9 @@ smp-abi - multi-vCPU guest/host contract
 ## DESCRIPTION
 
 This page describes the multi-vCPU guest and host contract on Linux
-x86-64 KVM and macOS Apple Silicon HVF. The single-vCPU layout and port
-behavior are unchanged when `num_vcpus == 1`.
+x86-64 KVM, Linux x86-64 MSHV, Windows x86-64 WHP, and macOS Apple
+Silicon HVF. The single-vCPU layout and port behavior are unchanged when
+`num_vcpus == 1`.
 
 ### Capability note
 
@@ -193,6 +194,39 @@ onto fresh zeroed destination mappings, merges harvested
 `KVM_GET_DIRTY_LOG` bits back into source `HostCow` backings, and
 pre-marks written destination `HostCow` pages dirty so subsequent resets
 remain exact.
+
+### Linux x86-64 MSHV and Windows x86-64 WHP
+
+`SandboxBuilder::build_mshv_smp`, `build_mshv_smp_with_initrd`,
+`build_mshv_smp_with_cpl0_syscalls`, and
+`build_mshv_smp_with_sealed_initrd` boot an x86-64 SMP ELF with 2 to 8
+vCPUs on Linux `/dev/mshv` (`MSHV_PT_BIT_LAPIC`). `SealedMshvSmpInitrd`
+(`new` or `from_file`) stages a page-padded read-only archive and its
+SHA-256 digest in host-pinnable shared memory for mapping at
+`0xFEF00000` or `0x100000000`. Physical xAPIC IPIs (`32..=255`) inject
+through `mshv_request_virtual_interrupt`, and host kicks signal worker
+threads via `SIGRTMIN + offset`.
+
+`SandboxBuilder::build_whp_smp`, `build_whp_smp_with_initrd`,
+`build_whp_smp_with_cpl0_syscalls`, and
+`build_whp_smp_with_sealed_initrd` boot an x86-64 SMP ELF with 2 to 8
+VPs on Windows Hypervisor Platform (`WHvPartitionPropertyCodeProcessorCount`
+and `WHvX64LocalApicEmulationModeXApic`). `SealedWhpSmpInitrd` (`new` or
+`from_file`) stages a page-padded read-only archive in a file-mapping
+section shared across all VPs through the partition's surrogate process
+(or `WHvMapGpaRange` when `HYPERLIGHT_MAX_SURROGATES=0`). When
+`WHvAdviseGpaRange` is available, WHP pre-populates SLAT entries for
+mapped guest spans at partition setup. Physical xAPIC IPIs inject
+through `WHvRequestInterrupt`, and host kicks cancel active VPs via
+`WHvCancelRunVirtualProcessor` under a partition teardown lock.
+
+Both backends share the x86-64 SMP Stage-1 page tables (`0xFEE00000`
+supervisor UC/NX xAPIC page), `MSR_TSC_AUX` vCPU identity,
+`_hyperlight_cpl0_syscall_v1` validation, inline BSP 0 plus persistent
+`ApPool` execution, and
+`Sandbox::{mshv_smp_exit_stats, whp_smp_exit_stats, smp_exit_stats}`
+counters. `PausedMachine` live move remains Linux KVM-only and returns
+`NotSupported` on MSHV and WHP.
 
 ### macOS Apple Silicon HVF
 
