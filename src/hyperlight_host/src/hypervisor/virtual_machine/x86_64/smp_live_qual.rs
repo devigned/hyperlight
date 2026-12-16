@@ -1496,33 +1496,53 @@ fn qual_unikraft_elfloader_python_and_futexping_4vcpu() {
     );
     assert_eq!(hex::encode(Sha256::digest(&futexping)), FUTEXPING_SHA256);
 
-    // 1. Native Unikraft SMP `futexping` cross-vCPU futex ping-pong (4 workers across 2 vCPUs).
+    // 1. Native Unikraft SMP `futexping` cross-vCPU futex ping-pong across 4 vCPUs.
+    // Unpinned worker pairs can finish all 64 in-memory rounds on one fast vCPU
+    // (`exited == Some(1)` with `forward=64/64/64 reverse=64/64/64`) if the host
+    // preempts peer vCPUs during `pthread_create`, so allow up to 4 attempts for
+    // multi-CPU worker spread while failing immediately on any futex error.
     {
-        let (harness, funcs) = UnikraftHarness::new(0, 0, "futexping");
-        let t0 = Instant::now();
-        let mut sb = build_smp(
-            unikraft_base_builder(futexping, 2, funcs),
-            Duration::from_secs(30),
-        )
-        .unwrap();
-        let mut next_async: Option<Vec<u8>> = None;
-        for _ in 0..256 {
-            if harness.state.lock().exited.is_some() {
+        let mut spread_ok = false;
+        for attempt in 1..=4 {
+            let (harness, funcs) = UnikraftHarness::new(0, 0, "futexping");
+            let t0 = Instant::now();
+            let mut sb = build_smp(
+                unikraft_base_builder(futexping.clone(), 4, funcs),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            let mut next_async: Option<Vec<u8>> = None;
+            for _ in 0..256 {
+                if harness.state.lock().exited.is_some() {
+                    break;
+                }
+                let report: Vec<u8> = if let Some(batch) = next_async.take() {
+                    sb.call("step_async", (batch,)).unwrap()
+                } else {
+                    sb.call("step", ()).unwrap()
+                };
+                next_async = harness.process_halt_report(&report).unwrap();
+            }
+            let stdout = String::from_utf8_lossy(&harness.state.lock().stdout).into_owned();
+            let exited = harness.state.lock().exited;
+            println!(
+                "futexping (4 vCPUs, attempt {attempt}, {:?}): {}",
+                t0.elapsed(),
+                stdout.trim()
+            );
+            assert!(
+                stdout.contains("error 0 forward=64/64/64 reverse=64/64/64"),
+                "futexping worker error: {stdout}"
+            );
+            if exited == Some(0) && stdout.contains("smptest: PASS") {
+                spread_ok = true;
                 break;
             }
-            let report: Vec<u8> = if let Some(batch) = next_async.take() {
-                sb.call("step_async", (batch,)).unwrap()
-            } else {
-                sb.call("step", ()).unwrap()
-            };
-            next_async = harness.process_halt_report(&report).unwrap();
+            assert_eq!(exited, Some(1), "unexpected futexping exit: {stdout}");
         }
-        let stdout = String::from_utf8_lossy(&harness.state.lock().stdout).into_owned();
-        println!("futexping (4 vCPUs, {:?}): {}", t0.elapsed(), stdout.trim());
-        assert_eq!(harness.state.lock().exited, Some(0), "stdout={stdout}");
         assert!(
-            stdout.contains("smptest: PASS"),
-            "expected smptest: PASS in {stdout:?}"
+            spread_ok,
+            "futexping never spread across >=2 vCPUs in 4 attempts"
         );
     }
 

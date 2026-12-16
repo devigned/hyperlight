@@ -19,7 +19,7 @@ use windows_result::WIN32_ERROR;
 
 use super::{
     NoSurrogateGuard, WHvMapGpaRange2Func, WhpVm, msr_to_whv_register_name,
-    try_load_whv_map_gpa_range2,
+    try_load_whv_map_gpa_range2, whp_advise_gpa_populate,
 };
 use crate::bindings::*;
 use crate::hypervisor::epoch::{Epoch, EpochKicker, IpiPacer, IpiPrep};
@@ -272,7 +272,7 @@ impl Partition {
                 unsafe {
                     WHvMapGpaRange(partition, host_addr, gpa, len as u64, flags)
                         .ok()
-                        .map_err(|e| new_error!("WHvMapGpaRange({gpa:#x}, {len:#x}): {e}"))
+                        .map_err(|e| new_error!("WHvMapGpaRange({gpa:#x}, {len:#x}): {e}"))?;
                 }
             }
             Some(surrogate) => {
@@ -307,9 +307,10 @@ impl Partition {
                         windows_result::Error::from_hresult(hr)
                     ));
                 }
-                Ok(())
             }
         }
+        whp_advise_gpa_populate(partition, gpa, len, flags);
+        Ok(())
     }
 
     fn send_ipi(
