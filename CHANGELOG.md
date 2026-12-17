@@ -62,6 +62,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   declared digests. Checked saves reject content mismatches without repair.
 * `SharedMemory::with_exclusivity` lends a mutable byte slice for the duration of the callback, and `GuestSharedMemory::execution_lock` exposes the guest execution lock.
 * Windows `SurrogateProcessManager` defaults `HYPERLIGHT_INITIAL_SURROGATES` to `0`, spawning `hyperlight_surrogate.exe` processes lazily on demand up to `HYPERLIGHT_MAX_SURROGATES` instead of pre-spawning `512` processes at first initialization. WHP guest memory mappings also advise `WHvAdviseGpaRange` (`WHvAdviseGpaRangeCodePopulate`) when supported by the host OS to populate SLAT entries up front and avoid per-page first-touch hypervisor exits.
+* Linux x86-64 KVM stages `SealedKvmSmpInitrd` in 2 MiB-aligned `PROT_READ` anonymous THP memory (`MADV_HUGEPAGE`, `MADV_POPULATE_WRITE`, `mprotect(PROT_READ)`), aligns Unix `map_file_cow` and macOS HVF guest mappings modulo `2 MiB`, and pre-populates Stage-2 EPT entries via `KVM_PRE_FAULT_MEMORY` (Linux 6.8+) across read-only image/initrd slots, cold-boot page-table and transport/metadata scratch windows, and non-zero `PausedMachine` restore runs.
 
 ### Removed
 * **Breaking:** The `TryFrom<ParameterValue>` and `TryFrom<ReturnValue>` impls of value types such as `i32` and `String`. Use `SupportedType::from_value`.

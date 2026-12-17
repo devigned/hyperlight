@@ -52,8 +52,9 @@ pub(super) struct Image {
     tables: Box<[u8]>,
 }
 
-/// Immutable page-padded initrd archive sealed once into a read-only `memfd`
-/// with a precomputed SHA-256 digest for zero-copy reuse across KVM SMP sandboxes.
+/// Immutable page-padded initrd archive backed by a 2 MiB-aligned read-only
+/// anonymous THP mapping (`PROT_NONE` guarded) with a precomputed SHA-256
+/// digest for zero-copy reuse across KVM SMP sandboxes.
 #[derive(Clone, Debug)]
 pub struct SealedKvmSmpInitrd {
     memory: ReadonlySharedMemory,
@@ -71,13 +72,17 @@ impl SealedKvmSmpInitrd {
         check_sealed_initrd_lengths(orig_len)
     }
 
-    /// Seal `bytes` once into an immutable page-padded `memfd` and cache its SHA-256 digest.
+    /// Stage `bytes` once into an immutable page-padded 2 MiB-aligned read-only
+    /// mapping and cache its SHA-256 digest.
     pub fn new(bytes: &[u8]) -> Result<Self> {
         use sha2::{Digest, Sha256};
 
         let orig_len = bytes.len();
         let padded_len = Self::check_lengths(orig_len)?;
-        let (memory, _) = ReadonlySharedMemory::sealed_padded(bytes, padded_len)?;
+        let memory = ReadonlySharedMemory::anon_hugepage_with_writer(padded_len, |dst| {
+            dst[..orig_len].copy_from_slice(bytes);
+            Ok(())
+        })?;
         let mut hasher = Sha256::new();
         hasher.update(bytes);
         let pad = padded_len - orig_len;
@@ -91,11 +96,10 @@ impl SealedKvmSmpInitrd {
         })
     }
 
-    /// Stream `path` into an immutable page-padded `memfd` and cache its SHA-256 digest
-    /// without buffering the entire archive on the host heap.
+    /// Stream `path` into an immutable page-padded 2 MiB-aligned read-only
+    /// mapping and cache its SHA-256 digest without an extra heap copy.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
         use std::io::Read;
-        use std::os::unix::fs::FileExt;
 
         use sha2::{Digest, Sha256};
 
@@ -103,37 +107,17 @@ impl SealedKvmSmpInitrd {
         let orig_len = usize::try_from(src.metadata()?.len())
             .map_err(|_| new_error!("SMP initrd file exceeds addressable range"))?;
         let padded_len = Self::check_lengths(orig_len)?;
-        let page = page_size::get();
         let mut hasher = Sha256::new();
-        let (memory, _) = ReadonlySharedMemory::sealed_with_writer(padded_len, |dst| {
-            let mut buf = vec![0u8; 16 * page];
-            let mut tail = vec![0u8; page];
+        let memory = ReadonlySharedMemory::anon_hugepage_with_writer(padded_len, |dst| {
             let mut written = 0usize;
             while written < orig_len {
-                let want = (orig_len - written).min(buf.len());
-                let mut filled = 0usize;
-                while filled < want {
-                    let n = src.read(&mut buf[filled..want])?;
-                    if n == 0 {
-                        return Err(new_error!("SMP initrd file truncated during seal"));
-                    }
-                    filled += n;
+                let end = (written + (2 << 20)).min(orig_len);
+                let n = src.read(&mut dst[written..end])?;
+                if n == 0 {
+                    return Err(new_error!("SMP initrd file truncated during seal"));
                 }
-                hasher.update(&buf[..filled]);
-                for (i, chunk) in buf[..filled].chunks(page).enumerate() {
-                    if !chunk.iter().any(|&b| b != 0) {
-                        continue;
-                    }
-                    let off = (written + i * page) as u64;
-                    if chunk.len() == page {
-                        dst.write_all_at(chunk, off)?;
-                    } else {
-                        tail[..chunk.len()].copy_from_slice(chunk);
-                        tail[chunk.len()..].fill(0);
-                        dst.write_all_at(&tail, off)?;
-                    }
-                }
-                written += filled;
+                hasher.update(&dst[written..written + n]);
+                written += n;
             }
             if src.read(&mut [0u8; 1])? != 0 {
                 return Err(new_error!("SMP initrd file grew during seal"));
@@ -170,6 +154,11 @@ impl SealedKvmSmpInitrd {
     pub(super) fn as_padded_slice(&self) -> &[u8] {
         self.memory.as_slice()
     }
+
+    #[cfg(test)]
+    pub(super) fn base_addr(&self) -> usize {
+        self.memory.base_addr()
+    }
 }
 
 #[derive(Clone)]
@@ -182,6 +171,10 @@ pub(super) struct Initrd {
 impl Initrd {
     pub(super) const fn gpa_and_sha256(&self) -> (u64, [u8; 32]) {
         (self.gpa, self.sha256)
+    }
+
+    pub(super) fn gpa_and_len(&self) -> (u64, usize) {
+        (self.gpa, self.memory.mem_size())
     }
 
     #[cfg(crashdump)]
@@ -265,6 +258,10 @@ impl Image {
 
     pub(super) fn initialize_scratch(&self, scratch: &mut ExclusiveSharedMemory) -> Result<()> {
         initialize_x86_smp_scratch(&self.layout, &self.tables, scratch)
+    }
+
+    pub(super) fn tables_len(&self) -> usize {
+        self.tables.len()
     }
 
     pub(super) fn segments(&self) -> &[(Range<usize>, BasicMapping)] {
@@ -417,7 +414,7 @@ impl Image {
                 .map_err(|e| new_error!("map SMP image slot {}: {e}", slot.slot))?;
         }
         if let Some(initrd) = initrd {
-            let backing = partition.initrd.insert(initrd.memory.clone());
+            let (_, backing) = partition.initrd.insert((initrd.gpa, initrd.memory.clone()));
             let slot = kvm_userspace_memory_region {
                 slot: u32::try_from(self.segments.len() + 1)?,
                 flags: KVM_MEM_READONLY,
@@ -430,6 +427,25 @@ impl Image {
                 .map_err(|e| new_error!("map SMP initrd: {e}"))?;
         }
         Ok(partition)
+    }
+
+    /// Pre-populate Stage-2 EPT entries for immutable `KVM_MEM_READONLY` image
+    /// segments and any attached `initrd` without touching `KVM_MEM_LOG_DIRTY_PAGES`
+    /// writable segments.
+    pub(super) fn pre_fault_readonly_ept(
+        &self,
+        vcpu0: &kvm_ioctls::VcpuFd,
+        initrd_span: Option<(u64, usize)>,
+    ) {
+        let code_gpa = self.layout.get_guest_code_gpa() as u64;
+        for (r, perms) in &self.segments {
+            if !perms.writable {
+                super::super::pre_fault_gpa_range(vcpu0, code_gpa + r.start as u64, r.len());
+            }
+        }
+        if let Some((gpa, len)) = initrd_span {
+            super::super::pre_fault_gpa_range(vcpu0, gpa, len);
+        }
     }
 
     /// Stage same-GPA ELF memslots from sparse stopped-machine pages, pre-marking
@@ -539,7 +555,7 @@ impl Image {
         }
         partition.image = Some(backing);
         if let Some(initrd) = initrd {
-            let mem = partition.initrd.insert(initrd.memory.clone());
+            let (_, mem) = partition.initrd.insert((initrd.gpa, initrd.memory.clone()));
             let slot = kvm_userspace_memory_region {
                 slot: u32::try_from(self.segments.len() + 1)?,
                 flags: KVM_MEM_READONLY,

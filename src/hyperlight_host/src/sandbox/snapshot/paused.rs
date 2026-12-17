@@ -706,6 +706,33 @@ impl SparsePageBlob {
         self.total_len
     }
 
+    /// Yield 4 KiB-aligned `(gpa, byte_len)` spans for each full-page non-zero
+    /// run relative to 4 KiB-aligned `base_gpa`.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+    pub(crate) fn nonzero_gpa_ranges(
+        &self,
+        base_gpa: u64,
+    ) -> impl Iterator<Item = (u64, usize)> + '_ {
+        let total_len = if base_gpa.is_multiple_of(PAGE_SIZE as u64) {
+            self.total_len
+        } else {
+            0
+        };
+        self.runs.iter().filter_map(move |run| {
+            let byte_off = (run.start_page as usize).checked_mul(PAGE_SIZE)?;
+            let max_rem = total_len.checked_sub(byte_off)?;
+            let run_len = ((run.page_count as usize)
+                .checked_mul(PAGE_SIZE)?
+                .min(max_rem))
+                & !(PAGE_SIZE - 1);
+            if run_len == 0 {
+                return None;
+            }
+            let run_gpa = base_gpa.checked_add(byte_off as u64)?;
+            Some((run_gpa, run_len))
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn runs(&self) -> &[SparsePageRun] {
         &self.runs
@@ -2769,5 +2796,21 @@ mod tests {
                 prop_assert_eq!(dirty_page_indices(&dirty, page_tags.len()), expected_dirty);
             }
         }
+    }
+
+    #[test]
+    fn sparse_nonzero_gpa_ranges_tracks_coalesced_runs_and_omits_subpage_tail() {
+        let mut raw = vec![0u8; 4 * PAGE_SIZE + 512];
+        raw[PAGE_SIZE] = 1;
+        raw[2 * PAGE_SIZE + 10] = 2;
+        raw[3 * PAGE_SIZE + 5] = 4;
+        raw[4 * PAGE_SIZE + 100] = 3;
+        let blob = SparsePageBlob::from_slice(&raw).unwrap();
+        let ranges: Vec<(u64, usize)> = blob.nonzero_gpa_ranges(0x1_0000_0000).collect();
+        assert_eq!(
+            ranges,
+            vec![(0x1_0000_0000 + PAGE_SIZE as u64, 3 * PAGE_SIZE)]
+        );
+        assert!(blob.nonzero_gpa_ranges(0x1_0000_0001).next().is_none());
     }
 }

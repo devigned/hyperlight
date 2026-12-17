@@ -36,11 +36,18 @@ use crate::log_then_return;
 
 type Result<T> = core::result::Result<T, SharedMemoryError>;
 
-/// KVM and MSHV map guest memory with 2 MiB pages only when the host backs
-/// it with huge pages and its host and guest addresses are equal modulo this
+/// KVM, MSHV, and Apple Silicon HVF map guest memory with 2 MiB pages or
+/// contiguous Stage-2 blocks when host and guest addresses match modulo this
 /// size.
 #[cfg(unix)]
 pub(crate) const GUEST_MEMORY_ALIGNMENT: usize = 0x20_0000;
+
+/// Linux `<linux/mman.h>` `MADV_POPULATE_READ` (kernel 5.14+).
+#[cfg(all(kvm, target_arch = "x86_64", not(miri), not(loom)))]
+const LINUX_MADV_POPULATE_READ: libc::c_int = 22;
+/// Linux `<linux/mman.h>` `MADV_POPULATE_WRITE` (kernel 5.14+).
+#[cfg(all(kvm, target_arch = "x86_64", not(miri), not(loom)))]
+const LINUX_MADV_POPULATE_WRITE: libc::c_int = 23;
 
 #[cfg(all(target_os = "linux", not(miri), not(loom)))]
 fn hint_hugepages(ptr: *mut u8, len: usize) {
@@ -48,6 +55,31 @@ fn hint_hugepages(ptr: *mut u8, len: usize) {
         // SAFETY: `ptr..ptr + len` is a live page-aligned mapping owned by the caller,
         // and `MADV_HUGEPAGE` is an advisory kernel hint that preserves mapping contents.
         let _ = unsafe { libc::madvise(ptr.cast(), len, libc::MADV_HUGEPAGE) };
+    }
+}
+
+/// Fault read-only host PTEs into `ptr..ptr + len` in one kernel pass on Linux 5.14+.
+#[cfg(all(kvm, target_arch = "x86_64"))]
+pub(crate) fn populate_read_pages(ptr: *mut u8, len: usize) {
+    #[cfg(all(not(miri), not(loom)))]
+    if len != 0 {
+        // SAFETY: `ptr..ptr + len` is a live readable host mapping owned by the caller,
+        // and `MADV_POPULATE_READ` preserves contents while gracefully failing with
+        // `EINVAL` on pre-5.14 kernels.
+        let _ = unsafe { libc::madvise(ptr.cast(), len, LINUX_MADV_POPULATE_READ) };
+    }
+    #[cfg(any(miri, loom))]
+    let _ = (ptr, len);
+}
+
+#[cfg(all(kvm, target_arch = "x86_64", not(miri), not(loom)))]
+fn populate_write_pages(ptr: *mut u8, len: usize) {
+    if len != 0 {
+        // SAFETY: `ptr..ptr + len` is a live private read-write mapping owned
+        // exclusively by the caller before `freeze`, and `MADV_POPULATE_WRITE`
+        // preserves initialized bytes while faulting unpopulated pages as writable
+        // anonymous pages (or returning `EINVAL` on pre-5.14 kernels).
+        let _ = unsafe { libc::madvise(ptr.cast(), len, LINUX_MADV_POPULATE_WRITE) };
     }
 }
 
@@ -766,7 +798,7 @@ impl ExclusiveSharedMemory {
     /// Like [`Self::new`], but [`SharedMemory::base_addr`] equals `gpa` modulo
     /// [`GUEST_MEMORY_ALIGNMENT`] when `min_size_bytes` is at least that size
     /// and `gpa` is host-page aligned.
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(unix, not(miri)))]
     #[instrument(skip_all, parent = Span::current(), level= "Trace")]
     pub(crate) fn new_for_gpa(min_size_bytes: usize, gpa: u64) -> Result<Self> {
         let gpa = gpa as usize;
@@ -776,8 +808,8 @@ impl ExclusiveSharedMemory {
         Self::new_with_offset(min_size_bytes, Some(gpa % GUEST_MEMORY_ALIGNMENT))
     }
 
-    /// Like [`Self::new`]. Only Linux hosts align the memory.
-    #[cfg(not(all(target_os = "linux", not(miri))))]
+    /// Like [`Self::new`]. Windows and Miri allocate without Unix `mmap` padding.
+    #[cfg(not(all(unix, not(miri))))]
     pub(crate) fn new_for_gpa(min_size_bytes: usize, _gpa: u64) -> Result<Self> {
         Self::new(min_size_bytes)
     }
@@ -1995,10 +2027,10 @@ fn map_file_range(
 
     let fd = file.as_raw_fd();
     let page = page_size::get();
-    #[cfg(all(target_os = "linux", not(miri), not(loom)))]
+    #[cfg(all(unix, not(miri), not(loom)))]
     let align_offset =
         (len >= GUEST_MEMORY_ALIGNMENT).then_some((offset as usize) % GUEST_MEMORY_ALIGNMENT);
-    #[cfg(not(all(target_os = "linux", not(miri), not(loom))))]
+    #[cfg(not(all(unix, not(miri), not(loom))))]
     let align_offset: Option<usize> = None;
 
     let reserve_size = match align_offset {
@@ -2435,8 +2467,39 @@ impl ReadonlySharedMemory {
         };
         #[cfg(all(target_os = "linux", not(miri), not(loom)))]
         hint_hugepages(memory.base_ptr(), padded_len);
+        populate_read_pages(memory.base_ptr(), padded_len);
         sync_instr_cache(&memory, padded_len)?;
         Ok((memory, file))
+    }
+
+    /// Allocate a 2 MiB-aligned anonymous mapping surrounded by `PROT_NONE`
+    /// guard pages, advise `MADV_HUGEPAGE`, initialize its bytes via
+    /// `populate`, fault writable backing pages via `MADV_POPULATE_WRITE`, and
+    /// mark the mapping `PROT_READ`.
+    pub(crate) fn anon_hugepage_with_writer(
+        padded_len: usize,
+        populate: impl FnOnce(&mut [u8]) -> crate::Result<()>,
+    ) -> crate::Result<Self> {
+        let page = page_size::get();
+        if padded_len == 0 || !padded_len.is_multiple_of(page) {
+            return Err(SharedMemoryError::MemoryRequest(padded_len, 0, usize::MAX, page).into());
+        }
+        let mut anon = ExclusiveSharedMemory::new_for_gpa(padded_len, 0)?;
+        populate(anon.as_mut_slice())?;
+        #[cfg(all(not(miri), not(loom)))]
+        {
+            populate_write_pages(anon.base_ptr(), padded_len);
+            // SAFETY: `anon.base_ptr()..anon.base_ptr() + padded_len` is a live
+            // page-aligned mapping owned exclusively by `anon` between its
+            // leading and trailing `PROT_NONE` guard pages.
+            if unsafe { libc::mprotect(anon.base_ptr().cast(), padded_len, libc::PROT_READ) } != 0 {
+                return Err(SharedMemoryError::MprotectFailed(
+                    Error::last_os_error().raw_os_error(),
+                )
+                .into());
+            }
+        }
+        Ok(anon.freeze(padded_len)?)
     }
 }
 
@@ -2630,11 +2693,12 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_os = "linux", not(miri)))]
+    #[cfg(all(unix, not(miri)))]
     fn new_for_gpa_matches_gpa_offset() {
         use super::GUEST_MEMORY_ALIGNMENT;
 
         let page = page_size::get();
+        #[cfg(target_os = "linux")]
         let pid = std::process::id().try_into().unwrap();
         for offset in [
             0,
@@ -2654,23 +2718,26 @@ mod tests {
                 assert_eq!(eshm.mem_size(), size);
                 eshm.as_mut_slice()[0] = 1;
                 eshm.as_mut_slice()[size - 1] = 2;
-                let maps = proc_maps::get_process_maps(pid).unwrap();
-                let guarded = |addr: usize| {
-                    maps.iter().any(|m| {
-                        (m.start()..m.start() + m.size()).contains(&addr)
-                            && !m.is_read()
-                            && !m.is_write()
-                            && !m.is_exec()
-                    })
-                };
-                let reservation = &eshm.region._reservation;
-                let start = reservation.base as usize;
-                let end = start + reservation.len;
-                for addr in (start..base)
-                    .step_by(page)
-                    .chain((base + size..end).step_by(page))
+                #[cfg(target_os = "linux")]
                 {
-                    assert!(guarded(addr), "unguarded page at {addr:#x}");
+                    let maps = proc_maps::get_process_maps(pid).unwrap();
+                    let guarded = |addr: usize| {
+                        maps.iter().any(|m| {
+                            (m.start()..m.start() + m.size()).contains(&addr)
+                                && !m.is_read()
+                                && !m.is_write()
+                                && !m.is_exec()
+                        })
+                    };
+                    let reservation = &eshm.region._reservation;
+                    let start = reservation.base as usize;
+                    let end = start + reservation.len;
+                    for addr in (start..base)
+                        .step_by(page)
+                        .chain((base + size..end).step_by(page))
+                    {
+                        assert!(guarded(addr), "unguarded page at {addr:#x}");
+                    }
                 }
             }
         }

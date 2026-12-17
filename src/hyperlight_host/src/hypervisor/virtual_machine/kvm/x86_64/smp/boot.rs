@@ -27,9 +27,9 @@ use crate::hypervisor::gdb::smp::{
 };
 #[cfg(all(gdb, not(loom)))]
 use crate::hypervisor::regs::{CommonFpu, CommonRegisters};
-#[cfg(any(crashdump, all(gdb, not(loom))))]
-use crate::mem::shared_mem::SharedMemory;
-use crate::mem::shared_mem::{ExclusiveSharedMemory, FrozenScratch, HostSharedMemory};
+use crate::mem::shared_mem::{
+    ExclusiveSharedMemory, FrozenScratch, HostSharedMemory, SharedMemory,
+};
 use crate::mem::virtq::{G2hConsumer, H2gConsumer, bind_smp_queues};
 #[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
@@ -1645,6 +1645,29 @@ impl Machine {
                     0,
                     image.cpl0_syscall_entry,
                 )?;
+                let initrd_span = partition
+                    .initrd
+                    .as_ref()
+                    .map(|(gpa, mem)| (*gpa, mem.mem_size()));
+                image.pre_fault_readonly_ept(bsp_cpu.fd, initrd_span);
+                let pt_gpa = image.layout.get_pt_base_gpa();
+                let pt_len = image
+                    .tables_len()
+                    .next_multiple_of(hyperlight_common::vmem::PAGE_SIZE);
+                let arena_gpa = image.layout.get_transport_arena().base_addr();
+                if pt_gpa
+                    .checked_add(pt_len as u64)
+                    .is_some_and(|end| end <= arena_gpa)
+                {
+                    super::super::pre_fault_gpa_range(bsp_cpu.fd, pt_gpa, pt_len);
+                }
+                let scratch_end_gpa = partition.scratch_gpa + partition.scratch.mem_size() as u64;
+                if let Some(top_len) = scratch_end_gpa
+                    .checked_sub(arena_gpa)
+                    .and_then(|n| usize::try_from(n).ok())
+                {
+                    super::super::pre_fault_gpa_range(bsp_cpu.fd, arena_gpa, top_len);
+                }
             }
 
             let mut worker = epoch.admit(0, &mut bsp_slot.queue)?;
@@ -2865,6 +2888,13 @@ impl SmpSandbox {
                 .map_err(|e| new_error!("install DEBUGREGS on vCPU {id}: {e}"))?;
             fd.set_regs(&super::paused_to_regs(&vcpu_cfg.regs))
                 .map_err(|e| new_error!("install REGS on vCPU {id}: {e}"))?;
+        }
+        if let Some(vcpu0) = fds.first() {
+            let initrd_span = self.initrd.as_ref().map(Initrd::gpa_and_len);
+            self.image.pre_fault_readonly_ept(vcpu0, initrd_span);
+            for (run_gpa, run_len) in inner.scratch.nonzero_gpa_ranges(gpa) {
+                super::super::pre_fault_gpa_range(vcpu0, run_gpa, run_len);
+            }
         }
 
         // Step 4: `KVM_SET_LAPIC` on all vCPUs after `SREGS2`, with zero `signal_msi`.

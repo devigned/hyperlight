@@ -54,13 +54,17 @@ must leave the configured kick signal unblocked.
 
 `build_kvm_smp_with_initrd(timeout, gpa, bytes)` maps one non-empty
 read-only archive at a fixed GPA. `SealedKvmSmpInitrd` (`new` or
-`from_file`) seals the page-padded archive and its SHA-256 digest once
-into a reusable `memfd` accepted by `build_kvm_smp_with_sealed_initrd`
-and `restore_paused_kvm_smp_with_sealed_initrd`. At `0xFEF00000` the
-limit is `0x10BC000` bytes (below the KVM identity page). At
-`0x100000000` the limit is `0x10000000` bytes (268,435,456). Neither
-range may overlap the ELF's physical or virtual extent or scratch. The
-caller reports the GPA and unpadded length to the guest, and the guest
+`from_file`) stages the page-padded archive and its SHA-256 digest once
+into a 2 MiB-aligned read-only anonymous THP mapping accepted by
+`build_kvm_smp_with_sealed_initrd` and
+`restore_paused_kvm_smp_with_sealed_initrd`. When supported by the host
+kernel (`KVM_CAP_PRE_FAULT_MEMORY`), KVM pre-populates Stage-2 EPT
+entries for read-only image segments, initrd mappings, and the
+initialized page-table and transport/metadata scratch windows before
+guest entry. At `0xFEF00000` the limit is `0x10BC000` bytes (below the
+KVM identity page). At `0x100000000` the limit is `0x10000000` bytes
+(268,435,456). Neither range may overlap the ELF's physical or virtual
+extent or scratch. The caller reports the GPA and unpadded length to the guest, and the guest
 maps those pages in its page tables with NX set. Trailing bytes in the
 final page read as zero.
 

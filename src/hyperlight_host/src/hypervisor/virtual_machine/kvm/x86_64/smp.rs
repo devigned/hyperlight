@@ -318,7 +318,7 @@ pub(super) struct Partition {
     #[cfg(test)]
     pub(super) msi_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     image: Option<image::Backing>,
-    initrd: Option<crate::mem::shared_mem::ReadonlySharedMemory>,
+    initrd: Option<(u64, crate::mem::shared_mem::ReadonlySharedMemory)>,
     scratch_gpa: u64,
     scratch: HostSharedMemory,
     count: usize,
@@ -1058,7 +1058,7 @@ mod tests {
             .attach_sealed_initrd(KVM_SMP_HIGH_INITRD_GPA, from_file.clone(), 16)
             .unwrap();
         let attached_reuse = img
-            .attach_sealed_initrd(KVM_SMP_HIGH_INITRD_GPA, from_mem, 16)
+            .attach_sealed_initrd(KVM_SMP_HIGH_INITRD_GPA, from_mem.clone(), 16)
             .unwrap();
         assert_eq!(
             attached_low.gpa_and_sha256(),
@@ -1073,11 +1073,83 @@ mod tests {
             (KVM_SMP_HIGH_INITRD_GPA, expected_sha)
         );
 
-        // A 17 MiB sealed initrd fits at 0x100000000 but is rejected at 0xFEF00000 (limit 0x10BC000).
+        // A 17 MiB sealed initrd fits at 0x100000000 (2 MiB-aligned for THP EPT PDEs)
+        // but is rejected at 0xFEF00000 (limit 0x10BC000).
         let medium_tmp = tempfile::NamedTempFile::new().unwrap();
         medium_tmp.as_file().set_len(17 << 20).unwrap();
         let medium = SealedKvmSmpInitrd::from_file(medium_tmp.path()).unwrap();
         assert_eq!(medium.padded_len(), 17 << 20);
+        assert_eq!(
+            medium.base_addr() % crate::mem::shared_mem::GUEST_MEMORY_ALIGNMENT,
+            0
+        );
+        #[cfg(all(target_os = "linux", not(miri)))]
+        {
+            let page = page_size::get();
+            let pid = std::process::id().try_into().unwrap();
+            let maps = proc_maps::get_process_maps(pid).unwrap();
+            for initrd in [&from_mem, &from_file, &medium] {
+                let base = initrd.base_addr();
+                let len = initrd.padded_len();
+                for addr in (base..base + len).step_by(page) {
+                    assert!(
+                        maps.iter().any(|m| {
+                            (m.start()..m.start() + m.size()).contains(&addr)
+                                && m.is_read()
+                                && !m.is_write()
+                                && !m.is_exec()
+                        }),
+                        "SealedKvmSmpInitrd page at {addr:#x} is not mapped PROT_READ-only"
+                    );
+                }
+                for guard in [base - page, base + len] {
+                    assert!(
+                        maps.iter().any(|m| {
+                            (m.start()..m.start() + m.size()).contains(&guard)
+                                && !m.is_read()
+                                && !m.is_write()
+                                && !m.is_exec()
+                        }),
+                        "SealedKvmSmpInitrd guard page at {guard:#x} is not PROT_NONE"
+                    );
+                }
+            }
+            if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+                let needle = format!(
+                    "{:x}-{:x} ",
+                    medium.base_addr(),
+                    medium.base_addr() + medium.padded_len()
+                );
+                let mut in_vma = false;
+                let mut anon_huge_kb = None;
+                for line in smaps.lines() {
+                    if let Some(rest) = line.strip_prefix(&needle) {
+                        assert!(
+                            rest.starts_with("r--p "),
+                            "expected r--p in /proc/self/smaps, got {line}"
+                        );
+                        in_vma = true;
+                    } else if in_vma {
+                        if let Some(val) = line.strip_prefix("AnonHugePages:") {
+                            anon_huge_kb = val
+                                .split_whitespace()
+                                .next()
+                                .and_then(|n| n.parse::<usize>().ok());
+                            break;
+                        } else if line.contains('-')
+                            && line.split_whitespace().nth(1).is_some_and(|p| p.len() == 4)
+                        {
+                            break;
+                        }
+                    }
+                }
+                println!(
+                    "SealedKvmSmpInitrd 17 MiB VMA {:x}..{:x} r--p AnonHugePages={anon_huge_kb:?} kB",
+                    medium.base_addr(),
+                    medium.base_addr() + medium.padded_len()
+                );
+            }
+        }
         assert!(
             img.attach_sealed_initrd(KVM_SMP_INITRD_GPA, medium.clone(), 16)
                 .is_err()
