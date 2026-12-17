@@ -71,13 +71,12 @@ void init_calls(void) {
     volatile struct desc *q = (volatile struct desc *)ring;
     uint64_t pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096);
     pool += meta(0x48) * 4096;
-#ifdef __aarch64__
     unsigned cap = (unsigned)meta(0x58);
+    unsigned pool_cap = (unsigned)(meta(0x60) * 4096 / meta(0x68));
+    if (cap > pool_cap)
+        cap = pool_cap;
     if (cap > 8)
         cap = 8;
-#else
-    unsigned cap = 2;
-#endif
     for (unsigned i = 0; i < cap; ++i) {
         q[i].addr = pool + i * meta(0x68);
         q[i].len = meta(0x68);
@@ -151,7 +150,7 @@ void step_call(void) {
     const unsigned i = calls++;
     const unsigned slot = h2g_slot++;
     volatile struct desc *h2g = (volatile struct desc *)(arena() + ring_stride(0x40));
-    if (i >= 2)
+    if (i >= 8)
         __builtin_trap();
     if (!(__atomic_load_n(&h2g[slot].flags, __ATOMIC_ACQUIRE) & 0x8000) ||
         h2g[slot].len != step_len)

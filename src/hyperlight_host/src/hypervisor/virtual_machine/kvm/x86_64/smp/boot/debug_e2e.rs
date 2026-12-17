@@ -629,6 +629,6 @@ fn kvm_smp_gdb_rsp_1_vcpu_and_2_4_vcpu_all_stop_over_tcp() {
         assert_eq!(step2, 18);
         client_handle.join().unwrap();
         let step3: u32 = sbox.call("step", 7u32).unwrap();
-        assert_eq!(step3, 17);
+        assert_eq!(step3, 18);
     }
 }
