@@ -183,3 +183,110 @@ pub(crate) fn translate_stage1_gva(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use hyperlight_common::vmem::{BasicMapping, TableOps, TableReadOps};
+
+    use super::*;
+    use crate::mem::mgr::GuestPageTableBuffer;
+
+    fn write_raw_desc(pt_buf: &GuestPageTableBuffer, table_gpa: u64, idx: usize, entry: u64) {
+        let slot = GuestPageTableBuffer::entry_addr(table_gpa, (idx * 8) as u64);
+        unsafe { pt_buf.write_entry(slot, entry) };
+    }
+
+    #[test]
+    fn translate_stage1_gva_resolves_nonzero_offsets_in_2m_and_1g_blocks() {
+        let pt_base = 0x10_0000u64;
+        let pt_buf = GuestPageTableBuffer::new(pt_base as usize);
+
+        // Map a standard 4 KiB page at `0x001f_f000` -> `0x0fff_f000` so L0/PML4 -> L1/PDPT -> L2/PD exist.
+        unsafe {
+            vmem::map(
+                &pt_buf,
+                vmem::Mapping {
+                    phys_base: 0x0fff_f000,
+                    virt_base: 0x001f_f000,
+                    len: PAGE_SIZE as u64,
+                    kind: MappingKind::Basic(BasicMapping {
+                        readable: true,
+                        writable: false,
+                        executable: true,
+                    }),
+                },
+            );
+        }
+
+        let root = pt_buf.root_table();
+        let l1_gpa = unsafe { pt_buf.read_entry(root) } & vmem::PTE_ADDR_MASK;
+        let l2_gpa = unsafe { pt_buf.read_entry(l1_gpa) } & vmem::PTE_ADDR_MASK;
+
+        #[cfg(target_arch = "x86_64")]
+        let (good_2m, bad_2m, good_1g, bad_1g) = (
+            0x2000_0000u64 | (1 << 7) | 1,             // 2 MiB PS=1 at PD[1]
+            0x2000_0000u64 | (1 << 7) | (1 << 13) | 1, // Reserved bit 13 set on 2 MiB PDE
+            0x8000_0000u64 | (1 << 7) | 1,             // 1 GiB PS=1 at PDPT[1]
+            0x8000_0000u64 | (1 << 7) | (1 << 20) | 1, // Reserved bit 20 set on 1 GiB PDPTE
+        );
+        #[cfg(target_arch = "aarch64")]
+        let (good_2m, bad_2m, good_1g, bad_1g) = (
+            0x2000_0000u64 | (1 << 16) | (1 << 10) | 0b01, // 2 MiB Block (with nT bit 16) at L2[1]
+            0x2000_0000u64 | (1 << 17) | (1 << 10) | 0b01, // Reserved bit 17 set on L2 Block
+            0x8000_0000u64 | (1 << 10) | 0b01,             // 1 GiB Block at L1[1]
+            0x8000_0000u64 | (1 << 25) | (1 << 10) | 0b01, // Reserved bit 25 set on L1 Block
+        );
+
+        // PD[1] / L2[1]: `[0x0020_0000, 0x0040_0000)` -> valid 2 MiB block at GPA `0x2000_0000`.
+        // PD[2] / L2[2]: `[0x0040_0000, 0x0060_0000)` -> reserved-bit-corrupted 2 MiB block.
+        // PDPT[1] / L1[1]: `[0x4000_0000, 0x8000_0000)` -> valid 1 GiB block at GPA `0x8000_0000`.
+        // PDPT[2] / L1[2]: `[0x8000_0000, 0xc000_0000)` -> reserved-bit-corrupted 1 GiB block.
+        write_raw_desc(&pt_buf, l2_gpa, 1, good_2m);
+        write_raw_desc(&pt_buf, l2_gpa, 2, bad_2m);
+        write_raw_desc(&pt_buf, l1_gpa, 1, good_1g);
+        write_raw_desc(&pt_buf, l1_gpa, 2, bad_1g);
+
+        let pt_bytes = pt_buf.into_bytes();
+        let base_ptr = pt_bytes.as_ptr() as usize;
+        let resolve = |gpa: u64, len: usize| -> Option<Range<usize>> {
+            let off = gpa
+                .checked_sub(pt_base)
+                .and_then(|d| usize::try_from(d).ok())?;
+            let end = off.checked_add(len)?;
+            (end <= pt_bytes.len()).then_some(base_ptr + off..base_ptr + end)
+        };
+
+        // 4 KiB neighbor right below 2 MiB block:
+        assert_eq!(
+            translate_stage1_gva(root, 0x001f_fabc, resolve).unwrap(),
+            0x0fff_fabc
+        );
+        // Non-zero page + byte offsets inside the 2 MiB block (`[0x0020_0000, 0x0040_0000)`):
+        assert_eq!(
+            translate_stage1_gva(root, 0x0020_0042, resolve).unwrap(),
+            0x2000_0042
+        );
+        assert_eq!(
+            translate_stage1_gva(root, 0x0021_37a9, resolve).unwrap(),
+            0x2001_37a9
+        );
+        assert_eq!(
+            translate_stage1_gva(root, 0x003f_fdef, resolve).unwrap(),
+            0x201f_fdef
+        );
+        // Non-zero page + byte offset inside the 1 GiB block (`[0x4000_0000, 0x8000_0000)`):
+        assert_eq!(
+            translate_stage1_gva(root, 0x5234_5678, resolve).unwrap(),
+            0x9234_5678
+        );
+        // Reserved-bit entries must fail translation rather than silently masking:
+        assert!(matches!(
+            translate_stage1_gva(root, 0x0041_2345, resolve),
+            Err(DebugError::TranslateGva(0x0041_2345))
+        ));
+        assert!(matches!(
+            translate_stage1_gva(root, 0x8123_4567, resolve),
+            Err(DebugError::TranslateGva(0x8123_4567))
+        ));
+    }
+}

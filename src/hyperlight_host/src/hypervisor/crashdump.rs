@@ -489,11 +489,19 @@ pub(crate) fn walk_stage1_regions(
     let mut regions: Vec<CrashDumpRegion> = Vec::new();
     let mut saw_mapping = false;
     let mut dumped_bytes = 0usize;
+    let max_visited_pages = max_dumped_bytes
+        .div_ceil(PAGE_SIZE)
+        .max(MAX_CRASHDUMP_PTE_READS);
+    let mut visited_pages = 0usize;
 
     // SAFETY: Crashdump runs only while all vCPUs of the partition are stopped,
     // so guest page tables are immutable for the duration of the walk.
     for mapping in unsafe { vmem::virt_to_phys(&pt_reader, 0, len as u64) } {
         pt_reader.finish()?;
+        visited_pages = visited_pages
+            .checked_add(1)
+            .filter(|&count| count <= max_visited_pages)
+            .ok_or_else(|| new_error!("crashdump page-table walk exceeded leaf page limit"))?;
         saw_mapping = true;
         if matches!(
             mapping.kind,
@@ -970,6 +978,29 @@ mod test {
         assert!(
             err_cyclic.to_string().contains("PTE read limit"),
             "unexpected error for cyclic intermediate walk: {err_cyclic}"
+        );
+
+        // 3. 512 x 1 GiB unbacked block descriptors (`PS=1` on x86-64 / `0b01` on AArch64):
+        // bounded by `max_visited_pages` instead of expanding `512 * 262,144` unbacked pages.
+        let mut l0_and_l1 = vec![0u8; 2 * PAGE_SIZE];
+        l0_and_l1[..8].copy_from_slice(&(0x2000u64 | 0x3).to_le_bytes());
+        #[cfg(target_arch = "x86_64")]
+        let unbacked_1g = 0x8000_0000_0000u64 | (1 << 7) | 1;
+        #[cfg(target_arch = "aarch64")]
+        let unbacked_1g = 0x8000_0000_0000u64 | (1 << 10) | 0b01;
+        for slot in l0_and_l1[PAGE_SIZE..].as_chunks_mut::<8>().0 {
+            *slot = unbacked_1g.to_le_bytes();
+        }
+        let l0_ptr = l0_and_l1.as_ptr() as usize;
+        let err_unbacked_1g = walk_stage1_regions(0x1000, 64 * 1024, |gpa, len| match gpa {
+            0x1000 if len == PAGE_SIZE => Some(l0_ptr..l0_ptr + PAGE_SIZE),
+            0x2000 if len == PAGE_SIZE => Some(l0_ptr + PAGE_SIZE..l0_ptr + 2 * PAGE_SIZE),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err_unbacked_1g.to_string().contains("leaf page limit"),
+            "unexpected error for unbacked 1 GiB block flood: {err_unbacked_1g}"
         );
     }
 }

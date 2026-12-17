@@ -2321,4 +2321,174 @@ mod tests {
             0x55
         );
     }
+
+    #[test]
+    fn capture_compact_and_restore_over_guest_2m_block_mapping() {
+        use hyperlight_common::vmem::{CowMapping, TableOps, TableReadOps};
+
+        use crate::hypervisor::virtual_machine::ScratchReset;
+
+        let host_page_size = page_size::get();
+        let mut cfg = crate::sandbox::SandboxConfiguration::default();
+        cfg.set_scratch_size(16 * 1024 * 1024);
+        let layout = SandboxMemoryLayout::new(cfg, 4096).unwrap();
+        let pt_base = layout.get_pt_base_gpa();
+        let scratch_base = hyperlight_common::layout::scratch_base_gpa(layout.get_scratch_size());
+        // Place two 2 MiB-aligned physical backing blocks inside the 16 MiB scratch arena.
+        let block_rx_gpa = (scratch_base + 0x20_0000) & !0x1f_ffff;
+        let block_rw_gpa = block_rx_gpa + 0x20_0000;
+        let block_rx_scratch_off = usize::try_from(block_rx_gpa - scratch_base).unwrap();
+        let block_rw_scratch_off = usize::try_from(block_rw_gpa - scratch_base).unwrap();
+        let base = SandboxMemoryLayout::BASE_ADDRESS as u64;
+        let rx_gva = 0x0040_0000u64;
+        let rw_gva = 0x0060_0000u64;
+
+        let pt_buf = GuestPageTableBuffer::new(pt_base as usize);
+        // Map a 4 KiB page at `base` so L0/PML4 -> L1/PDPT -> L2/PD(0) already exist.
+        unsafe {
+            vmem::map(
+                &pt_buf,
+                Mapping {
+                    phys_base: base,
+                    virt_base: base,
+                    len: host_page_size as u64,
+                    kind: MappingKind::Basic(BasicMapping {
+                        readable: true,
+                        writable: false,
+                        executable: true,
+                    }),
+                },
+            );
+        }
+        let root = pt_buf.root_table();
+        let l1_gpa = unsafe { pt_buf.read_entry(root) } & vmem::PTE_ADDR_MASK;
+        let l2_gpa = unsafe { pt_buf.read_entry(l1_gpa) } & vmem::PTE_ADDR_MASK;
+        #[cfg(target_arch = "x86_64")]
+        let (rx_block_desc, rw_block_desc) = (
+            block_rx_gpa | (1 << 7) | 1,
+            block_rw_gpa | (1 << 63) | (1 << 7) | (1 << 1) | 1,
+        );
+        #[cfg(target_arch = "aarch64")]
+        let (rx_block_desc, rw_block_desc) = (
+            block_rx_gpa | (0b10 << 53) | (1 << 10) | (0b10 << 6) | 0b01,
+            block_rw_gpa | (0b11 << 53) | (1 << 10) | 0b01,
+        );
+        // Install L2[2] (`0x0040_0000..0x0060_0000` R-X) and L2[3] (`0x0060_0000..0x0080_0000` RW-).
+        unsafe {
+            pt_buf.write_entry(
+                GuestPageTableBuffer::entry_addr(l2_gpa, 2 * 8),
+                rx_block_desc,
+            );
+            pt_buf.write_entry(
+                GuestPageTableBuffer::entry_addr(l2_gpa, 3 * 8),
+                rw_block_desc,
+            );
+        }
+        super::map_specials(&pt_buf, layout.get_scratch_size());
+        let page_tables = pt_buf.into_bytes();
+        layout.ensure_page_tables_fit(page_tables.len()).unwrap();
+
+        let source_bytes = vec![0xa5u8; host_page_size];
+        let source =
+            super::memory::tests::flat_memory(&source_bytes, &page_tables, base, scratch_base);
+        let managed = SnapshotMemoryBacking::from_snapshot(Arc::new(source)).unwrap();
+        let scratch = ExclusiveSharedMemory::new(layout.get_scratch_size()).unwrap();
+        let (mut manager, _) =
+            SandboxMemoryManager::new(layout, managed, scratch, super::NextAction::None)
+                .build()
+                .unwrap();
+
+        // Populate distinct marker bytes at page 0, page 137, and page 511 of both 2 MiB blocks.
+        for &(page_idx, rx_byte, rw_byte) in &[
+            (0usize, 0x11u8, 0x61u8),
+            (137, 0x22, 0x72),
+            (511, 0x33, 0x83),
+        ] {
+            manager
+                .scratch_mem
+                .copy_from_slice(
+                    &[rx_byte; PAGE_SIZE],
+                    block_rx_scratch_off + page_idx * PAGE_SIZE,
+                )
+                .unwrap();
+            manager
+                .scratch_mem
+                .copy_from_slice(
+                    &[rw_byte; PAGE_SIZE],
+                    block_rw_scratch_off + page_idx * PAGE_SIZE,
+                )
+                .unwrap();
+        }
+
+        let captured = manager
+            .with_guest_memory(&[], |memory| {
+                super::Snapshot::new(
+                    memory,
+                    manager.layout,
+                    LoadInfo::dummy(),
+                    &[pt_base],
+                    0,
+                    default_sregs(),
+                    #[cfg(target_arch = "x86_64")]
+                    Vec::new(),
+                    super::NextAction::None,
+                    0,
+                    1,
+                    HostFunctionDetails::default(),
+                    None,
+                    manager.layout.get_scratch_size(),
+                )
+            })
+            .unwrap();
+
+        // `Snapshot::compact` requires rebuilt snapshot page tables to use 4 KiB leaves.
+        let compacted = captured.compact(None).unwrap();
+
+        // Restore into the sandbox manager and verify non-zero sub-block pages & permissions.
+        manager
+            .restore_snapshot(&compacted, ScratchReset::ZeroInPlace)
+            .unwrap();
+
+        let rx_pages: Vec<Mapping> =
+            unsafe { vmem::virt_to_phys(&compacted, rx_gva, 0x20_0000).collect() };
+        let rw_pages: Vec<Mapping> =
+            unsafe { vmem::virt_to_phys(&compacted, rw_gva, 0x20_0000).collect() };
+        assert_eq!(rx_pages.len(), 512);
+        assert_eq!(rw_pages.len(), 512);
+        assert!(rx_pages.iter().all(|m| {
+            m.len == PAGE_SIZE as u64
+                && m.kind
+                    == MappingKind::Basic(BasicMapping {
+                        readable: true,
+                        writable: false,
+                        executable: true,
+                    })
+        }));
+        assert!(rw_pages.iter().all(|m| {
+            m.len == PAGE_SIZE as u64
+                && m.kind
+                    == MappingKind::Cow(CowMapping {
+                        readable: true,
+                        executable: false,
+                    })
+        }));
+
+        for &(page_idx, rx_byte, rw_byte) in &[
+            (0usize, 0x11u8, 0x61u8),
+            (137, 0x22, 0x72),
+            (511, 0x33, 0x83),
+        ] {
+            let mut buf = [0u8; PAGE_SIZE];
+            manager
+                .shared_mem
+                .read_snapshot_gpa(rx_pages[page_idx].phys_base, &mut buf)
+                .unwrap();
+            assert_eq!(buf, [rx_byte; PAGE_SIZE]);
+            manager
+                .shared_mem
+                .read_snapshot_gpa(rw_pages[page_idx].phys_base, &mut buf)
+                .unwrap();
+            assert_eq!(buf, [rw_byte; PAGE_SIZE]);
+        }
+    }
 }

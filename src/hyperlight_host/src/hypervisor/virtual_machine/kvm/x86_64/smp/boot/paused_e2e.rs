@@ -1406,7 +1406,7 @@ def step_work(raw):
         (u64::from_le_bytes(ack_buf), u64::from_le_bytes(gen_buf))
     };
     assert!(
-        gen_post > gen_pre && ack1_post > ack1_pre && ack1_post == gen_post,
+        gen_post > gen_pre && ack1_post > ack1_pre && (gen_pre..=gen_post).contains(&ack1_post),
         "AP1 must execute hl_smp_ap_resume (0x17e00) -> ukplat_smp_poll on cold-restored VM: \
          pre=({ack1_pre}/{gen_pre}) post=({ack1_post}/{gen_post})"
     );

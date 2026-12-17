@@ -241,6 +241,58 @@ pub(in crate::vmem) fn modify_ptes<
     ModifyPteIterator { request: r, n: 0 }
 }
 
+/// Clamp `[address, address + len)` into a `PAGE_SIZE`-aligned `[vmin, vmin + span_len)`
+/// window inside the `VA_BITS`-wide address space.
+#[inline]
+pub(in crate::vmem) fn clamp_va_range<const VA_BITS: usize>(address: u64, len: u64) -> (u64, u64) {
+    if len == 0 {
+        return (0, 0);
+    }
+    let addr = address & ((1u64 << VA_BITS) - 1);
+    let vmin = addr & !((PAGE_SIZE as u64) - 1);
+    let vmax = core::cmp::min(addr.saturating_add(len), 1u64 << VA_BITS)
+        .next_multiple_of(PAGE_SIZE as u64);
+    (vmin, vmax.saturating_sub(vmin))
+}
+
+/// Expands a contiguous [`Mapping`] (such as a `2 MiB` or `1 GiB` block leaf)
+/// into `PAGE_SIZE`-sized [`Mapping`] steps for [`virt_to_phys`].
+pub(in crate::vmem) struct ExpandMappingPages {
+    mapping: Mapping,
+    offset: u64,
+}
+
+impl Iterator for ExpandMappingPages {
+    type Item = Mapping;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.offset >= self.mapping.len {
+            return None;
+        }
+        let step = core::cmp::min(PAGE_SIZE as u64, self.mapping.len - self.offset);
+        let phys_base = match self.mapping.kind {
+            MappingKind::Unmapped | MappingKind::ZeroInit(_) => 0,
+            MappingKind::Basic(_) | MappingKind::Cow(_) | MappingKind::Mmio(_) => {
+                self.mapping.phys_base + self.offset
+            }
+        };
+        let item = Mapping {
+            phys_base,
+            virt_base: self.mapping.virt_base + self.offset,
+            len: step,
+            kind: self.mapping.kind,
+        };
+        self.offset += step;
+        Some(item)
+    }
+}
+
+#[inline]
+pub(in crate::vmem) fn expand_mapping_pages(mapping: Mapping) -> ExpandMappingPages {
+    ExpandMappingPages { mapping, offset: 0 }
+}
+
 /// The read-only operations used to actually access the page table
 /// structures, used to allow the same code to be used in the host and
 /// the guest for page table setup.  This is distinct from
