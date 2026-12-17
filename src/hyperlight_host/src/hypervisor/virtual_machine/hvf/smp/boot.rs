@@ -773,14 +773,24 @@ impl EpochContext {
                                 &mut encode_buffer,
                                 false,
                                 || {
-                                    self.epoch.enter_window_copy().map_err(|e| {
-                                        crate::sandbox::outb::HandleOutbError::ReadHostFunctionCall(
-                                            e.to_string(),
-                                        )
+                                    self.epoch.enter_window_copy().map_err(|e| match e {
+                                        crate::HyperlightError::ExecutionCanceledByHost() => {
+                                            crate::sandbox::outb::HandleOutbError::CanceledByHost
+                                        }
+                                        other => {
+                                            crate::sandbox::outb::HandleOutbError::ReadHostFunctionCall(
+                                                other.to_string(),
+                                            )
+                                        }
                                     })
                                 },
                             )
-                            .map_err(|e| new_error!("HVF SMP G2H: {e}"))?;
+                            .map_err(|e| match e {
+                                crate::sandbox::outb::HandleOutbError::CanceledByHost => {
+                                    crate::HyperlightError::ExecutionCanceledByHost()
+                                }
+                                other => new_error!("HVF SMP G2H: {other}"),
+                            })?;
                             return Ok(Action::Continue);
                         }
                         if port == VmAction::StartVcpu as u16
@@ -890,11 +900,17 @@ impl EpochContext {
         dest_ctl: &HostSharedMemory,
         stats: &mut VcpuExitStats,
     ) -> Result<()> {
+        if self.epoch.is_closed() && !self.epoch.is_finishing_or_settled() {
+            return Err(crate::HyperlightError::ExecutionCanceledByHost());
+        }
         let now = Instant::now();
         if now >= self.deadline {
-            return Err(new_error!("HVF SMP IPI deadline expired"));
+            return Err(new_error!("HVF SMP guest execution timed out"));
         }
-        let wait_until = self.ipi_pacers[dest].lock().acquire(now, self.deadline)?;
+        let wait_until = self.ipi_pacers[dest]
+            .lock()
+            .acquire(now, self.deadline)
+            .map_err(|_| new_error!("HVF SMP guest execution timed out"))?;
         if let Some(due) = wait_until {
             self.epoch.pace_until(due)?;
         }
@@ -1078,12 +1094,8 @@ impl EpochContext {
             }
             match worker.wait_parked(park_deadline)? {
                 ParkExit::Closed => {
-                    if !self.epoch.is_finishing_or_settled() {
-                        return Err(crate::HyperlightError::ExecutionCanceledByHost());
-                    }
-                    let settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                    let _ = settled.mark_stopped()?;
-                    abort_guard.disarm();
+                    let _ = worker
+                        .settle_and_stop_or_cancel(abort_guard, || self.kicks.fence_non_kill())?;
                     return Ok(ApContinuation::Parked {
                         deadline: park_deadline,
                     });
@@ -1091,12 +1103,9 @@ impl EpochContext {
                 ParkExit::Woken | ParkExit::Deadline => {
                     install_ap_warm_resume_regs(cpu, id, start)?;
                     if self.epoch.is_closed() {
-                        if !self.epoch.is_finishing_or_settled() {
-                            return Err(crate::HyperlightError::ExecutionCanceledByHost());
-                        }
-                        let settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                        let _ = settled.mark_stopped()?;
-                        abort_guard.disarm();
+                        let _ = worker.settle_and_stop_or_cancel(abort_guard, || {
+                            self.kicks.fence_non_kill()
+                        })?;
                         return Ok(ApContinuation::RunningOrInterrupted);
                     }
                     #[cfg(all(gdb, not(loom)))]
@@ -1104,12 +1113,10 @@ impl EpochContext {
                         && let Err(err) =
                             dbg.reenter_from_park(id_idx, cpu, &self.epoch, self, &*self.kicks)
                     {
-                        if matches!(err, crate::HyperlightError::ExecutionCanceledByHost())
-                            && self.epoch.is_finishing_or_settled()
-                        {
-                            let settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                            let _ = settled.mark_stopped()?;
-                            abort_guard.disarm();
+                        if matches!(err, crate::HyperlightError::ExecutionCanceledByHost()) {
+                            let _ = worker.settle_and_stop_or_cancel(abort_guard, || {
+                                self.kicks.fence_non_kill()
+                            })?;
                             return Ok(ApContinuation::RunningOrInterrupted);
                         }
                         return Err(err);
@@ -1138,12 +1145,9 @@ impl EpochContext {
                     }
                     match worker.wait_parked(park_deadline)? {
                         ParkExit::Closed => {
-                            if !self.epoch.is_finishing_or_settled() {
-                                return Err(crate::HyperlightError::ExecutionCanceledByHost());
-                            }
-                            let settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                            let _ = settled.mark_stopped()?;
-                            abort_guard.disarm();
+                            let _ = worker.settle_and_stop_or_cancel(abort_guard, || {
+                                self.kicks.fence_non_kill()
+                            })?;
                             return Ok(ApContinuation::Parked {
                                 deadline: park_deadline,
                             });
@@ -1151,13 +1155,9 @@ impl EpochContext {
                         ParkExit::Woken | ParkExit::Deadline => {
                             install_ap_warm_resume_regs(cpu, id, start)?;
                             if self.epoch.is_closed() {
-                                if !self.epoch.is_finishing_or_settled() {
-                                    return Err(crate::HyperlightError::ExecutionCanceledByHost());
-                                }
-                                let settled =
-                                    worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                                let _ = settled.mark_stopped()?;
-                                abort_guard.disarm();
+                                let _ = worker.settle_and_stop_or_cancel(abort_guard, || {
+                                    self.kicks.fence_non_kill()
+                                })?;
                                 return Ok(ApContinuation::RunningOrInterrupted);
                             }
                             #[cfg(all(gdb, not(loom)))]
@@ -1171,12 +1171,11 @@ impl EpochContext {
                                 )
                             {
                                 if matches!(err, crate::HyperlightError::ExecutionCanceledByHost())
-                                    && self.epoch.is_finishing_or_settled()
                                 {
-                                    let settled =
-                                        worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                                    let _ = settled.mark_stopped()?;
-                                    abort_guard.disarm();
+                                    let _ = worker
+                                        .settle_and_stop_or_cancel(abort_guard, || {
+                                            self.kicks.fence_non_kill()
+                                        })?;
                                     return Ok(ApContinuation::RunningOrInterrupted);
                                 }
                                 return Err(err);
@@ -1187,12 +1186,9 @@ impl EpochContext {
                 Ok(Action::Halt(_)) | Ok(Action::Start(..)) => {
                     return Err(new_error!("HVF AP {id} attempted a BSP-only action"));
                 }
-                Err(crate::HyperlightError::ExecutionCanceledByHost())
-                    if self.epoch.is_finishing_or_settled() =>
-                {
-                    let settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                    let _ = settled.mark_stopped()?;
-                    abort_guard.disarm();
+                Err(crate::HyperlightError::ExecutionCanceledByHost()) => {
+                    let _ = worker
+                        .settle_and_stop_or_cancel(abort_guard, || self.kicks.fence_non_kill())?;
                     return Ok(ApContinuation::RunningOrInterrupted);
                 }
                 Err(err) => {
@@ -1707,27 +1703,36 @@ impl Machine {
         drop(guard);
 
         if let Some(payload) = ap_panic {
+            let _ = epoch.wait_idle();
             std::panic::resume_unwind(payload);
+        }
+        let settled_wakes = epoch.verify_all_stopped();
+        if epoch.killed() {
+            let _ = epoch.wait_idle();
+            return Err(crate::HyperlightError::ExecutionCanceledByHost());
+        }
+        if let Some(ap_err) = ap_error {
+            let _ = epoch.wait_idle();
+            return Err(ap_err);
+        }
+        if timed_out && (run_result.is_err() || settled_wakes.is_err()) {
+            let _ = epoch.wait_idle();
+            return Err(new_error!("HVF SMP guest execution timed out"));
         }
         let regs = match run_result {
             Ok(regs) => regs,
             Err(err) => {
                 let _ = epoch.wait_idle();
-                if let Some(ap_err) = ap_error {
-                    return Err(ap_err);
-                }
-                if timed_out && !epoch.killed() {
-                    return Err(new_error!("HVF SMP guest execution timed out"));
-                }
                 return Err(err);
             }
         };
-        if let Some(ap_err) = ap_error {
-            let _ = epoch.wait_idle();
-            return Err(ap_err);
-        }
-        let settled_wakes = epoch.verify_all_stopped()?;
-        self.wakes = settled_wakes;
+        self.wakes = match settled_wakes {
+            Ok(wakes) => wakes,
+            Err(err) => {
+                let _ = epoch.wait_idle();
+                return Err(err);
+            }
+        };
 
         if startup {
             let mbx_status = self

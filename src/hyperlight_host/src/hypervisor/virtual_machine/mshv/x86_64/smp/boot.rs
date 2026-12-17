@@ -459,14 +459,24 @@ impl EpochContext {
                                 &mut encode_buffer,
                                 false,
                                 || {
-                                    access().map_err(|e| {
-                                        crate::sandbox::outb::HandleOutbError::ReadHostFunctionCall(
-                                            e.to_string(),
-                                        )
+                                    access().map_err(|e| match e {
+                                        crate::HyperlightError::ExecutionCanceledByHost() => {
+                                            crate::sandbox::outb::HandleOutbError::CanceledByHost
+                                        }
+                                        other => {
+                                            crate::sandbox::outb::HandleOutbError::ReadHostFunctionCall(
+                                                other.to_string(),
+                                            )
+                                        }
                                     })
                                 },
                             )
-                            .map_err(|e| new_error!("MSHV SMP G2H: {e}"))?;
+                            .map_err(|e| match e {
+                                crate::sandbox::outb::HandleOutbError::CanceledByHost => {
+                                    crate::HyperlightError::ExecutionCanceledByHost()
+                                }
+                                other => new_error!("MSHV SMP G2H: {other}"),
+                            })?;
                             return Ok(Action::Continue);
                         }
                         if port == VmAction::Halt as u16 && id == 0 && (self.startup || value == 0)
@@ -531,9 +541,17 @@ impl EpochContext {
                             }
                             for dest in 0..count {
                                 if mask & (1 << dest) != 0 {
+                                    if self.epoch.is_closed()
+                                        && !self.epoch.is_finishing_or_settled()
+                                    {
+                                        return Err(
+                                            crate::HyperlightError::ExecutionCanceledByHost(),
+                                        );
+                                    }
                                     let due = self.ipi_pacers[dest]
                                         .lock()
-                                        .acquire(Instant::now(), self.deadline)?;
+                                        .acquire(Instant::now(), self.deadline)
+                                        .map_err(|_| new_error!("MSHV SMP execution timed out"))?;
                                     if let Some(due) = due {
                                         self.epoch.pace_until(due)?;
                                     }
@@ -634,24 +652,14 @@ impl EpochContext {
             }
             match worker.wait_parked(deadline)? {
                 ParkExit::Closed => {
-                    if !self.epoch.is_finishing_or_settled() {
-                        return Err(crate::HyperlightError::ExecutionCanceledByHost());
-                    }
-                    let settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                    settled.mark_stopped()?;
-                    abort.disarm();
+                    worker.settle_and_stop_or_cancel(abort, || self.kicks.fence_non_kill())?;
                     return Ok(ApContinuation::Parked { deadline });
                 }
                 ParkExit::Woken | ParkExit::Deadline => {
                     install_ap_resume_regs(fd, id, ap)?;
                     ap.continuation = ApContinuation::RunningOrInterrupted;
                     if self.epoch.is_closed() {
-                        if !self.epoch.is_finishing_or_settled() {
-                            return Err(crate::HyperlightError::ExecutionCanceledByHost());
-                        }
-                        let settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                        settled.mark_stopped()?;
-                        abort.disarm();
+                        worker.settle_and_stop_or_cancel(abort, || self.kicks.fence_non_kill())?;
                         return Ok(ApContinuation::RunningOrInterrupted);
                     }
                     #[cfg(all(gdb, not(loom)))]
@@ -664,13 +672,10 @@ impl EpochContext {
                             self,
                             &*self.kicks,
                         ) {
-                            if matches!(err, crate::HyperlightError::ExecutionCanceledByHost())
-                                && self.epoch.is_finishing_or_settled()
-                            {
-                                let settled =
-                                    worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                                settled.mark_stopped()?;
-                                abort.disarm();
+                            if matches!(err, crate::HyperlightError::ExecutionCanceledByHost()) {
+                                worker.settle_and_stop_or_cancel(abort, || {
+                                    self.kicks.fence_non_kill()
+                                })?;
                                 return Ok(ApContinuation::RunningOrInterrupted);
                             }
                             return Err(err);
@@ -693,12 +698,7 @@ impl EpochContext {
             ) {
                 Ok(Action::Continue) => {
                     if self.epoch.is_closed() {
-                        if !self.epoch.is_finishing_or_settled() {
-                            return Err(crate::HyperlightError::ExecutionCanceledByHost());
-                        }
-                        let settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                        settled.mark_stopped()?;
-                        abort.disarm();
+                        worker.settle_and_stop_or_cancel(abort, || self.kicks.fence_non_kill())?;
                         return Ok(ApContinuation::RunningOrInterrupted);
                     }
                 }
@@ -710,12 +710,8 @@ impl EpochContext {
                     {
                         dbg.on_debug_exit(id_idx, reason, &*self.kicks);
                         if self.epoch.is_closed() {
-                            if !self.epoch.is_finishing_or_settled() {
-                                return Err(crate::HyperlightError::ExecutionCanceledByHost());
-                            }
-                            let settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                            settled.mark_stopped()?;
-                            abort.disarm();
+                            worker
+                                .settle_and_stop_or_cancel(abort, || self.kicks.fence_non_kill())?;
                             return Ok(ApContinuation::RunningOrInterrupted);
                         }
                         continue;
@@ -737,25 +733,17 @@ impl EpochContext {
                     }
                     match worker.wait_parked(deadline)? {
                         ParkExit::Closed => {
-                            if !self.epoch.is_finishing_or_settled() {
-                                return Err(crate::HyperlightError::ExecutionCanceledByHost());
-                            }
-                            let settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                            settled.mark_stopped()?;
-                            abort.disarm();
+                            worker
+                                .settle_and_stop_or_cancel(abort, || self.kicks.fence_non_kill())?;
                             return Ok(ApContinuation::Parked { deadline });
                         }
                         ParkExit::Woken | ParkExit::Deadline => {
                             install_ap_resume_regs(fd, id, ap)?;
                             ap.continuation = ApContinuation::RunningOrInterrupted;
                             if self.epoch.is_closed() {
-                                if !self.epoch.is_finishing_or_settled() {
-                                    return Err(crate::HyperlightError::ExecutionCanceledByHost());
-                                }
-                                let settled =
-                                    worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                                settled.mark_stopped()?;
-                                abort.disarm();
+                                worker.settle_and_stop_or_cancel(abort, || {
+                                    self.kicks.fence_non_kill()
+                                })?;
                                 return Ok(ApContinuation::RunningOrInterrupted);
                             }
                             #[cfg(all(gdb, not(loom)))]
@@ -771,12 +759,10 @@ impl EpochContext {
                                     if matches!(
                                         err,
                                         crate::HyperlightError::ExecutionCanceledByHost()
-                                    ) && self.epoch.is_finishing_or_settled()
-                                    {
-                                        let settled = worker
-                                            .settle_effects(|| self.kicks.fence_non_kill())?;
-                                        settled.mark_stopped()?;
-                                        abort.disarm();
+                                    ) {
+                                        worker.settle_and_stop_or_cancel(abort, || {
+                                            self.kicks.fence_non_kill()
+                                        })?;
                                         return Ok(ApContinuation::RunningOrInterrupted);
                                     }
                                     return Err(err);
@@ -788,12 +774,8 @@ impl EpochContext {
                 Ok(Action::Halt(_)) | Ok(Action::Start(..)) => {
                     return Err(new_error!("unexpected BSP action on MSHV AP {id}"));
                 }
-                Err(crate::HyperlightError::ExecutionCanceledByHost())
-                    if self.epoch.is_finishing_or_settled() =>
-                {
-                    let settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
-                    settled.mark_stopped()?;
-                    abort.disarm();
+                Err(crate::HyperlightError::ExecutionCanceledByHost()) => {
+                    worker.settle_and_stop_or_cancel(abort, || self.kicks.fence_non_kill())?;
                     return Ok(ApContinuation::RunningOrInterrupted);
                 }
                 Err(err) => {
@@ -1378,12 +1360,24 @@ impl Machine {
             let _ = epoch.wait_idle();
             return Err(err);
         }
-        if timed_out && bsp_result.is_err() {
+        if timed_out && (bsp_result.is_err() || settled_wakes.is_err()) {
             let _ = epoch.wait_idle();
             return Err(new_error!("MSHV SMP execution timed out"));
         }
-        let regs = bsp_result?;
-        self.wakes = settled_wakes?;
+        let regs = match bsp_result {
+            Ok(regs) => regs,
+            Err(err) => {
+                let _ = epoch.wait_idle();
+                return Err(err);
+            }
+        };
+        self.wakes = match settled_wakes {
+            Ok(wakes) => wakes,
+            Err(err) => {
+                let _ = epoch.wait_idle();
+                return Err(err);
+            }
+        };
         Ok(regs)
     }
 }

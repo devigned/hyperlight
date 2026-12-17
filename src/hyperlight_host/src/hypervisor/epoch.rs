@@ -313,13 +313,7 @@ impl Epoch {
         })
     }
 
-    #[cfg_attr(
-        not(any(
-            all(hvf, target_arch = "aarch64"),
-            all(any(mshv3, target_os = "windows"), target_arch = "x86_64")
-        )),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn is_finishing_or_settled(&self) -> bool {
         let state = self.state.lock();
         (state.finishing || state.all_settled)
@@ -414,14 +408,11 @@ impl Epoch {
         vector: u8,
     ) -> Result<IpiPrep> {
         let mut state = self.state.lock();
-        if state.tombstoned
-            || state.killed
-            || state.aborted
-            || (state.closed && !state.finishing)
-            || id == 0
-            || state.workers().get(id).is_none()
-        {
+        if id == 0 || state.workers().get(id).is_none() {
             return Err(new_error!("cannot wake vCPU {id}"));
+        }
+        if state.tombstoned || state.killed || state.aborted || (state.closed && !state.finishing) {
+            return Err(crate::HyperlightError::ExecutionCanceledByHost());
         }
         let not_running = !matches!(state.workers[id], Phase::InRun | Phase::Completing);
         let irr_latched =
@@ -461,14 +452,11 @@ impl Epoch {
         injected: Option<(u8, Option<u64>)>,
     ) -> Result<Option<Worker<'static, ()>>> {
         let mut state = self.state.lock();
-        if state.tombstoned
-            || state.killed
-            || state.aborted
-            || (state.closed && !state.finishing)
-            || id == 0
-            || state.workers().get(id).is_none()
-        {
+        if id == 0 || state.workers().get(id).is_none() {
             return Err(new_error!("cannot wake vCPU {id}"));
+        }
+        if state.tombstoned || state.killed || state.aborted || (state.closed && !state.finishing) {
+            return Err(crate::HyperlightError::ExecutionCanceledByHost());
         }
         if let Some((vec, Some(g))) = injected
             && state.run_gen[id] == g
@@ -503,11 +491,12 @@ impl Epoch {
         }
         let mut state = self.state.lock();
         while Instant::now() < due {
-            if state.killed {
+            if state.tombstoned
+                || state.killed
+                || state.aborted
+                || (state.closed && !state.finishing)
+            {
                 return Err(crate::HyperlightError::ExecutionCanceledByHost());
-            }
-            if state.tombstoned || state.aborted || (state.closed && !state.finishing) {
-                return Err(new_error!("SMP epoch closed during IPI pacing"));
             }
             if self.changed.wait_until_timed_out(&mut state, due) {
                 break;
@@ -609,7 +598,7 @@ impl Epoch {
         self.state.lock().killed
     }
 
-    #[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn aborted(&self) -> bool {
         self.state.lock().aborted
     }
@@ -647,7 +636,7 @@ impl Epoch {
 
     fn abort_or_close_for_cancel(&self) {
         let mut state = self.state.lock();
-        if state.finishing && !state.killed {
+        if !state.killed && !state.finished_frozen {
             state.aborted = true;
         }
         state.finishing = false;
@@ -719,7 +708,7 @@ impl Epoch {
     pub(crate) fn enter_window_copy(&self) -> Result<CopyPermit<'_>> {
         let mut state = self.state.lock();
         if state.tombstoned || state.killed || state.aborted || (state.closed && !state.finishing) {
-            return Err(new_error!("SMP epoch is closed"));
+            return Err(crate::HyperlightError::ExecutionCanceledByHost());
         }
         state.copies += 1;
         Ok(CopyPermit {
@@ -1111,6 +1100,44 @@ impl<'a, L> Worker<'a, L> {
             worker: self,
             used_permit: false,
         })
+    }
+
+    /// Settle effects and issue a `Stopped` receipt for an AP worker without a
+    /// completion permit, mapping external kill or abort cancellation to
+    /// [`crate::HyperlightError::ExecutionCanceledByHost`].
+    #[cfg_attr(
+        not(any(
+            test,
+            all(hvf, target_arch = "aarch64"),
+            all(any(mshv3, target_os = "windows"), target_arch = "x86_64")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn settle_and_stop_or_cancel(
+        self,
+        abort: AbortGuard<'_>,
+        fence_non_kill: impl FnMut(),
+    ) -> Result<StoppedCpu> {
+        let epoch = abort.epoch;
+        if !epoch.is_finishing_or_settled() {
+            return Err(crate::HyperlightError::ExecutionCanceledByHost());
+        }
+        let settled = match self.settle_effects(fence_non_kill) {
+            Ok(s) => s,
+            Err(_) if !epoch.is_finishing_or_settled() => {
+                return Err(crate::HyperlightError::ExecutionCanceledByHost());
+            }
+            Err(e) => return Err(e),
+        };
+        let stopped = match settled.mark_stopped() {
+            Ok(s) => s,
+            Err(_) if !epoch.is_finishing_or_settled() => {
+                return Err(crate::HyperlightError::ExecutionCanceledByHost());
+            }
+            Err(e) => return Err(e),
+        };
+        abort.disarm();
+        Ok(stopped)
     }
 }
 
@@ -2135,7 +2162,7 @@ impl IpiPacer {
         let base = self.tat.map_or(now, |tat| tat.max(now));
         let due = base.checked_sub(IPI_BURST_TOLERANCE).unwrap_or(now);
         if due >= deadline {
-            return Err(new_error!("SMP IPI deadline expired"));
+            return Err(new_error!("SMP execution timed out"));
         }
         self.tat = Some(
             base.checked_add(IPI_REFILL_INTERVAL)
@@ -3207,7 +3234,10 @@ mod tests {
             std::thread::yield_now();
         }
         epoch_cancel.cancel_runs(deadline, |_| Ok(())).unwrap();
-        assert!(cancel_pacer_join.join().unwrap().is_err());
+        assert!(matches!(
+            cancel_pacer_join.join().unwrap(),
+            Err(crate::HyperlightError::ExecutionCanceledByHost())
+        ));
 
         // Verify resident AP panic recovery returns the slot and preserves payload.
         let panic_pool = ApPool::new(1, |_id, s: &mut usize, _ctx: (), _w| -> Result<()> {
@@ -3235,6 +3265,151 @@ mod tests {
     }
 
     #[test]
+    fn cancel_runs_while_active_aborts_epoch_and_wakes_parked_ap_cleanly() {
+        use std::sync::Arc;
+
+        use crate::hypervisor::InterruptHandle;
+
+        struct Kicker;
+        impl EpochKicker for Kicker {
+            fn send_kick(&self, _mask: u8) -> Result<()> {
+                Ok(())
+            }
+            fn tombstone_kicks(&self) {}
+        }
+
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+
+        // 1. Watchdog-style `cancel_runs` while `finishing == false` and AP 1 is parked:
+        //    sets `aborted = true`, `killed = false`, wakes AP 1 with `ParkExit::Closed`,
+        //    and maps `settle_and_stop_or_cancel` to `ExecutionCanceledByHost`.
+        let epoch = Arc::new(Epoch::new(2, &host).unwrap());
+        let _bsp = epoch.admit(0, ()).unwrap();
+        let pool = ApPool::new(1, |_id, slot: &mut usize, ep: Arc<Epoch>, worker| {
+            let abort = ep.arm_abort_guard();
+            *slot += 1;
+            match worker.wait_parked(None)? {
+                ParkExit::Closed => {
+                    assert!(ep.aborted(), "cancel_runs from Active must set aborted");
+                    assert!(!ep.killed(), "non-kill cancel_runs must leave killed false");
+                    assert!(!ep.is_finishing_or_settled());
+                    let _ = worker.settle_and_stop_or_cancel(abort, || {})?;
+                    Ok(())
+                }
+                other => panic!("unexpected park exit {other:?}"),
+            }
+        });
+        let ap1 = epoch.admit_arc(1, ()).unwrap();
+        pool.stage_running(1, 0usize, epoch.clone(), ap1).unwrap();
+        while epoch.state.lock().indefinitely_parked & (1 << 1) == 0 {
+            std::thread::yield_now();
+        }
+        assert!(!epoch.is_finishing_or_settled());
+        epoch.cancel_runs(deadline, |_| Ok(())).unwrap();
+        assert!(epoch.aborted());
+        assert!(!epoch.killed());
+
+        let mut reclaimed = None;
+        pool.reclaim_all(|id, val, outcome| {
+            assert_eq!(id, 1);
+            assert!(
+                matches!(
+                    outcome,
+                    Some(ApRunOutcome::Completed(Err(
+                        crate::HyperlightError::ExecutionCanceledByHost()
+                    )))
+                ),
+                "expected ExecutionCanceledByHost outcome on watchdog cancel_runs"
+            );
+            reclaimed = Some(val);
+        });
+        assert_eq!(reclaimed, Some(1));
+        assert!(epoch.verify_all_stopped().is_err());
+        // Post-cancel `InExit` helpers map closed/aborted epochs to `ExecutionCanceledByHost`,
+        // while invalid vCPU targets still surface target errors first.
+        assert!(epoch.prepare_ipi(0, 33).is_err());
+        assert!(
+            !matches!(
+                epoch.prepare_ipi(0, 33),
+                Err(crate::HyperlightError::ExecutionCanceledByHost())
+            ),
+            "invalid target 0 must fail target validation before ExecutionCanceledByHost"
+        );
+        assert!(epoch.prepare_ipi(99, 33).is_err());
+        assert!(matches!(
+            epoch.prepare_ipi(1, 33),
+            Err(crate::HyperlightError::ExecutionCanceledByHost())
+        ));
+        assert!(matches!(
+            epoch.wake_or_activate(1, None),
+            Err(crate::HyperlightError::ExecutionCanceledByHost())
+        ));
+        assert!(matches!(
+            epoch.enter_window_copy(),
+            Err(crate::HyperlightError::ExecutionCanceledByHost())
+        ));
+        assert!(matches!(
+            epoch.pace_until(Instant::now() + Duration::from_secs(1)),
+            Err(crate::HyperlightError::ExecutionCanceledByHost())
+        ));
+
+        // 2. Caller `InterruptHandle::kill()` keeps `killed == true` and `aborted == false`.
+        let epoch_kill = Arc::new(Epoch::new(2, &host).unwrap());
+        let handle = Arc::new(SmpInterrupt::new());
+        let caller: Arc<dyn InterruptHandle> = handle.clone();
+        let kicks: Arc<dyn EpochKicker> = Arc::new(Kicker);
+        let err = handle
+            .operation(|op_id| {
+                handle.activate(op_id, Arc::downgrade(&epoch_kill), Arc::downgrade(&kicks))?;
+                assert!(caller.kill());
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::HyperlightError::ExecutionCanceledByHost()
+        ));
+        assert!(epoch_kill.killed());
+        assert!(!epoch_kill.aborted());
+        assert!(matches!(
+            epoch_kill.enter_window_copy(),
+            Err(crate::HyperlightError::ExecutionCanceledByHost())
+        ));
+        assert!(matches!(
+            epoch_kill.prepare_ipi(1, 33),
+            Err(crate::HyperlightError::ExecutionCanceledByHost())
+        ));
+
+        // 3. Watchdog `cancel_runs` firing after BSP `mark_stopped()` (`bsp_result = Ok(())`)
+        //    but before `verify_all_stopped()` latches `finished_frozen`: `settled_wakes` is
+        //    `Err`, so `timed_out && (bsp_result.is_err() || settled_wakes.is_err())` surfaces
+        //    the timeout error instead of `"SMP epoch did not reach Frozen..."`.
+        let epoch_late_wd = Arc::new(Epoch::new(2, &host).unwrap());
+        let bsp_late = epoch_late_wd.admit(0, ()).unwrap();
+        epoch_late_wd.register_dormant(1).unwrap();
+        let bsp_result: Result<()> = (|| {
+            let abort = epoch_late_wd.arm_abort_guard();
+            epoch_late_wd.finish_runs(deadline, |_| Ok(()))?;
+            let mut settled = bsp_late.settle_effects(|| {})?;
+            settled.complete_once(|_| Ok(()))?;
+            let _ = settled.mark_stopped()?;
+            abort.disarm();
+            Ok(())
+        })();
+        assert!(bsp_result.is_ok());
+        // Watchdog fires right before `verify_all_stopped()`.
+        epoch_late_wd.cancel_runs(deadline, |_| Ok(())).unwrap();
+        let timed_out = true;
+        let settled_wakes = epoch_late_wd.verify_all_stopped();
+        assert!(settled_wakes.is_err());
+        assert!(timed_out && (bsp_result.is_err() || settled_wakes.is_err()));
+    }
+
+    #[test]
     fn exhaustive_two_vcpu_epoch_transition_explorer() {
         #[derive(Clone, Copy)]
         enum Step {
@@ -3248,6 +3423,7 @@ mod tests {
             WakeAp,
             ClaimParkAp,
             FinishRuns,
+            CancelRuns,
             SettleBoth,
             Complete(usize),
             MarkStopped(usize),
@@ -3255,7 +3431,7 @@ mod tests {
             CloseChecked,
         }
 
-        const STEPS: [Step; 15] = [
+        const STEPS: [Step; 16] = [
             Step::Admit(0),
             Step::Admit(1),
             Step::RegisterDormantAp,
@@ -3268,6 +3444,7 @@ mod tests {
             Step::WakeAp,
             Step::ClaimParkAp,
             Step::FinishRuns,
+            Step::CancelRuns,
             Step::SettleBoth,
             Step::Complete(0),
             Step::MarkStopped(0),
@@ -3422,6 +3599,14 @@ mod tests {
                     }
                     Step::FinishRuns => {
                         let _ = epoch.finish_runs(deadline, |_| Ok(()));
+                    }
+                    Step::CancelRuns => {
+                        let was_killed = epoch.killed();
+                        epoch.cancel_runs(deadline, |_| Ok(())).unwrap();
+                        if !was_killed {
+                            assert!(epoch.aborted());
+                        }
+                        assert!(!epoch.is_finishing_or_settled());
                     }
                     Step::SettleBoth => {
                         // Settle can only succeed when copies == 0 and all admitted workers participate.
@@ -4504,6 +4689,109 @@ mod loom_tests {
             });
             assert_eq!(slot.unwrap().observed_local_runs, 2);
             let _ = e2.verify_all_stopped().unwrap();
+        });
+    }
+
+    #[test]
+    fn watchdog_cancel_vs_in_exit_and_post_stop_verify() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let host = ExclusiveSharedMemory::new(page_size::get())
+                .unwrap()
+                .build()
+                .0;
+            let epoch = Arc::new(Epoch::new(3, &host).unwrap());
+            let bsp = epoch.admit(0, ()).unwrap();
+            let mut ap1 = epoch.admit_arc(1, ()).unwrap();
+            epoch.register_dormant(2).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            let e_wd = epoch.clone();
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let to_wd = timed_out.clone();
+            let t_watchdog = thread::spawn(move || {
+                to_wd.store(true, Ordering::Release);
+                e_wd.cancel_runs(deadline, |_| Ok(())).unwrap();
+            });
+
+            let e_ap = epoch.clone();
+            let t_ap = thread::spawn(move || -> Result<StoppedCpu> {
+                let abort = e_ap.arm_abort_guard();
+                // Exercise `Phase::InExit` (`enter_window_copy` + `prepare_ipi` +
+                // `wake_or_activate`) racing `cancel_runs` before parking and settling.
+                match ap1.cycle(
+                    || (),
+                    |(), _| -> Result<Option<Worker<'static, ()>>> {
+                        let _copy = e_ap.enter_window_copy()?;
+                        match e_ap.prepare_ipi(2, 33)? {
+                            IpiPrep::Coalesced(w2) => Ok(w2),
+                            IpiPrep::Send { pre_gen } => {
+                                e_ap.wake_or_activate(2, Some((33, pre_gen)))
+                            }
+                        }
+                    },
+                ) {
+                    Ok(Ok(Some(w2))) => drop(w2),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) | Err(e) => return Err(e),
+                }
+                while ap1.wait_parked(None)? != ParkExit::Closed {}
+                ap1.settle_and_stop_or_cancel(abort, || {})
+            });
+
+            let bsp_result = (|| -> Result<()> {
+                let abort = epoch.arm_abort_guard();
+                epoch.finish_runs(deadline, |_| Ok(()))?;
+                let mut settled = bsp.settle_effects(|| {})?;
+                settled.complete_once(|_| Ok(()))?;
+                let _ = settled.mark_stopped()?;
+                abort.disarm();
+                Ok(())
+            })();
+
+            let ap_outcome = t_ap.join().unwrap();
+            let ap_error = match ap_outcome {
+                Ok(_) | Err(crate::HyperlightError::ExecutionCanceledByHost()) => None,
+                Err(err) => Some(err),
+            };
+            t_watchdog.join().unwrap();
+            let wd_fired = timed_out.load(Ordering::Acquire);
+            let settled_wakes = epoch.verify_all_stopped();
+            let _ = epoch.wait_idle();
+
+            assert!(
+                ap_error.is_none(),
+                "AP InExit or park/settle race produced non-canceled ap_error: {ap_error:?}"
+            );
+            assert!(!epoch.killed());
+
+            // Exact production 5-step post-reclaim precedence across all 4 backends:
+            let final_res: Result<u8> = if epoch.killed() {
+                Err(crate::HyperlightError::ExecutionCanceledByHost())
+            } else if let Some(err) = ap_error {
+                Err(err)
+            } else if wd_fired && (bsp_result.is_err() || settled_wakes.is_err()) {
+                Err(new_error!("SMP execution timed out"))
+            } else {
+                bsp_result.and(settled_wakes)
+            };
+
+            match final_res {
+                Ok(_) => {
+                    // Only possible if `verify_all_stopped` ran before watchdog (impossible here
+                    // because `t_watchdog.join()` preceded `verify_all_stopped`, unless already
+                    // frozen before `cancel_runs`).
+                    assert!(!epoch.aborted());
+                }
+                Err(err) => {
+                    assert!(epoch.aborted());
+                    assert!(
+                        err.to_string().contains("timed out"),
+                        "expected clean timeout error instead of Frozen error, got {err:?}"
+                    );
+                }
+            }
         });
     }
 }

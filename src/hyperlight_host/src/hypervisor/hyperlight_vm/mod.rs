@@ -138,7 +138,9 @@ impl DispatchGuestCallError {
         let should_poison = self.is_poison_error();
         let promoted_error = match self {
             DispatchGuestCallError::Run(
-                RunVmError::CancelledBeforeEntry | RunVmError::ExecutionCancelledByHost,
+                RunVmError::CancelledBeforeEntry
+                | RunVmError::ExecutionCancelledByHost
+                | RunVmError::HandleIo(HandleIoError::Outb(HandleOutbError::CanceledByHost)),
             ) => HyperlightError::ExecutionCanceledByHost(),
 
             DispatchGuestCallError::Run(RunVmError::HandleIo(HandleIoError::Outb(

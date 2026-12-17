@@ -805,7 +805,31 @@ mod tests {
         cb_killer.join().unwrap();
         drop(sbox_cb);
 
-        // 3. Create and run a fresh 8-vCPU HVF SMP sandbox in the same process.
+        // 3. Live `DeadlineWatchdog` timeout (`cancel_runs` while `finishing == false`
+        // with AP 1 parked and spinning peers) surfaces `"timed out"` and frees all slots.
+        let mut sbox_timeout = SandboxBuilder::from_bytes(elf.clone())
+            .scratch_size(0x20_0000)
+            .num_vcpus(4)
+            .unwrap()
+            .concurrent_host_function("echo", |v: u32| v + 10)
+            .prepare_hvf_smp_reference(None)
+            .unwrap();
+        sbox_timeout
+            .boot(Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let Err(timeout_err) = sbox_timeout.call(
+            guest_call("spin"),
+            Instant::now() + Duration::from_millis(25),
+        ) else {
+            panic!("expected timeout error from spin");
+        };
+        assert!(
+            timeout_err.to_string().contains("timed out"),
+            "expected timeout error, got {timeout_err:?}"
+        );
+        drop(sbox_timeout);
+
+        // 4. Create and run a fresh 8-vCPU HVF SMP sandbox in the same process.
         let mut sbox_after = SandboxBuilder::from_bytes(elf)
             .scratch_size(0x20_0000)
             .num_vcpus(8)

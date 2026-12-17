@@ -22,6 +22,8 @@ use crate::sandbox::trace::MemTraceInfo;
 /// Errors that can occur when handling an outb operation from the guest.
 #[derive(Debug, thiserror::Error)]
 pub enum HandleOutbError {
+    #[error("Execution was canceled by the host")]
+    CanceledByHost,
     #[error("Guest aborted: error code {code}, message: {message}")]
     GuestAborted {
         /// The error code from the guest
@@ -364,8 +366,12 @@ pub(crate) fn handle_g2h<G>(
             .encode(encode_buffer)
             .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?;
 
-        virtq::try_write_response(&mut resp, &encoded, dims.pool_len(), || Ok(access()?))
-            .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?
+        virtq::try_write_response(&mut resp, &encoded, dims.pool_len(), || Ok(access()?)).map_err(
+            |err| match err.downcast::<HandleOutbError>() {
+                Ok(outb_err) => outb_err,
+                Err(other) => HandleOutbError::WriteHostFunctionResponse(other.to_string()),
+            },
+        )?
     };
 
     let _guard = if let Some(guard) = guard {
@@ -388,7 +394,10 @@ pub(crate) fn handle_g2h<G>(
         // The guest must receive a response for this correlation id. Failure
         // to fit even this small error makes the transport unusable.
         virtq::try_write_response(&mut resp, &encoded, dims.pool_len(), || Ok(access()?))
-            .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?
+            .map_err(|err| match err.downcast::<HandleOutbError>() {
+                Ok(outb_err) => outb_err,
+                Err(other) => HandleOutbError::WriteHostFunctionResponse(other.to_string()),
+            })?
             .ok_or_else(|| {
                 HandleOutbError::WriteHostFunctionResponse(format!(
                     "Writable response capacity {resp_capacity} cannot hold a transport error"
@@ -632,6 +641,19 @@ mod tests {
                     .unwrap()
                     .is_err()
             );
+        }
+
+        #[test]
+        fn canceled_by_host_survives_anyhow_downcast_without_stringification() {
+            use super::super::HandleOutbError;
+
+            let wrapped: anyhow::Result<()> = Err(HandleOutbError::CanceledByHost.into());
+            let recovered = wrapped.map_err(|err| match err.downcast::<HandleOutbError>() {
+                Ok(HandleOutbError::CanceledByHost) => HandleOutbError::CanceledByHost,
+                Ok(other) => HandleOutbError::WriteHostFunctionResponse(other.to_string()),
+                Err(err) => HandleOutbError::WriteHostFunctionResponse(err.to_string()),
+            });
+            assert!(matches!(recovered, Err(HandleOutbError::CanceledByHost)));
         }
     }
 }

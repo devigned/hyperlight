@@ -744,14 +744,24 @@ impl EpochContext {
                         &mut encode_buffer,
                         false,
                         || {
-                            access().map_err(|e| {
-                                crate::sandbox::outb::HandleOutbError::ReadHostFunctionCall(
-                                    e.to_string(),
-                                )
+                            access().map_err(|e| match e {
+                                crate::HyperlightError::ExecutionCanceledByHost() => {
+                                    crate::sandbox::outb::HandleOutbError::CanceledByHost
+                                }
+                                other => {
+                                    crate::sandbox::outb::HandleOutbError::ReadHostFunctionCall(
+                                        other.to_string(),
+                                    )
+                                }
                             })
                         },
                     )
-                    .map_err(|e| new_error!("SMP G2H: {e}"))?;
+                    .map_err(|e| match e {
+                        crate::sandbox::outb::HandleOutbError::CanceledByHost => {
+                            crate::HyperlightError::ExecutionCanceledByHost()
+                        }
+                        other => new_error!("SMP G2H: {other}"),
+                    })?;
                     return Ok(Action::Continue);
                 }
                 if port == VmAction::Halt as u16 && id == 0 && (self.startup || value == 0) {
@@ -810,6 +820,9 @@ impl EpochContext {
                     }
                     for target in 0..count {
                         if mask & (1 << target) != 0 {
+                            if self.epoch.is_closed() && !self.epoch.is_finishing_or_settled() {
+                                return Err(crate::HyperlightError::ExecutionCanceledByHost());
+                            }
                             let due = self.ipi_pacers[target]
                                 .lock()
                                 .acquire(Instant::now(), self.deadline)?;
@@ -1092,20 +1105,30 @@ impl EpochContext {
             }
         }
 
-        if self.epoch.killed() {
+        if !self.epoch.is_finishing_or_settled() {
             return Err(crate::HyperlightError::ExecutionCanceledByHost());
         }
-        if self.epoch.aborted() {
-            return Err(new_error!("SMP peer worker aborted"));
-        }
-        let mut settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
+        let mut settled = match worker.settle_effects(|| self.kicks.fence_non_kill()) {
+            Ok(s) => s,
+            Err(_) if !self.epoch.is_finishing_or_settled() => {
+                return Err(crate::HyperlightError::ExecutionCanceledByHost());
+            }
+            Err(e) => return Err(e),
+        };
         if let Some(owed) = owed_out.take() {
             let startup = self.startup;
             let image = &self.image;
-            settled.complete_once(|_| {
+            let mut ran_scalar_out = false;
+            if let Err(e) = settled.complete_once(|_| {
+                ran_scalar_out = true;
                 cpu.complete_scalar_out(image, owed, startup, stats)
                     .map(drop)
-            })?;
+            }) {
+                if !ran_scalar_out && !self.epoch.is_finishing_or_settled() {
+                    return Err(crate::HyperlightError::ExecutionCanceledByHost());
+                }
+                return Err(e);
+            }
         }
         let continuation = if let Some(deadline) = unclaimed_park {
             ap.park = Some(ApPark::RetiredUnclaimed { deadline });
@@ -1120,7 +1143,12 @@ impl EpochContext {
             ap.park = None;
             FrozenContinuation::RunningOrInterrupted
         };
-        settled.mark_stopped()?;
+        if let Err(e) = settled.mark_stopped() {
+            if !self.epoch.is_finishing_or_settled() {
+                return Err(crate::HyperlightError::ExecutionCanceledByHost());
+            }
+            return Err(e);
+        }
         abort.disarm();
         Ok(continuation)
     }
@@ -1814,12 +1842,24 @@ impl Machine {
             let _ = epoch.wait_idle();
             return Err(err);
         }
-        if timed_out && bsp_result.is_err() {
+        if timed_out && (bsp_result.is_err() || settled_wakes.is_err()) {
             let _ = epoch.wait_idle();
             return Err(new_error!("SMP execution timed out"));
         }
-        let regs = bsp_result?;
-        self.wakes = settled_wakes?;
+        let regs = match bsp_result {
+            Ok(regs) => regs,
+            Err(err) => {
+                let _ = epoch.wait_idle();
+                return Err(err);
+            }
+        };
+        self.wakes = match settled_wakes {
+            Ok(wakes) => wakes,
+            Err(err) => {
+                let _ = epoch.wait_idle();
+                return Err(err);
+            }
+        };
         self.continuations[0] = (!startup).then_some(FrozenContinuation::CompletedBspHalt);
         for (i, slot) in self.cpus.iter().enumerate().skip(1) {
             self.continuations[i] = slot.ap.as_ref().and_then(|a| a.last_continuation);
