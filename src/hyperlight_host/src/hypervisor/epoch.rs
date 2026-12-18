@@ -231,6 +231,7 @@ struct State {
     finished_frozen: bool,
     admitted_mask: u8,
     dormant_mask: u8,
+    parked_mask: u8,
     completion_issued: u8,
     stopped_mask: u8,
     wakes: u8,
@@ -272,8 +273,10 @@ impl State {
 pub(crate) struct Epoch {
     #[cfg(test)]
     scratch: ScratchReservation,
+    count: u8,
     state: Mutex<State>,
     changed: Condvar,
+    parkers: [Condvar; MAX_EPOCH_VCPUS],
 }
 
 impl Epoch {
@@ -286,6 +289,7 @@ impl Epoch {
         Ok(Self {
             #[cfg(test)]
             scratch: scratch.scratch_reservation(),
+            count: count as u8,
             state: Mutex::new(State {
                 #[cfg(test)]
                 indefinitely_parked: 0,
@@ -301,6 +305,7 @@ impl Epoch {
                 finished_frozen: false,
                 admitted_mask: 0,
                 dormant_mask: 0,
+                parked_mask: 0,
                 completion_issued: 0,
                 stopped_mask: 0,
                 wakes: 0,
@@ -310,7 +315,14 @@ impl Epoch {
                 latched_irr: [[0; 4]; MAX_EPOCH_VCPUS],
             }),
             changed: Condvar::new(),
+            parkers: std::array::from_fn(|_| Condvar::new()),
         })
+    }
+
+    fn notify_all_parkers(&self) {
+        for parker in &self.parkers[..usize::from(self.count)] {
+            parker.notify_all();
+        }
     }
 
     #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
@@ -396,11 +408,12 @@ impl Epoch {
         Ok(())
     }
 
-    /// Prepare an edge-triggered `vector` IPI to AP `id`. Returns [`IpiPrep::Coalesced`]
-    /// only when a prior `KVM_SIGNAL_MSI` for `vector` is provably still latched in
-    /// kernel LAPIC `IRR` with zero intervening `KVM_RUN` entries. Otherwise records
-    /// `run_gen[id]` prior to `KVM_SIGNAL_MSI` so [`Self::wake_or_activate`] never
-    /// latches `latched_irr` across a concurrent `InRun` cycle.
+    /// Prepare an edge-triggered `vector` IPI to vCPU `id` (`0..count`). Returns
+    /// [`IpiPrep::Coalesced`] only when a prior `KVM_SIGNAL_MSI` for `vector` is
+    /// provably still latched in kernel LAPIC `IRR` with zero intervening `KVM_RUN`
+    /// entries. Otherwise records `run_gen[id]` prior to interrupt injection so
+    /// [`Self::wake_or_activate`] never latches `latched_irr` across a concurrent
+    /// `InRun` cycle.
     #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn prepare_ipi(
         self: &std::sync::Arc<Self>,
@@ -408,7 +421,7 @@ impl Epoch {
         vector: u8,
     ) -> Result<IpiPrep> {
         let mut state = self.state.lock();
-        if id == 0 || state.workers().get(id).is_none() {
+        if state.workers().get(id).is_none() {
             return Err(new_error!("cannot wake vCPU {id}"));
         }
         if state.tombstoned || state.killed || state.aborted || (state.closed && !state.finishing) {
@@ -423,6 +436,7 @@ impl Epoch {
                 state.dormant_mask &= !(1 << id);
                 state.workers[id] = Phase::Admitted;
                 state.admitted_mask |= 1 << id;
+                self.changed.notify_all();
                 Some(Worker {
                     lease: (),
                     admission: Admission {
@@ -433,7 +447,7 @@ impl Epoch {
             } else {
                 None
             };
-            self.changed.notify_all();
+            self.parkers[id].notify_one();
             return Ok(IpiPrep::Coalesced(activated));
         }
         Ok(IpiPrep::Send {
@@ -441,10 +455,11 @@ impl Epoch {
         })
     }
 
-    /// Record a wake (and optional `(vector, pre_gen)` after `KVM_SIGNAL_MSI`),
-    /// atomically promoting a dormant AP into `Admitted` if the epoch is still open.
-    /// Sets `latched_irr[id][vector]` if and only if `pre_gen == Some(state.run_gen[id])`
-    /// and `workers[id]` is neither `InRun` nor `Completing`.
+    /// Record a wake (and optional `(vector, pre_gen)` after interrupt injection)
+    /// for vCPU `id` (`0..count`), atomically promoting a dormant AP into `Admitted`
+    /// if the epoch is still open. Sets `latched_irr[id][vector]` if and only if
+    /// `pre_gen == Some(state.run_gen[id])` and `workers[id]` is neither `InRun` nor
+    /// `Completing`.
     #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
     pub(crate) fn wake_or_activate(
         self: &std::sync::Arc<Self>,
@@ -452,7 +467,7 @@ impl Epoch {
         injected: Option<(u8, Option<u64>)>,
     ) -> Result<Option<Worker<'static, ()>>> {
         let mut state = self.state.lock();
-        if id == 0 || state.workers().get(id).is_none() {
+        if state.workers().get(id).is_none() {
             return Err(new_error!("cannot wake vCPU {id}"));
         }
         if state.tombstoned || state.killed || state.aborted || (state.closed && !state.finishing) {
@@ -470,6 +485,7 @@ impl Epoch {
             state.workers[id] = Phase::Admitted;
             state.admitted_mask |= 1 << id;
             self.changed.notify_all();
+            self.parkers[id].notify_one();
             return Ok(Some(Worker {
                 lease: (),
                 admission: Admission {
@@ -478,7 +494,7 @@ impl Epoch {
                 },
             }));
         }
-        self.changed.notify_all();
+        self.parkers[id].notify_one();
         Ok(None)
     }
 
@@ -523,6 +539,7 @@ impl Epoch {
             state.closed = true;
             state.finishing = false;
             self.changed.notify_all();
+            self.notify_all_parkers();
         }
     }
 
@@ -534,6 +551,7 @@ impl Epoch {
         state.closed = true;
         state.finishing = false;
         self.changed.notify_all();
+        self.notify_all_parkers();
     }
 
     #[cfg(test)]
@@ -558,6 +576,7 @@ impl Epoch {
         state.finishing = false;
         state.closed = true;
         self.changed.notify_all();
+        self.notify_all_parkers();
         state.running()
     }
 
@@ -573,6 +592,7 @@ impl Epoch {
         state.finishing = false;
         state.closed = true;
         self.changed.notify_all();
+        self.notify_all_parkers();
         Ok(state.running())
     }
 
@@ -590,6 +610,7 @@ impl Epoch {
         state.finishing = false;
         state.killed = true;
         self.changed.notify_all();
+        self.notify_all_parkers();
         true
     }
 
@@ -603,7 +624,7 @@ impl Epoch {
         self.state.lock().aborted
     }
 
-    /// Remember a wake that races an AP's park. Allowed while `finishing == true`
+    /// Remember a wake that races a vCPU's park. Allowed while `finishing == true`
     /// until `AllEffectsSettled` clears `finishing`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn wake(&self, id: usize) -> Result<()> {
@@ -613,13 +634,12 @@ impl Epoch {
             || state.aborted
             || (state.closed && !state.finishing)
             || (!state.closed && (state.dormant_mask & (1 << id)) != 0)
-            || id == 0
             || state.workers().get(id).is_none()
         {
             return Err(new_error!("cannot wake vCPU {id}"));
         }
         state.wakes |= 1 << id;
-        self.changed.notify_all();
+        self.parkers[id].notify_one();
         Ok(())
     }
 
@@ -642,6 +662,7 @@ impl Epoch {
         state.finishing = false;
         state.closed = true;
         self.changed.notify_all();
+        self.notify_all_parkers();
     }
 
     /// Transition `Active -> Finishing` (`closed = true, finishing = true`),
@@ -666,7 +687,9 @@ impl Epoch {
             if !state.closed {
                 state.closed = true;
                 state.finishing = true;
+                state.wakes &= !1;
                 self.changed.notify_all();
+                self.notify_all_parkers();
             }
         }
         self.stop_runs(deadline, kick)?;
@@ -808,6 +831,9 @@ impl Epoch {
             ));
         }
         state.finished_frozen = true;
+        // BSP (vCPU 0) always ends an epoch via `CompletedBspHalt` and never carries a
+        // cross-epoch `RetiredParkUnclaimed` continuation.
+        state.wakes &= !1;
         Ok(state.wakes)
     }
 
@@ -936,13 +962,17 @@ struct Cycle<'a>(&'a Admission<'a>);
 impl Drop for Cycle<'_> {
     fn drop(&mut self) {
         let mut state = self.0.epoch.state.lock();
-        if std::thread::panicking() {
+        let panicked = std::thread::panicking();
+        if panicked {
             state.closed = true;
             state.finishing = false;
             state.aborted = true;
         }
         state.workers[self.0.id] = Phase::Admitted;
         self.0.epoch.changed.notify_all();
+        if panicked {
+            self.0.epoch.notify_all_parkers();
+        }
     }
 }
 
@@ -954,7 +984,8 @@ struct Completing<'a> {
 impl Drop for Completing<'_> {
     fn drop(&mut self) {
         let mut state = self.admission.epoch.state.lock();
-        if self.completed && !std::thread::panicking() {
+        let aborted_here = !self.completed || std::thread::panicking();
+        if !aborted_here {
             state.workers[self.admission.id] = Phase::EffectsSettled;
         } else {
             state.aborted = true;
@@ -963,6 +994,9 @@ impl Drop for Completing<'_> {
             state.workers[self.admission.id] = Phase::Admitted;
         }
         self.admission.epoch.changed.notify_all();
+        if aborted_here {
+            self.admission.epoch.notify_all_parkers();
+        }
     }
 }
 
@@ -991,23 +1025,26 @@ impl<'a, L> Worker<'a, L> {
         let id = self.admission.id;
         let epoch: &Epoch = &self.admission.epoch;
         let mut state = epoch.state.lock();
-        if id == 0 || state.workers[id] != Phase::Admitted {
+        if state.workers().get(id) != Some(&Phase::Admitted) {
             return Err(new_error!("vCPU {id} cannot park"));
         }
+        state.parked_mask |= 1 << id;
         #[cfg(test)]
         if deadline.is_none() {
             state.indefinitely_parked |= 1 << id;
             epoch.changed.notify_all();
         }
+        let parker = &epoch.parkers[id];
         while !state.closed && state.wakes & (1 << id) == 0 {
             if let Some(deadline) = deadline {
-                if epoch.changed.wait_until_timed_out(&mut state, deadline) {
+                if parker.wait_until_timed_out(&mut state, deadline) {
                     break;
                 }
             } else {
-                epoch.changed.wait(&mut state);
+                parker.wait(&mut state);
             }
         }
+        state.parked_mask &= !(1 << id);
         #[cfg(test)]
         {
             state.indefinitely_parked &= !(1 << id);
@@ -2435,9 +2472,15 @@ mod tests {
             .build()
             .0;
         let epoch = Epoch::new(2, &host).unwrap();
+        let bsp = epoch.admit(0, ()).unwrap();
         let ap = epoch.admit(1, ()).unwrap();
-        assert!(epoch.wake(0).is_err());
         assert!(epoch.wake(2).is_err());
+        epoch.wake(0).unwrap();
+        assert_eq!(bsp.wait_parked(None).unwrap(), ParkExit::Woken);
+        assert_eq!(
+            bsp.wait_parked(Some(Instant::now())).unwrap(),
+            ParkExit::Deadline
+        );
         epoch.wake(1).unwrap();
         assert_eq!(ap.wait_parked(None).unwrap(), ParkExit::Woken);
         assert_eq!(
@@ -2446,7 +2489,9 @@ mod tests {
         );
         assert!(epoch.wait_for_parked_aps(1 << 1, Instant::now()).is_err());
         epoch.close();
+        assert_eq!(bsp.wait_parked(None).unwrap(), ParkExit::Closed);
         assert_eq!(ap.wait_parked(None).unwrap(), ParkExit::Closed);
+        assert!(epoch.wake(0).is_err());
         assert!(epoch.wake(1).is_err());
     }
 
@@ -3331,17 +3376,25 @@ mod tests {
         assert!(epoch.verify_all_stopped().is_err());
         // Post-cancel `InExit` helpers map closed/aborted epochs to `ExecutionCanceledByHost`,
         // while invalid vCPU targets still surface target errors first.
-        assert!(epoch.prepare_ipi(0, 33).is_err());
+        assert!(epoch.prepare_ipi(2, 33).is_err());
         assert!(
             !matches!(
-                epoch.prepare_ipi(0, 33),
+                epoch.prepare_ipi(2, 33),
                 Err(crate::HyperlightError::ExecutionCanceledByHost())
             ),
-            "invalid target 0 must fail target validation before ExecutionCanceledByHost"
+            "out-of-range target 2 must fail target validation before ExecutionCanceledByHost"
         );
         assert!(epoch.prepare_ipi(99, 33).is_err());
         assert!(matches!(
+            epoch.prepare_ipi(0, 33),
+            Err(crate::HyperlightError::ExecutionCanceledByHost())
+        ));
+        assert!(matches!(
             epoch.prepare_ipi(1, 33),
+            Err(crate::HyperlightError::ExecutionCanceledByHost())
+        ));
+        assert!(matches!(
+            epoch.wake_or_activate(0, None),
             Err(crate::HyperlightError::ExecutionCanceledByHost())
         ));
         assert!(matches!(
@@ -3407,6 +3460,91 @@ mod tests {
         let settled_wakes = epoch_late_wd.verify_all_stopped();
         assert!(settled_wakes.is_err());
         assert!(timed_out && (bsp_result.is_err() || settled_wakes.is_err()));
+    }
+
+    #[test]
+    fn bsp_park_and_per_vcpu_parkers_wake_without_cross_talk() {
+        use std::sync::Arc;
+
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let epoch = Arc::new(Epoch::new(4, &host).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(epoch.register_dormant(0).is_err());
+
+        let mut bsp = epoch.admit(0, ()).unwrap();
+        let ap1 = epoch.admit_arc(1, ()).unwrap();
+        let ap2 = epoch.admit_arc(2, ()).unwrap();
+        epoch.register_dormant(3).unwrap();
+
+        let e_ap2 = epoch.clone();
+        let ap2_thread = std::thread::spawn(move || {
+            let abort = e_ap2.arm_abort_guard();
+            assert_eq!(ap2.wait_parked(None).unwrap(), ParkExit::Closed);
+            ap2.settle_and_stop_or_cancel(abort, || {})
+        });
+        epoch
+            .wait_for_parked_aps(1 << 2, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+
+        let e_ap1 = epoch.clone();
+        let ap1_thread = std::thread::spawn(move || {
+            let abort = e_ap1.arm_abort_guard();
+            // Wait until BSP 0 is parked on `parkers[0]`.
+            e_ap1
+                .wait_for_parked_aps(1 << 0, Instant::now() + Duration::from_secs(2))
+                .unwrap();
+            let pre_gen = match e_ap1.prepare_ipi(0, 0xf3).unwrap() {
+                IpiPrep::Send { pre_gen } => pre_gen,
+                IpiPrep::Coalesced(_) => panic!("initial 0xf3 to parked BSP must send"),
+            };
+            assert!(pre_gen.is_some());
+            assert!(
+                e_ap1
+                    .wake_or_activate(0, Some((0xf3, pre_gen)))
+                    .unwrap()
+                    .is_none()
+            );
+            // Duplicate `0xf3` before BSP re-enters `cycle` coalesces in `latched_irr[0]`.
+            assert!(matches!(
+                e_ap1.prepare_ipi(0, 0xf3).unwrap(),
+                IpiPrep::Coalesced(None)
+            ));
+            assert_eq!(ap1.wait_parked(None).unwrap(), ParkExit::Closed);
+            ap1.settle_and_stop_or_cancel(abort, || {})
+        });
+
+        let bsp_abort = epoch.arm_abort_guard();
+        assert_eq!(bsp.wait_parked(None).unwrap(), ParkExit::Woken);
+        // Entering `cycle` clears `latched_irr[0]`.
+        bsp.cycle(|| (), |(), _| ()).unwrap();
+        // A late `SendIpi(0, 0xf3)` arriving before BSP halts without re-parking
+        // must not leak `wakes & 1` out of `verify_all_stopped()`.
+        let pre_gen = match epoch.prepare_ipi(0, 0xf3).unwrap() {
+            IpiPrep::Send { pre_gen } => pre_gen,
+            IpiPrep::Coalesced(_) => panic!("post-cycle 0xf3 must send"),
+        };
+        assert!(
+            epoch
+                .wake_or_activate(0, Some((0xf3, pre_gen)))
+                .unwrap()
+                .is_none()
+        );
+
+        epoch
+            .wait_for_parked_aps((1 << 1) | (1 << 2), Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        epoch.finish_runs(deadline, |_| Ok(())).unwrap();
+        let settled = bsp.settle_effects(|| {}).unwrap();
+        settled.mark_stopped().unwrap();
+        bsp_abort.disarm();
+
+        ap1_thread.join().unwrap().unwrap();
+        ap2_thread.join().unwrap().unwrap();
+        let settled_wakes = epoch.verify_all_stopped().unwrap();
+        assert_eq!(settled_wakes, 0);
     }
 
     #[test]
@@ -4792,6 +4930,61 @@ mod loom_tests {
                     );
                 }
             }
+        });
+    }
+
+    #[test]
+    fn bsp_park_woken_by_ap_ipi_and_settled() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let host = ExclusiveSharedMemory::new(page_size::get())
+                .unwrap()
+                .build()
+                .0;
+            let epoch = Arc::new(Epoch::new(3, &host).unwrap());
+            let mut bsp = epoch.admit(0, ()).unwrap();
+            let mut ap1 = epoch.admit_arc(1, ()).unwrap();
+            let ap2 = epoch.admit_arc(2, ()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            let e_ap2 = epoch.clone();
+            let t_ap2 = thread::spawn(move || -> Result<StoppedCpu> {
+                let abort = e_ap2.arm_abort_guard();
+                while ap2.wait_parked(None)? != ParkExit::Closed {}
+                ap2.settle_and_stop_or_cancel(abort, || {})
+            });
+
+            let e_ap1 = epoch.clone();
+            let t_ap1 = thread::spawn(move || -> Result<StoppedCpu> {
+                let abort = e_ap1.arm_abort_guard();
+                ap1.cycle(
+                    || (),
+                    |(), _| -> Result<()> {
+                        match e_ap1.prepare_ipi(0, 0xf3)? {
+                            IpiPrep::Coalesced(_) => {}
+                            IpiPrep::Send { pre_gen } => {
+                                let _ = e_ap1.wake_or_activate(0, Some((0xf3, pre_gen)))?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )??;
+                while ap1.wait_parked(None)? != ParkExit::Closed {}
+                ap1.settle_and_stop_or_cancel(abort, || {})
+            });
+
+            let bsp_abort = epoch.arm_abort_guard();
+            assert_eq!(bsp.wait_parked(None).unwrap(), ParkExit::Woken);
+            bsp.cycle(|| (), |(), _| ()).unwrap();
+            epoch.finish_runs(deadline, |_| Ok(())).unwrap();
+            let settled = bsp.settle_effects(|| {}).unwrap();
+            let _ = settled.mark_stopped().unwrap();
+            bsp_abort.disarm();
+
+            t_ap1.join().unwrap().unwrap();
+            t_ap2.join().unwrap().unwrap();
+            assert_eq!(epoch.verify_all_stopped().unwrap(), 0);
         });
     }
 }

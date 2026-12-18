@@ -470,16 +470,12 @@ impl Partition {
                 "invalid physical IPI target {target} or vector {vector}"
             ));
         }
-        let pre_gen = if target != 0 {
-            match epoch.prepare_ipi(target as usize, vector as u8)? {
-                crate::hypervisor::epoch::IpiPrep::Coalesced(activated) => {
-                    stats.coalesced_ipis += 1;
-                    return Ok(activated.map(|w| (target as usize, w)));
-                }
-                crate::hypervisor::epoch::IpiPrep::Send { pre_gen } => pre_gen,
+        let pre_gen = match epoch.prepare_ipi(target as usize, vector as u8)? {
+            crate::hypervisor::epoch::IpiPrep::Coalesced(activated) => {
+                stats.coalesced_ipis += 1;
+                return Ok(activated.map(|w| (target as usize, w)));
             }
-        } else {
-            None
+            crate::hypervisor::epoch::IpiPrep::Send { pre_gen } => pre_gen,
         };
         let delivered = vm
             .signal_msi(kvm_bindings::kvm_msi {
@@ -494,12 +490,8 @@ impl Partition {
         stats.signal_msis += 1;
         #[cfg(test)]
         msi_count.fetch_add(1, Ordering::Relaxed);
-        if target != 0 {
-            let activated =
-                epoch.wake_or_activate(target as usize, Some((vector as u8, pre_gen)))?;
-            return Ok(activated.map(|w| (target as usize, w)));
-        }
-        Ok(None)
+        let activated = epoch.wake_or_activate(target as usize, Some((vector as u8, pre_gen)))?;
+        Ok(activated.map(|w| (target as usize, w)))
     }
 
     #[allow(deprecated)]

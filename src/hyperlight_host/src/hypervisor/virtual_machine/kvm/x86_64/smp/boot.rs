@@ -783,7 +783,7 @@ impl EpochContext {
                         sb.read(offset(arena.start_block_addr(target))?)?,
                     ));
                 }
-                if port == VmAction::ParkVcpu as u16 && id != 0 && value == 0 {
+                if port == VmAction::ParkVcpu as u16 && value == 0 {
                     stats.park_vcpu_exits += 1;
                     let _guard = access()?;
                     let ns = control.read::<u64>(
@@ -799,7 +799,7 @@ impl EpochContext {
                         Some(
                             Instant::now()
                                 .checked_add(Duration::from_nanos(ns))
-                                .ok_or_else(|| new_error!("AP park deadline overflows"))?,
+                                .ok_or_else(|| new_error!("vCPU park deadline overflows"))?,
                         )
                     }));
                 }
@@ -1816,7 +1816,74 @@ impl Machine {
                             },
                         )?;
                     }
-                    Action::Park(_) => break Err(new_error!("BSP cannot park")),
+                    Action::Park(deadline) => {
+                        if let Some(owed) = bsp_owed_out.take() {
+                            let mut owed_slot = Some(owed);
+                            worker.cycle(
+                                || {
+                                    let o = owed_slot
+                                        .take()
+                                        .ok_or_else(|| new_error!("missing owed BSP OUT"))?;
+                                    bsp_cpu.complete_scalar_out(
+                                        image,
+                                        o,
+                                        startup,
+                                        &mut bsp_slot.stats,
+                                    )
+                                },
+                                |res, _| res,
+                            )??;
+                        }
+                        #[cfg(all(gdb, not(loom)))]
+                        if let Some((dbg, _)) = ctx.debug.as_ref()
+                            && (dbg.is_enabled() || bsp_slot.debug_armed.any())
+                        {
+                            let mut vcpu_dbg = KvmDebugVcpu {
+                                fd: bsp_cpu.fd,
+                                armed: &mut bsp_slot.debug_armed,
+                            };
+                            vcpu_dbg.apply_debug(false, false, &[None; 4])?;
+                            let (regs, fpu, rpt) = vcpu_dbg.read_state().unwrap_or((
+                                CommonRegisters::default(),
+                                CommonFpu::default(),
+                                root,
+                            ));
+                            dbg.leave_for_park(
+                                0,
+                                VcpuDebugSnapshot {
+                                    regs,
+                                    fpu,
+                                    root_pt: if rpt != 0 { rpt } else { root },
+                                },
+                            );
+                        }
+                        match worker.wait_parked(deadline)? {
+                            ParkExit::Closed => {
+                                return Err(crate::HyperlightError::ExecutionCanceledByHost());
+                            }
+                            ParkExit::Woken | ParkExit::Deadline => {
+                                if epoch.is_closed() {
+                                    return Err(crate::HyperlightError::ExecutionCanceledByHost());
+                                }
+                                #[cfg(all(gdb, not(loom)))]
+                                if let Some((dbg, _)) = ctx.debug.as_ref()
+                                    && dbg.is_enabled()
+                                {
+                                    let mut vcpu_dbg = KvmDebugVcpu {
+                                        fd: bsp_cpu.fd,
+                                        armed: &mut bsp_slot.debug_armed,
+                                    };
+                                    dbg.reenter_from_park(
+                                        0,
+                                        &mut vcpu_dbg,
+                                        &ctx.epoch,
+                                        &*ctx,
+                                        &*ctx.kicks,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         })();

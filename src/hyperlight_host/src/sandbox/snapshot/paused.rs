@@ -325,7 +325,7 @@ pub(crate) fn decode_scalar_out_bytes(
         p if p == OutBAction::VirtqNotify as u16 => cpu_id < 8,
         p if p == VmAction::StartVcpu as u16 => cpu_id == 0 && startup,
         p if p == VmAction::SendIpi as u16 => cpu_id < 8,
-        p if p == VmAction::ParkVcpu as u16 => (1..8).contains(&cpu_id),
+        p if p == VmAction::ParkVcpu as u16 => cpu_id < 8,
         _ => false,
     };
     if !allowed {
@@ -2033,7 +2033,11 @@ mod tests {
 
         assert!(decode_scalar_out_bytes(&[0xe7, 0x7e], 0, 0x7e, 0, false).is_err());
         assert!(decode_scalar_out_bytes(&[0xe7, 108], 0, 108, 1, false).is_err());
-        assert!(decode_scalar_out_bytes(&[0xe7, 112], 0, 112, 0, false).is_err());
+        assert_eq!(
+            decode_scalar_out_bytes(&[0xe7, 112], 0, 112, 0, false).unwrap(),
+            2
+        );
+        assert!(decode_scalar_out_bytes(&[0xe7, 112], 0, 112, 8, false).is_err());
         assert!(decode_scalar_out_bytes(&[0xe7, 110], 0, 110, 0, false).is_err());
         assert!(decode_scalar_out_bytes(&[0xf3, 0x6f], 109, 109, 0, false).is_err());
         assert!(decode_scalar_out_bytes(&[0xe6, 109], 0, 109, 0, false).is_err());

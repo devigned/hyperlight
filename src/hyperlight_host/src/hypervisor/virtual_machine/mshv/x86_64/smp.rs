@@ -211,16 +211,12 @@ impl Partition {
                 "invalid physical IPI target {target} or vector {vector}"
             ));
         }
-        let pre_gen = if target != 0 {
-            match epoch.prepare_ipi(target as usize, vector as u8)? {
-                IpiPrep::Coalesced(activated) => {
-                    stats.coalesced_ipis += 1;
-                    return Ok(activated.map(|w| (target as usize, w)));
-                }
-                IpiPrep::Send { pre_gen } => pre_gen,
+        let pre_gen = match epoch.prepare_ipi(target as usize, vector as u8)? {
+            IpiPrep::Coalesced(activated) => {
+                stats.coalesced_ipis += 1;
+                return Ok(activated.map(|w| (target as usize, w)));
             }
-        } else {
-            None
+            IpiPrep::Send { pre_gen } => pre_gen,
         };
         vm.request_virtual_interrupt(&InterruptRequest {
             interrupt_type: hv_interrupt_type_HV_X64_INTERRUPT_TYPE_FIXED,
@@ -232,12 +228,8 @@ impl Partition {
         })
         .map_err(|e| new_error!("MSHV request_virtual_interrupt({target}, {vector}): {e}"))?;
         stats.signal_msis += 1;
-        if target != 0 {
-            let activated =
-                epoch.wake_or_activate(target as usize, Some((vector as u8, pre_gen)))?;
-            return Ok(activated.map(|w| (target as usize, w)));
-        }
-        Ok(None)
+        let activated = epoch.wake_or_activate(target as usize, Some((vector as u8, pre_gen)))?;
+        Ok(activated.map(|w| (target as usize, w)))
     }
 
     #[allow(deprecated)]

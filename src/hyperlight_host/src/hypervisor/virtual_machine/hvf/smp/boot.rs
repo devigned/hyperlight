@@ -858,7 +858,7 @@ impl EpochContext {
                                 return Ok(Action::Continue);
                             }
                         }
-                        if port == VmAction::ParkVcpu as u16 && id != 0 && value == 0 {
+                        if port == VmAction::ParkVcpu as u16 && value == 0 {
                             stats.park_vcpu_exits += 1;
                             let ns = {
                                 let _guard = self.epoch.enter_window_copy()?;
@@ -916,26 +916,6 @@ impl EpochContext {
         }
 
         let dest_off = ipi_ctl_scratch_offset(&self.image.layout, dest)?;
-        if dest == 0 {
-            let prev = {
-                let _guard = self.epoch.enter_window_copy()?;
-                dest_ctl.fetch_or_atomic::<AtomicU64>(
-                    dest_off + word_off,
-                    bit_mask,
-                    Ordering::SeqCst,
-                )?
-            };
-            if prev & bit_mask != 0 {
-                stats.coalesced_ipis += 1;
-            } else {
-                stats.signal_msis += 1;
-            }
-            if caller != 0 {
-                self.kicks.kick_one(0)?;
-            }
-            return Ok(());
-        }
-
         match self.epoch.prepare_ipi(dest, vec)? {
             IpiPrep::Coalesced(activated) => {
                 // Ensure the pending bit is visible in guest memory even when coalesced.
@@ -1055,7 +1035,44 @@ impl EpochContext {
                         },
                     )?;
                 }
-                Ok(Action::Park(_)) => return Err(new_error!("HVF BSP cannot park")),
+                Ok(Action::Park(park_deadline)) => {
+                    #[cfg(all(gdb, not(loom)))]
+                    let default_pt = self.image.layout.get_pt_base_gpa();
+                    #[cfg(all(gdb, not(loom)))]
+                    if let Some((dbg, _)) = self.debug.as_ref()
+                        && dbg.is_enabled()
+                    {
+                        let (regs, fpu, rpt) = cpu.read_state().unwrap_or((
+                            CommonRegisters::default(),
+                            CommonFpu::default(),
+                            default_pt,
+                        ));
+                        dbg.leave_for_park(
+                            0,
+                            VcpuDebugSnapshot {
+                                regs,
+                                fpu,
+                                root_pt: if rpt != 0 { rpt } else { default_pt },
+                            },
+                        );
+                    }
+                    match worker.wait_parked(park_deadline)? {
+                        ParkExit::Closed => {
+                            return Err(crate::HyperlightError::ExecutionCanceledByHost());
+                        }
+                        ParkExit::Woken | ParkExit::Deadline => {
+                            if self.epoch.is_closed() {
+                                return Err(crate::HyperlightError::ExecutionCanceledByHost());
+                            }
+                            #[cfg(all(gdb, not(loom)))]
+                            if let Some((dbg, _)) = self.debug.as_ref()
+                                && dbg.is_enabled()
+                            {
+                                dbg.reenter_from_park(0, cpu, &self.epoch, self, &*self.kicks)?;
+                            }
+                        }
+                    }
+                }
                 Err(err) => {
                     #[cfg(all(gdb, not(loom)))]
                     if !matches!(err, crate::HyperlightError::ExecutionCanceledByHost())
