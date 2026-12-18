@@ -498,6 +498,44 @@ impl Epoch {
         Ok(None)
     }
 
+    /// Unpark `id` via `state.wakes` without asserting a guest IRQ line if and only if
+    /// `id` is currently parked in [`Worker::wait_parked`] (`parked_mask`) or staged
+    /// dormant (`dormant_mask`). Returns `Ok(None)` without mutating `state.wakes` when
+    /// `id` is active (`InRun`, `InExit`, or unparked `Admitted`).
+    #[cfg_attr(not(any(test, all(hvf, target_arch = "aarch64"))), allow(dead_code))]
+    pub(crate) fn try_wake_parked_only(
+        self: &std::sync::Arc<Self>,
+        id: usize,
+    ) -> Result<Option<Option<Worker<'static, ()>>>> {
+        let mut state = self.state.lock();
+        if state.workers().get(id).is_none() {
+            return Err(new_error!("cannot wake vCPU {id}"));
+        }
+        if state.tombstoned || state.killed || state.aborted || (state.closed && !state.finishing) {
+            return Err(crate::HyperlightError::ExecutionCanceledByHost());
+        }
+        if (state.parked_mask | state.dormant_mask) & (1 << id) == 0 {
+            return Ok(None);
+        }
+        state.wakes |= 1 << id;
+        if !state.closed && (state.dormant_mask & (1 << id)) != 0 {
+            state.dormant_mask &= !(1 << id);
+            state.workers[id] = Phase::Admitted;
+            state.admitted_mask |= 1 << id;
+            self.changed.notify_all();
+            self.parkers[id].notify_one();
+            return Ok(Some(Some(Worker {
+                lease: (),
+                admission: Admission {
+                    epoch: EpochRef::Shared(self.clone()),
+                    id,
+                },
+            })));
+        }
+        self.parkers[id].notify_one();
+        Ok(Some(None))
+    }
+
     /// Sleep until `due` when the per-target IPI burst budget is exhausted,
     /// waking early if the epoch is killed, cancelled, aborted, or tombstoned.
     #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
@@ -3545,6 +3583,27 @@ mod tests {
         ap2_thread.join().unwrap().unwrap();
         let settled_wakes = epoch.verify_all_stopped().unwrap();
         assert_eq!(settled_wakes, 0);
+
+        // `[V5A-2c]`: `try_wake_parked_only` returns `Ok(None)` without mutating `wakes`
+        // when target is active (`Admitted` outside `wait_parked`, `InRun`, or `InExit`),
+        // and returns `Ok(Some(...))` only when `parked_mask` or `dormant_mask` holds `id`.
+        let epoch2 = Arc::new(Epoch::new(3, &host).unwrap());
+        let mut w0 = epoch2.admit(0, ()).unwrap();
+        epoch2.register_dormant(2).unwrap();
+        assert!(epoch2.try_wake_parked_only(0).unwrap().is_none());
+        let in_exit = w0
+            .cycle(|| (), |(), _| epoch2.try_wake_parked_only(0).unwrap())
+            .unwrap();
+        assert!(in_exit.is_none());
+        assert_eq!(
+            w0.wait_parked(Some(Instant::now())).unwrap(),
+            ParkExit::Deadline,
+            "try_wake_parked_only on active vCPU must not leave a stale wakes bit"
+        );
+        let promoted = epoch2.try_wake_parked_only(2).unwrap();
+        assert!(matches!(promoted, Some(Some(_))));
+        let w2 = promoted.unwrap().unwrap();
+        assert_eq!(w2.wait_parked(None).unwrap(), ParkExit::Woken);
     }
 
     #[test]

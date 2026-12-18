@@ -210,7 +210,7 @@ struct BspOwner {
 }
 
 impl BspOwner {
-    fn new(root_pt_gpa: u64) -> Result<(Self, bindings::hv_vcpu_t)> {
+    fn new(root_pt_gpa: u64) -> Result<(Self, bindings::hv_vcpu_t, u64)> {
         let shared = Arc::new(BspOwnerShared {
             state: parking_lot::Mutex::new(BspOwnerState::Idle),
             cv: parking_lot::Condvar::new(),
@@ -219,10 +219,10 @@ impl BspOwner {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let handle = std::thread::Builder::new()
             .name("hl-hvf-bsp-0".into())
-            .spawn(move || match init_owner_cpu(0, root_pt_gpa) {
-                Ok(cpu) => {
+            .spawn(move || match init_owner_cpu(0, root_pt_gpa, None) {
+                Ok((cpu, vtimer_offset)) => {
                     let hv_id = cpu.id;
-                    if tx.send(Ok(hv_id)).is_ok() {
+                    if tx.send(Ok((hv_id, vtimer_offset))).is_ok() {
                         bsp_owner_loop(loop_shared, cpu);
                     }
                 }
@@ -235,10 +235,10 @@ impl BspOwner {
             shared,
             thread: Some(handle),
         };
-        let hv_id = rx
+        let (hv_id, vtimer_offset) = rx
             .recv()
             .map_err(|_| new_error!("HVF BSP owner thread exited during startup"))??;
-        Ok((owner, hv_id))
+        Ok((owner, hv_id, vtimer_offset))
     }
 
     fn run_epoch(
@@ -296,9 +296,24 @@ impl Drop for BspOwner {
     }
 }
 
-fn init_owner_cpu(id: u8, root_pt_gpa: u64) -> Result<HvfCpu> {
+fn init_owner_cpu(
+    id: u8,
+    root_pt_gpa: u64,
+    shared_vtimer_offset: Option<u64>,
+) -> Result<(HvfCpu, u64)> {
+    super::super::set_vcpu_thread_interactive_qos();
     let mut cpu =
         HvfCpu::new_unconditional().map_err(|e| new_error!("create HVF vCPU {id}: {e}"))?;
+    let vtimer_offset = match shared_vtimer_offset {
+        Some(offset) => {
+            cpu.set_vtimer_offset(offset)
+                .map_err(|e| new_error!("set HVF vCPU {id} vtimer_offset: {e}"))?;
+            offset
+        }
+        None => cpu
+            .get_vtimer_offset()
+            .map_err(|e| new_error!("read HVF vCPU {id} vtimer_offset: {e}"))?,
+    };
     let mut sregs = CommonSpecialRegisters::defaults(root_pt_gpa);
     sregs.tpidrro_el0 = u64::from(id);
     cpu.set_vcpu_sregs(&sregs)
@@ -308,7 +323,7 @@ fn init_owner_cpu(id: u8, root_pt_gpa: u64) -> Result<HvfCpu> {
         ..Default::default()
     })
     .map_err(|e| new_error!("init HVF vCPU {id} regs: {e}"))?;
-    Ok(cpu)
+    Ok((cpu, vtimer_offset))
 }
 
 fn bsp_owner_loop(shared: Arc<BspOwnerShared>, mut cpu: HvfCpu) {
@@ -649,6 +664,18 @@ fn has_pv_irq_pending(ctl: &HostSharedMemory, ctl_offset: usize) -> Result<bool>
     Ok(false)
 }
 
+fn clear_wake_pv_irq_bit(ctl: &HostSharedMemory, ctl_offset: usize) -> Result<()> {
+    let (word_off, bit_mask) = const {
+        match VcpuIpiControl::pv_irq_slot(VcpuIpiControl::WAKE_VECTOR) {
+            Some(pair) => pair,
+            None => unreachable!(),
+        }
+    };
+    let _ =
+        ctl.fetch_and_atomic::<AtomicU64>(ctl_offset + word_off, !bit_mask, Ordering::SeqCst)?;
+    Ok(())
+}
+
 impl EpochContext {
     fn step_one(
         &self,
@@ -915,6 +942,20 @@ impl EpochContext {
             self.epoch.pace_until(due)?;
         }
 
+        // `[V5A-2c]`: When `WAKE_VECTOR` (`0xf3`) targets a vCPU currently parked in
+        // `wait_parked` (`parked_mask`) or staged dormant (`dormant_mask`), unpark via
+        // `state.wakes` + `parkers[dest]` without setting a sticky `vIRQ` bit in
+        // `ipi_ctl[dest]` that would force an immediate EL1 IRQ + `hvc #0x484d` EOI exit.
+        if vec == VcpuIpiControl::WAKE_VECTOR
+            && let Some(activated) = self.epoch.try_wake_parked_only(dest)?
+        {
+            stats.coalesced_ipis += 1;
+            if let Some(worker) = activated {
+                self.pool.activate_dormant(dest, worker);
+            }
+            return Ok(());
+        }
+
         let dest_off = ipi_ctl_scratch_offset(&self.image.layout, dest)?;
         match self.epoch.prepare_ipi(dest, vec)? {
             IpiPrep::Coalesced(activated) => {
@@ -1060,9 +1101,14 @@ impl EpochContext {
                         ParkExit::Closed => {
                             return Err(crate::HyperlightError::ExecutionCanceledByHost());
                         }
-                        ParkExit::Woken | ParkExit::Deadline => {
+                        exit @ (ParkExit::Woken | ParkExit::Deadline) => {
                             if self.epoch.is_closed() {
                                 return Err(crate::HyperlightError::ExecutionCanceledByHost());
+                            }
+                            if exit == ParkExit::Woken {
+                                let ctl_off = ipi_ctl_scratch_offset(&self.image.layout, 0)?;
+                                let _guard = self.epoch.enter_window_copy()?;
+                                clear_wake_pv_irq_bit(&ipi_controls[0], ctl_off)?;
                             }
                             #[cfg(all(gdb, not(loom)))]
                             if let Some((dbg, _)) = self.debug.as_ref()
@@ -1117,13 +1163,18 @@ impl EpochContext {
                         deadline: park_deadline,
                     });
                 }
-                ParkExit::Woken | ParkExit::Deadline => {
+                exit @ (ParkExit::Woken | ParkExit::Deadline) => {
                     install_ap_warm_resume_regs(cpu, id, start)?;
                     if self.epoch.is_closed() {
                         let _ = worker.settle_and_stop_or_cancel(abort_guard, || {
                             self.kicks.fence_non_kill()
                         })?;
                         return Ok(ApContinuation::RunningOrInterrupted);
+                    }
+                    if exit == ParkExit::Woken {
+                        let ctl_off = ipi_ctl_scratch_offset(&self.image.layout, id_idx)?;
+                        let _guard = self.epoch.enter_window_copy()?;
+                        clear_wake_pv_irq_bit(&ipi_controls[id_idx], ctl_off)?;
                     }
                     #[cfg(all(gdb, not(loom)))]
                     if let Some((dbg, _)) = self.debug.as_ref()
@@ -1169,13 +1220,18 @@ impl EpochContext {
                                 deadline: park_deadline,
                             });
                         }
-                        ParkExit::Woken | ParkExit::Deadline => {
+                        exit @ (ParkExit::Woken | ParkExit::Deadline) => {
                             install_ap_warm_resume_regs(cpu, id, start)?;
                             if self.epoch.is_closed() {
                                 let _ = worker.settle_and_stop_or_cancel(abort_guard, || {
                                     self.kicks.fence_non_kill()
                                 })?;
                                 return Ok(ApContinuation::RunningOrInterrupted);
+                            }
+                            if exit == ParkExit::Woken {
+                                let ctl_off = ipi_ctl_scratch_offset(&self.image.layout, id_idx)?;
+                                let _guard = self.epoch.enter_window_copy()?;
+                                clear_wake_pv_irq_bit(&ipi_controls[id_idx], ctl_off)?;
                             }
                             #[cfg(all(gdb, not(loom)))]
                             if let Some((dbg, _)) = self.debug.as_ref()
@@ -1259,11 +1315,11 @@ impl Image {
         let (space, backing) = self.attach(&host, initrd)?;
         let partition = Partition::new(count, space, backing, host)?;
         let root_pt_gpa = self.layout.get_pt_base_gpa();
-        let (bsp_owner, bsp_hv_id) = BspOwner::new(root_pt_gpa)?;
+        let (bsp_owner, bsp_hv_id, bsp_vtimer_offset) = BspOwner::new(root_pt_gpa)?;
         let (ap_pool, ap_hv_ids) = ApPool::new_eager_local(
             count - 1,
             move |ap_id| {
-                let cpu = init_owner_cpu(ap_id, root_pt_gpa)?;
+                let (cpu, _) = init_owner_cpu(ap_id, root_pt_gpa, Some(bsp_vtimer_offset))?;
                 let hv_id = cpu.id;
                 Ok((
                     ApOwnerLocal {

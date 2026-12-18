@@ -226,6 +226,10 @@ pub trait AtomicAccess: atomic_access::Sealed {
     /// Bitwise OR `value` into the atomic value with `ordering`, returning the previous value.
     #[doc(hidden)]
     fn fetch_or(&self, value: Self::Value, ordering: Ordering) -> Self::Value;
+
+    /// Bitwise AND `value` into the atomic value with `ordering`, returning the previous value.
+    #[doc(hidden)]
+    fn fetch_and(&self, value: Self::Value, ordering: Ordering) -> Self::Value;
 }
 
 macro_rules! impl_atomic_access {
@@ -245,6 +249,10 @@ macro_rules! impl_atomic_access {
 
             fn fetch_or(&self, value: Self::Value, ordering: Ordering) -> Self::Value {
                 <$atomic>::fetch_or(self, value, ordering)
+            }
+
+            fn fetch_and(&self, value: Self::Value, ordering: Ordering) -> Self::Value {
+                <$atomic>::fetch_and(self, value, ordering)
             }
         }
     };
@@ -1790,6 +1798,31 @@ impl HostSharedMemory {
         // AtomicAccess is sealed to integer atomics, whose bit patterns are valid.
         let atomic = unsafe { &*ptr.cast::<A>() };
         Ok(atomic.fetch_or(value, ordering))
+    }
+
+    /// Atomically bitwise-AND `value` into an integer atomic at `offset` with `ordering`.
+    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+    pub fn fetch_and_atomic<A: AtomicAccess>(
+        &self,
+        offset: usize,
+        value: A::Value,
+        ordering: Ordering,
+    ) -> Result<A::Value> {
+        bounds_check!(offset, size_of::<A>(), self.mem_size());
+        let ptr = self.base_ptr().wrapping_add(offset);
+        if !(ptr as usize).is_multiple_of(align_of::<A>()) {
+            return Err(SharedMemoryError::AtomicAccessUnaligned(
+                offset,
+                align_of::<A>(),
+            ));
+        }
+
+        let _guard = self.access(offset, size_of::<A>())?;
+
+        // SAFETY: The bounds and alignment checks cover an A within the mapping.
+        // AtomicAccess is sealed to integer atomics, whose bit patterns are valid.
+        let atomic = unsafe { &*ptr.cast::<A>() };
+        Ok(atomic.fetch_and(value, ordering))
     }
 
     /// Run `f` with the contents as a plain slice. The write lock keeps every

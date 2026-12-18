@@ -135,6 +135,66 @@ pub(super) fn is_hypervisor_present() -> bool {
     ret == 0 && val == 1
 }
 
+/// Set `QOS_CLASS_USER_INTERACTIVE` permanently on a dedicated HVF vCPU owner thread.
+pub(super) fn set_vcpu_thread_interactive_qos() {
+    // SAFETY: `pthread_set_qos_class_self_np` adjusts only the calling thread's
+    // macOS scheduling QoS class and accepts relative priority `0`.
+    let _ = unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
+    };
+}
+
+/// Elevate a caller thread to `QOS_CLASS_USER_INTERACTIVE` for the duration of
+/// single-vCPU HVF guest execution and restore its previous QoS class on drop.
+struct InteractiveQosGuard {
+    restore: Option<(libc::qos_class_t, libc::c_int)>,
+}
+
+impl InteractiveQosGuard {
+    fn enter() -> Self {
+        let mut prev_class = libc::qos_class_t::QOS_CLASS_DEFAULT;
+        let mut prev_rel: libc::c_int = 0;
+        // SAFETY: `pthread_self` identifies the calling thread and both output pointers are valid.
+        let got = unsafe {
+            libc::pthread_get_qos_class_np(
+                libc::pthread_self(),
+                &raw mut prev_class,
+                &raw mut prev_rel,
+            )
+        };
+        if got == 0
+            && !matches!(
+                prev_class,
+                libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE
+                    | libc::qos_class_t::QOS_CLASS_UNSPECIFIED
+            )
+        {
+            // SAFETY: Valid QoS class and relative priority `0` on the calling thread.
+            if unsafe {
+                libc::pthread_set_qos_class_self_np(
+                    libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+                    0,
+                )
+            } == 0
+            {
+                return Self {
+                    restore: Some((prev_class, prev_rel)),
+                };
+            }
+        }
+        Self { restore: None }
+    }
+}
+
+impl Drop for InteractiveQosGuard {
+    fn drop(&mut self) {
+        if let Some((prev_class, prev_rel)) = self.restore {
+            // SAFETY: Restores the QoS class and relative priority queried on entry.
+            let _ = unsafe { libc::pthread_set_qos_class_self_np(prev_class, prev_rel) };
+        }
+    }
+}
+
 // Used to figure out when registers have been updated since the last
 // time that the sandbox ran on this vcpu & need to be sync'd back.
 #[derive(Clone, Copy, Default, Debug)]
@@ -578,28 +638,50 @@ impl HvfCpu {
         .is_success()
     }
 
+    pub(super) fn get_vtimer_offset(&self) -> Result<u64, HypervisorError> {
+        let mut offset: u64 = 0;
+        unsafe { bindings::hv_vcpu_get_vtimer_offset(self.id, &raw mut offset) }.is_success()?;
+        Ok(offset)
+    }
+
+    pub(super) fn set_vtimer_offset(&mut self, offset: u64) -> Result<(), HypervisorError> {
+        unsafe { bindings::hv_vcpu_set_vtimer_offset(self.id, offset) }.is_success()
+    }
+
     fn sync_state_from(
         &mut self,
         sandbox_id: EpochStamped<SandboxId>,
+        vtimer_offset: &mut Option<u64>,
         regs: &EpochStamped<CommonRegisters>,
         sregs: &EpochStamped<CommonSpecialRegisters>,
         fpregs: &EpochStamped<CommonFpu>,
     ) -> Result<u64, HvfSyncError> {
-        let (regs_dirty, fpregs_dirty, sregs_dirty) = match self.current_loaded {
-            None => (true, true, true),
+        let (regs_dirty, fpregs_dirty, sregs_dirty, switched_vcpu) = match self.current_loaded {
+            None => (true, true, true, true),
             Some(s) => {
                 if sandbox_id.value != s.value || sandbox_id.epoch > s.epoch {
                     self.reset_vcpu().map_err(HvfSyncError::ResetVcpu)?;
-                    (true, true, true)
+                    (true, true, true, true)
                 } else {
                     (
                         regs.epoch > s.epoch,
                         fpregs.epoch > s.epoch,
                         sregs.epoch > s.epoch,
+                        false,
                     )
                 }
             }
         };
+        match *vtimer_offset {
+            Some(offset) if switched_vcpu => {
+                self.set_vtimer_offset(offset)
+                    .map_err(RegisterError::SetSregs)?;
+            }
+            None => {
+                *vtimer_offset = Some(self.get_vtimer_offset().map_err(RegisterError::GetSregs)?);
+            }
+            Some(_) => {}
+        }
         // Apply banked special registers (`SP_EL0`, `SP_EL1`) first so `set_vcpu_regs`
         // updates the active stack pointer selected by `PSTATE.SPSel` without shadowing
         // or clobbering the inactive banked stack pointer.
@@ -627,7 +709,8 @@ impl HvfCpu {
     }
 
     fn sync_state_from_vm(&mut self, vm: &mut HvfVm) -> Result<(), HvfSyncError> {
-        let epoch = self.sync_state_from(vm.id, &vm.regs, &vm.sregs, &vm.fpu)?;
+        let epoch =
+            self.sync_state_from(vm.id, &mut vm.vtimer_offset, &vm.regs, &vm.sregs, &vm.fpu)?;
         // update epoch eagerly, since at this point the vcpu
         // epoch has been updated to the max, so if we returned early (e.g. due
         // to an error in the next call(s)) it would be possible
@@ -890,6 +973,7 @@ std::thread_local! {
 #[derive(Debug)]
 pub(crate) struct HvfVm {
     id: EpochStamped<SandboxId>,
+    vtimer_offset: Option<u64>,
     regs: EpochStamped<CommonRegisters>,
     fpu: EpochStamped<CommonFpu>,
     sregs: EpochStamped<CommonSpecialRegisters>,
@@ -986,6 +1070,7 @@ impl HvfVm {
                 value: SandboxId(NEXT_AVAILABLE_ID.fetch_add(1, Ordering::Relaxed)),
                 epoch: 0,
             },
+            vtimer_offset: None,
             regs: Default::default(),
             fpu: Default::default(),
             sregs: Default::default(),
@@ -1441,12 +1526,14 @@ impl Vcpu for HvfVm {
                 vcpu.apply_debug_state(&self.debug_state)
                     .map_err(RunVcpuError::Unknown)?;
 
+                let _qos_guard = InteractiveQosGuard::enter();
                 let exit = loop {
                     match vcpu.run().map_err(RunVcpuError::Unknown) {
                         Ok(VmExit::Retry()) => continue,
                         other => break other,
                     }
                 };
+                drop(_qos_guard);
                 #[cfg(gdb)]
                 if matches!(
                     exit,

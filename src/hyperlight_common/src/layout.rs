@@ -284,6 +284,11 @@ const _: () = {
 };
 
 impl VcpuIpiControl {
+    /// Scheduler unpark / wake paravirtualized IPI vector (`0xf3`).
+    pub const WAKE_VECTOR: u8 = 0xf3;
+    /// Host-to-guest async completion notification vector (`0xf4`).
+    pub const ASYNC_COMPLETE_VECTOR: u8 = 0xf4;
+
     /// Byte offsets within `VcpuIpiControl` of the four 64-bit PV IRQ pending words.
     pub const PV_IRQ_WORD_OFFSETS: [usize; 4] = [8, 24, 32, 40];
 

@@ -574,10 +574,305 @@ mod tests {
                 after.virtq_notify_exits - before.virtq_notify_exits,
                 count as u64
             );
-            // All APs were dormant before `gang`, all `count` concurrent `G2H` calls ran
-            // simultaneously across `Barrier::new(count)` on disjoint windows, and all APs
-            // re-parked before `finish_runs`, yielding zero `hv_vcpus_exit` kicks!
+            // All APs were dormant before `gang`: `0xf3` unparked all `count - 1` APs via
+            // `try_wake_parked_only` without asserting `vIRQ` (`0` `hvc #0x484d` EOI exits),
+            // all `count` concurrent `G2H` calls ran simultaneously across `Barrier::new(count)`,
+            // and all APs re-parked before `finish_runs` (`0` kicks):
+            // BSP (`SendIpi` + `VirtqNotify` + `Halt` = 3) + APs (`(count - 1) * (VirtqNotify + ParkVcpu)`).
             assert_eq!(after.kick_eintr_exits - before.kick_eintr_exits, 0);
+            assert_eq!(after.signal_msis - before.signal_msis, 0);
+            assert_eq!(
+                after.coalesced_ipis - before.coalesced_ipis,
+                (count - 1) as u64
+            );
+            assert_eq!(after.vm_exits - before.vm_exits, 2 * count as u64 + 1);
+        }
+    }
+
+    #[test]
+    fn hvf_smp_bsp_park_wake_and_synchronized_vtimer_across_2_4_8_vcpus() {
+        let dir = tempfile::tempdir().unwrap();
+        let asm_src = r#"
+            .section .note.hyperlight-features,"a",%note
+            .balign 4
+            .long 11, 16, 2
+            .asciz "Hyperlight"
+            .balign 4
+            .quad 1
+            .long 8, 0
+
+            .text
+            .global _start, ap_entry, ap_resume, dispatch, bsp_halt_init
+            _start:
+                adrp x9, bsp_stack_top
+                add x9, x9, :lo12:bsp_stack_top
+                mov sp, x9
+                adrp x10, el1_vectors
+                add x10, x10, :lo12:el1_vectors
+                msr vbar_el1, x10
+                isb
+                bl c_bsp_boot
+                brk #1
+
+            ap_entry:
+                adrp x10, el1_vectors
+                add x10, x10, :lo12:el1_vectors
+                msr vbar_el1, x10
+                isb
+                bl c_ap_boot
+                brk #2
+
+            ap_resume:
+                movz x9, #0xe380
+                movk x9, #0xffff, lsl #16
+                movk x9, #0xffff, lsl #32
+                mov w10, #0
+                str w10, [x9]
+                brk #3
+
+            dispatch:
+                mov x0, #0
+                movz x9, #0xe360
+                movk x9, #0xffff, lsl #16
+                movk x9, #0xffff, lsl #32
+                str w0, [x9]
+                brk #4
+
+            bsp_halt_init:
+                mov sp, x1
+                mov x19, x2
+                mov x20, x3
+                movz x9, #0xe360
+                movk x9, #0xffff, lsl #16
+                movk x9, #0xffff, lsl #32
+                str w0, [x9]
+                brk #5
+
+            .balign 2048
+            el1_vectors:
+                .rept 5
+                brk #0x10
+                .balign 128
+                .endr
+                b on_irq
+                .balign 128
+                .rept 10
+                brk #0x11
+                .balign 128
+                .endr
+
+            on_irq:
+                sub sp, sp, #32
+                stp x0, x30, [sp]
+                bl c_unexpected_irq
+                ldp x0, x30, [sp]
+                add sp, sp, #32
+                hvc #0x484d
+                eret
+
+            .bss
+            .balign 16
+            .global stacks, bsp_stack_top
+            stacks:
+                .skip 8 * 4096
+                .skip 4096
+            bsp_stack_top:
+        "#;
+
+        let c_src = r#"
+            #include <stdint.h>
+
+            #define META_TOP_END UINT64_C(0x0000ffffffffe000)
+            #define SCRATCH_OFFSET UINT64_C(0x0000fff000002000)
+            #define IO_PAGE_BASE UINT64_C(0x0000ffffffffe000)
+
+            extern void ap_entry(void);
+            extern void ap_resume(void);
+            extern void dispatch(void);
+            extern void bsp_halt_init(uint64_t entry, uint64_t sp, uint64_t c, uint64_t irqs)
+                __attribute__((noreturn));
+            extern unsigned char stacks[];
+            extern unsigned char bsp_stack_top[];
+
+            static volatile uint64_t bsp_cnt0;
+            static volatile uint32_t ap_checked;
+            static volatile uint32_t unexpected_irqs;
+            static uint64_t percpu_slots[8];
+
+            static inline void io_out(unsigned port, uint32_t val) {
+                uint64_t addr = IO_PAGE_BASE + (uint64_t)port * 8;
+                __asm__ volatile ("str %w0, [%1]" :: "r"(val), "r"(addr) : "memory");
+            }
+
+            static uint64_t meta(unsigned offset) {
+                return *(const uint64_t *)(META_TOP_END - offset);
+            }
+
+            static uint64_t align_up(uint64_t n, unsigned a) {
+                return (n + a - 1) & -(uint64_t)a;
+            }
+
+            static uint64_t arena(void) {
+                return meta(0x38) + SCRATCH_OFFSET;
+            }
+
+            static uint64_t ring_stride(unsigned offset) {
+                return align_up(16 * meta(offset) + 8, 16);
+            }
+
+            static uint64_t start_offset(void) {
+                return align_up(meta(0x70) * ring_stride(0x40) + ring_stride(0x58), 64);
+            }
+
+            static uintptr_t start_block(unsigned id) {
+                return arena() + start_offset() + 64 * id;
+            }
+
+            static volatile uint64_t *ipi_ctl_ptr(unsigned id) {
+                return (volatile uint64_t *)(start_block(0) + 64 * meta(0x70) + 64 * (uint64_t)id);
+            }
+
+            static inline uint64_t read_cntvct(void) {
+                uint64_t v;
+                __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+                return v;
+            }
+
+            void c_unexpected_irq(void) {
+                __atomic_fetch_add(&unexpected_irqs, 1, __ATOMIC_ACQ_REL);
+            }
+
+            void c_ap_boot(uint64_t id) {
+                uint64_t base = __atomic_load_n(&bsp_cnt0, __ATOMIC_ACQUIRE);
+                uint64_t now = read_cntvct();
+                if (now < base)
+                    __builtin_trap();
+                unsigned n = (unsigned)meta(0x70);
+                if (__atomic_add_fetch(&ap_checked, 1, __ATOMIC_ACQ_REL) == n - 1) {
+                    /* Wake parked BSP 0 via WAKE_VECTOR (0xf3). */
+                    io_out(111, (0xf3u << 16) | 0u);
+                }
+                ipi_ctl_ptr((unsigned)id)[2] = 0;
+                io_out(112, 0);
+                __builtin_trap();
+            }
+
+            void c_bsp_boot(void) {
+                unsigned n = (unsigned)meta(0x70);
+                __atomic_store_n(&bsp_cnt0, read_cntvct(), __ATOMIC_RELEASE);
+                ipi_ctl_ptr(0)[2] = 0;
+
+                for (unsigned id = 1; id < n; ++id) {
+                    volatile uint64_t *blk = (volatile uint64_t *)start_block(id);
+                    blk[0] = (uint64_t)(uintptr_t)ap_entry;
+                    blk[1] = (uint64_t)(uintptr_t)ap_resume;
+                    blk[2] = (uint64_t)(uintptr_t)(stacks + (uintptr_t)id * 4096);
+                    blk[3] = (uint64_t)(uintptr_t)&percpu_slots[id];
+                    blk[4] = 0;
+                    io_out(110, id);
+                }
+
+                /* Unmask IRQs and park BSP 0 via ParkVcpu(112); resume in place on 0xf3! */
+                __asm__ volatile ("msr daifclr, #2\n\tisb" ::: "memory");
+                while (__atomic_load_n(&ap_checked, __ATOMIC_ACQUIRE) != n - 1) {
+                    io_out(112, 0);
+                }
+                __asm__ volatile ("nop\n\tmsr daifset, #2\n\tisb" ::: "memory");
+
+                if (read_cntvct() < __atomic_load_n(&bsp_cnt0, __ATOMIC_ACQUIRE))
+                    __builtin_trap();
+
+                /* Mark mailbox InitDone (1). */
+                uint64_t ring = arena() + ring_stride(0x40);
+                *(volatile uint64_t *)align_up(ring + 16 * meta(0x58) + 8, 8) = 1;
+
+                bsp_halt_init(
+                    (uint64_t)(uintptr_t)dispatch,
+                    (uint64_t)(uintptr_t)bsp_stack_top,
+                    0x5afe0000ULL + n,
+                    __atomic_load_n(&unexpected_irqs, __ATOMIC_ACQUIRE)
+                );
+            }
+        "#;
+
+        let asm_path = dir.path().join("boot.S");
+        let c_path = dir.path().join("main.c");
+        std::fs::write(&asm_path, asm_src).unwrap();
+        std::fs::write(&c_path, c_src).unwrap();
+        let flags = [
+            "-c",
+            "--target=aarch64-unknown-linux-none",
+            "-march=armv8.4-a",
+            "-mno-outline-atomics",
+            "-O2",
+            "-ffreestanding",
+            "-fno-stack-protector",
+            "-fno-pie",
+        ];
+        for (i, src) in [&asm_path, &c_path].into_iter().enumerate() {
+            let st = std::process::Command::new("clang")
+                .current_dir(dir.path())
+                .args(flags)
+                .arg(src)
+                .arg("-o")
+                .arg(dir.path().join(format!("o{i}.o")))
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        let elf_path = dir.path().join("bsp_park.elf");
+        let link = std::process::Command::new("ld.lld")
+            .current_dir(dir.path())
+            .args([
+                "--nostdlib",
+                "--no-dynamic-linker",
+                "-static",
+                "--entry=_start",
+                "--image-base=0x1000000",
+                "--build-id=none",
+                "-z",
+                "max-page-size=16384",
+                "-z",
+                "separate-code",
+                "o0.o",
+                "o1.o",
+                "-o",
+            ])
+            .arg(&elf_path)
+            .status()
+            .unwrap();
+        assert!(link.success());
+        let elf = std::fs::read(&elf_path).unwrap();
+
+        for count in [2usize, 4, 8] {
+            let mut sbox = SandboxBuilder::from_bytes(elf.clone())
+                .scratch_size(0x20_0000)
+                .num_vcpus(count as u32)
+                .unwrap()
+                .prepare_hvf_smp_reference(None)
+                .unwrap();
+            sbox.wait_for_park = true;
+            let regs = sbox.boot(Instant::now() + Duration::from_secs(5)).unwrap();
+            assert_eq!(regs.x[19], 0x5afe_0000 + count as u64);
+            assert_eq!(
+                regs.x[20], 0,
+                "waking parked BSP on 0xf3 must not assert sticky vIRQ"
+            );
+            let stats = sbox.exit_stats();
+            assert_eq!(stats.start_vcpu_exits, (count - 1) as u64);
+            assert_eq!(stats.send_ipi_exits, 1);
+            assert_eq!(stats.halt_exits, 1);
+            assert!(stats.park_vcpu_exits >= count as u64);
+            assert_eq!(stats.signal_msis, 0);
+            assert_eq!(stats.coalesced_ipis, 1);
+            // Zero `hvc #0x484d` EOI exits: total exits equal explicit port/halt exits only.
+            assert_eq!(
+                stats.vm_exits,
+                stats.start_vcpu_exits
+                    + stats.park_vcpu_exits
+                    + stats.send_ipi_exits
+                    + stats.halt_exits
+            );
         }
     }
 
