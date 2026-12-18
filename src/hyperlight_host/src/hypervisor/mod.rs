@@ -29,6 +29,39 @@ pub(crate) mod hyperlight_vm;
 #[cfg_attr(loom, allow(dead_code))]
 pub(crate) mod epoch;
 
+#[cfg(not(any(test, smp_backend)))]
+pub(crate) mod epoch {
+    use crate::{Result, new_error};
+
+    /// Thread-safe handle for signaling a paravirtualized interrupt vector to a vCPU
+    /// of an active multi-vCPU [`crate::Sandbox`] epoch from another host thread.
+    #[derive(Clone, Debug)]
+    pub struct SmpWakeHandle;
+
+    const _: () = {
+        fn assert_bounds<T: Clone + Send + Sync + 'static + std::fmt::Debug>() {}
+        let _ = assert_bounds::<SmpWakeHandle>;
+    };
+
+    impl SmpWakeHandle {
+        pub(crate) const fn inactive() -> Self {
+            Self
+        }
+
+        /// Signal paravirtualized interrupt `vector` (`32..=255`) to `vcpu_id` if an
+        /// SMP guest execution epoch is currently active.
+        ///
+        /// Returns `Ok(false)` when the sandbox is single-vCPU, idle between guest
+        /// calls, paused, cancelled, or finishing/settling the current epoch.
+        pub fn signal_pv_irq(&self, _vcpu_id: usize, vector: u8) -> Result<bool> {
+            if hyperlight_common::layout::VcpuIpiControl::pv_irq_slot(vector).is_none() {
+                return Err(new_error!("invalid PV IRQ vector {vector}"));
+            }
+            Ok(false)
+        }
+    }
+}
+
 use std::fmt::Debug;
 #[cfg(any(kvm, mshv3))]
 use std::sync::atomic::{AtomicBool, AtomicU64};
