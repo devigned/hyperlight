@@ -779,15 +779,12 @@ impl Epoch {
         })
     }
 
-    /// Admit an external host-thread wakeup (`SmpWakeHandle::signal_pv_irq`) strictly
-    /// while this epoch is in `Active` (`!state.closed`). Returns `Ok(None)` cleanly
-    /// once `finish_runs`, `AllEffectsSettled`, cancellation, kill, or tombstoning starts.
+    /// Admit an external host-thread operation (`SmpWakeHandle`) strictly while
+    /// this epoch is in `Active` (`!state.closed`). Returns `None` cleanly once
+    /// `finish_runs`, `AllEffectsSettled`, cancellation, kill, or tombstoning starts.
     #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
-    pub(crate) fn enter_external_wake(&self, vcpu_id: usize) -> Result<Option<CopyPermit<'_>>> {
+    pub(crate) fn enter_external_copy(&self) -> Option<CopyPermit<'_>> {
         let mut state = self.state.lock();
-        if vcpu_id >= usize::from(state.count) {
-            return Err(new_error!("invalid SMP vCPU id {vcpu_id}"));
-        }
         if state.closed
             || state.finishing
             || state.all_settled
@@ -795,14 +792,28 @@ impl Epoch {
             || state.aborted
             || state.tombstoned
         {
-            return Ok(None);
+            return None;
         }
         state.copies += 1;
-        Ok(Some(CopyPermit {
+        Some(CopyPermit {
             epoch: self,
             #[cfg(test)]
             paused_runs: false,
-        }))
+        })
+    }
+
+    /// Admit an external host-thread wakeup (`SmpWakeHandle::signal_pv_irq`) strictly
+    /// while this epoch is in `Active` (`!state.closed`). Returns `Ok(None)` cleanly
+    /// once `finish_runs`, `AllEffectsSettled`, cancellation, kill, or tombstoning starts.
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
+    pub(crate) fn enter_external_wake(&self, vcpu_id: usize) -> Result<Option<CopyPermit<'_>>> {
+        {
+            let state = self.state.lock();
+            if vcpu_id >= usize::from(state.count) {
+                return Err(new_error!("invalid SMP vCPU id {vcpu_id}"));
+            }
+        }
+        Ok(self.enter_external_copy())
     }
 
     /// Stop new entries before kicking peers. Each caller operates only on its
@@ -1917,12 +1928,35 @@ pub(crate) trait SmpEpochWaker: Send + Sync {
     fn epoch(&self) -> &std::sync::Arc<Epoch>;
     fn is_vcpu_online(&self, vcpu_id: usize) -> bool;
     fn deliver_external_pv_irq(&self, vcpu_id: usize, vector: u8) -> Result<()>;
+    fn user_scratch(&self) -> (HostSharedMemory, usize);
 }
 
-/// Shared active-epoch wake registration slot owned by [`SmpInterrupt`].
+enum SmpScratchMode {
+    Revoked,
+    Stopped {
+        mem: HostSharedMemory,
+        base_gpa: u64,
+        limit: usize,
+    },
+    Active {
+        waker: std::sync::Weak<dyn SmpEpochWaker>,
+        base_gpa: u64,
+        limit: usize,
+    },
+}
+
+struct SmpScratchState {
+    mode: SmpScratchMode,
+    stopped_in_flight: usize,
+    dropped: bool,
+}
+
+/// Shared active-epoch wake and user-scratch registration slot owned by [`SmpInterrupt`].
 #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
 pub(crate) struct SmpWakeSlot {
-    active: Mutex<Option<std::sync::Weak<dyn SmpEpochWaker>>>,
+    state: Mutex<SmpScratchState>,
+    drained: Condvar,
+    generation: AtomicU64,
 }
 
 impl std::fmt::Debug for SmpWakeSlot {
@@ -1931,7 +1965,7 @@ impl std::fmt::Debug for SmpWakeSlot {
     }
 }
 
-/// RAII scope that clears [`SmpWakeSlot`] when an SMP epoch exits.
+/// RAII scope that clears [`SmpWakeSlot`]'s active epoch when `Machine::run` exits.
 #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
 pub(crate) struct SmpWakeGuard<'a> {
     slot: &'a SmpWakeSlot,
@@ -1943,21 +1977,107 @@ impl Drop for SmpWakeGuard<'_> {
     }
 }
 
+struct StoppedFlightGuard<'a> {
+    slot: &'a SmpWakeSlot,
+    mem: Option<HostSharedMemory>,
+}
+
+impl Drop for StoppedFlightGuard<'_> {
+    fn drop(&mut self) {
+        // Release our cloned `HostSharedMemory` window before decrementing `stopped_in_flight`.
+        drop(self.mem.take());
+        let mut st = self.slot.state.lock();
+        st.stopped_in_flight -= 1;
+        if st.stopped_in_flight == 0 {
+            self.slot.drained.notify_all();
+        }
+    }
+}
+
 #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
 impl SmpWakeSlot {
     pub(crate) fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
-            active: Mutex::new(None),
+            state: Mutex::new(SmpScratchState {
+                mode: SmpScratchMode::Revoked,
+                stopped_in_flight: 0,
+                dropped: false,
+            }),
+            drained: Condvar::new(),
+            generation: AtomicU64::new(0),
         })
     }
 
     pub(crate) fn activate(&self, waker: std::sync::Weak<dyn SmpEpochWaker>) -> SmpWakeGuard<'_> {
-        *self.active.lock() = Some(waker);
+        let bounds = waker.upgrade().map(|w| {
+            let (mem, limit) = w.user_scratch();
+            (
+                hyperlight_common::layout::scratch_base_gpa(
+                    crate::mem::shared_mem::SharedMemory::mem_size(&mem),
+                ),
+                limit,
+            )
+        });
+        let mut st = self.state.lock();
+        while st.stopped_in_flight > 0 {
+            self.drained.wait(&mut st);
+        }
+        if !st.dropped {
+            let (base_gpa, limit) = bounds.unwrap_or((0, 0));
+            st.mode = SmpScratchMode::Active {
+                waker,
+                base_gpa,
+                limit,
+            };
+        }
+        drop(st);
         SmpWakeGuard { slot: self }
     }
 
     pub(crate) fn clear(&self) {
-        *self.active.lock() = None;
+        let mut st = self.state.lock();
+        if matches!(st.mode, SmpScratchMode::Active { .. }) {
+            st.mode = SmpScratchMode::Revoked;
+        }
+    }
+
+    pub(crate) fn set_stopped(
+        &self,
+        mem: HostSharedMemory,
+        (base_gpa, limit): (u64, usize),
+        bump_generation: bool,
+    ) {
+        let mut st = self.state.lock();
+        if !st.dropped {
+            st.mode = SmpScratchMode::Stopped {
+                mem,
+                base_gpa,
+                limit,
+            };
+            if bump_generation {
+                self.generation.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+        }
+    }
+
+    pub(crate) fn revoke(&self, bump_generation: bool) {
+        let mut st = self.state.lock();
+        st.mode = SmpScratchMode::Revoked;
+        if bump_generation {
+            self.generation.fetch_add(1, AtomicOrdering::AcqRel);
+        }
+        while st.stopped_in_flight > 0 {
+            self.drained.wait(&mut st);
+        }
+    }
+
+    pub(crate) fn mark_dropped(&self) {
+        let mut st = self.state.lock();
+        st.dropped = true;
+        st.mode = SmpScratchMode::Revoked;
+        while st.stopped_in_flight > 0 {
+            self.drained.wait(&mut st);
+        }
     }
 }
 
@@ -1983,6 +2103,29 @@ impl SmpWakeHandle {
         Self { slot: Some(slot) }
     }
 
+    pub(crate) fn user_scratch_gpa_bounds(&self) -> Option<(u64, usize)> {
+        let slot = self.slot.as_ref()?;
+        let st = slot.state.lock();
+        if st.dropped {
+            return None;
+        }
+        match &st.mode {
+            SmpScratchMode::Revoked => None,
+            SmpScratchMode::Stopped {
+                base_gpa, limit, ..
+            }
+            | SmpScratchMode::Active {
+                base_gpa, limit, ..
+            } => Some((*base_gpa, *limit)),
+        }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.slot
+            .as_ref()
+            .map_or(0, |s| s.generation.load(AtomicOrdering::Acquire))
+    }
+
     /// Signal paravirtualized interrupt `vector` (`32..=255`) to `vcpu_id` if an
     /// SMP guest execution epoch is currently active.
     ///
@@ -1995,7 +2138,14 @@ impl SmpWakeHandle {
         let Some(slot) = &self.slot else {
             return Ok(false);
         };
-        let Some(waker) = slot.active.lock().as_ref().and_then(|w| w.upgrade()) else {
+        let waker = {
+            let st = slot.state.lock();
+            match &st.mode {
+                SmpScratchMode::Active { waker, .. } => waker.upgrade(),
+                SmpScratchMode::Revoked | SmpScratchMode::Stopped { .. } => None,
+            }
+        };
+        let Some(waker) = waker else {
             return Ok(false);
         };
         let epoch = waker.epoch();
@@ -2009,6 +2159,81 @@ impl SmpWakeHandle {
             Ok(()) => Ok(true),
             Err(crate::HyperlightError::ExecutionCanceledByHost()) => Ok(false),
             Err(err) => Err(err),
+        }
+    }
+
+    /// Run `f` against the `[0 .. arena_scratch_offset)` user scratch window.
+    ///
+    /// * During an active SMP epoch, acquires an [`Epoch`] copy permit (`copies > 0`
+    ///   blocks `AllEffectsSettled -> Stopped` until `f` returns).
+    /// * While the SMP machine is stopped and ready between epochs (such as post-`Halt`
+    ///   host batch draining), tracks an in-flight reader so `PausedMachine`
+    ///   `freeze_partition` and the next epoch transition wait for `f` to finish.
+    /// * Returns `Ok(None)` when single-vCPU, finishing/settling an epoch, freezing or
+    ///   paused, cancelled, or dropped.
+    ///
+    /// Copy between a host staging buffer and `HostSharedMemory` inside `f`, and run
+    /// blocking OS syscalls outside `f`.
+    pub fn with_user_scratch<R>(
+        &self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(&HostSharedMemory, usize) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| new_error!("user scratch range {offset:#x}+{len:#x} overflows"))?;
+        let Some(slot) = &self.slot else {
+            return Ok(None);
+        };
+        enum Dispatch<'a> {
+            Stopped(StoppedFlightGuard<'a>),
+            Active(Option<std::sync::Arc<dyn SmpEpochWaker>>),
+        }
+        let dispatch = {
+            let mut st = slot.state.lock();
+            if st.dropped {
+                return Ok(None);
+            }
+            match &st.mode {
+                SmpScratchMode::Revoked => return Ok(None),
+                SmpScratchMode::Stopped { mem, limit, .. } => {
+                    if end > *limit {
+                        return Err(new_error!(
+                            "user scratch access {offset:#x}+{len:#x} exceeds user scratch limit {limit:#x}"
+                        ));
+                    }
+                    let cloned = mem.clone();
+                    st.stopped_in_flight += 1;
+                    Dispatch::Stopped(StoppedFlightGuard {
+                        slot,
+                        mem: Some(cloned),
+                    })
+                }
+                SmpScratchMode::Active { waker, .. } => Dispatch::Active(waker.upgrade()),
+            }
+        };
+        match dispatch {
+            Dispatch::Stopped(guard) => {
+                let mem = guard
+                    .mem
+                    .as_ref()
+                    .ok_or_else(|| new_error!("missing stopped scratch window"))?;
+                f(mem, offset).map(Some)
+            }
+            Dispatch::Active(Some(waker)) => {
+                let Some(_permit) = waker.epoch().enter_external_copy() else {
+                    return Ok(None);
+                };
+                let (scratch, limit) = waker.user_scratch();
+                if end > limit {
+                    return Err(new_error!(
+                        "user scratch access {offset:#x}+{len:#x} exceeds user scratch limit {limit:#x}"
+                    ));
+                }
+                f(&scratch, offset).map(Some)
+            }
+            Dispatch::Active(None) => Ok(None),
         }
     }
 }
@@ -2095,7 +2320,7 @@ impl SmpInterrupt {
     }
 
     pub(crate) fn mark_dropped(&self) {
-        self.wake_slot.clear();
+        self.wake_slot.mark_dropped();
         *self.slot.lock() = InterruptSlot::Dropped;
     }
 
@@ -3756,6 +3981,8 @@ mod tests {
 
         struct MockWaker {
             epoch: Arc<Epoch>,
+            scratch: parking_lot::Mutex<HostSharedMemory>,
+            limit: usize,
             online: u8,
             delivered: AtomicUsize,
         }
@@ -3778,37 +4005,97 @@ mod tests {
                 }
                 Ok(())
             }
+
+            fn user_scratch(&self) -> (HostSharedMemory, usize) {
+                (self.scratch.lock().clone(), self.limit)
+            }
         }
 
-        // 1. Inactive handle (`Single` sandbox): rejects `< 32`, returns `Ok(false)` on `32..=255`.
+        // 1. Inactive handle (`Single` sandbox): rejects `< 32`, returns `Ok(false)` / `Ok(None)`.
         let inactive = SmpWakeHandle::inactive();
         assert!(inactive.signal_pv_irq(0, 31).is_err());
         assert!(!inactive.signal_pv_irq(0, 0xf4).unwrap());
+        assert!(
+            inactive
+                .with_user_scratch(usize::MAX, 1, |_, _| Ok(()))
+                .is_err()
+        );
+        assert!(
+            inactive
+                .with_user_scratch(0, 64, |_, _| Ok(1u32))
+                .unwrap()
+                .is_none()
+        );
 
         // 2. SMP wake slot before activation, during active epoch, during `Finishing`, and after drop.
-        let host = ExclusiveSharedMemory::new(page_size::get())
-            .unwrap()
-            .build()
-            .0;
+        let page = page_size::get();
+        let host = ExclusiveSharedMemory::new(2 * page).unwrap().build().0;
+        let bounded = host.bounded(0..page).unwrap();
         let interrupt = SmpInterrupt::new();
         let handle = interrupt.wake_handle();
         assert!(!handle.signal_pv_irq(0, 0xf4).unwrap());
+        assert!(
+            handle
+                .with_user_scratch(0, 64, |_, _| Ok(1u32))
+                .unwrap()
+                .is_none()
+        );
 
         let epoch = Arc::new(Epoch::new(3, &host).unwrap());
         let bsp = epoch.admit(0, ()).unwrap();
         epoch.register_dormant(1).unwrap();
         let waker = Arc::new(MockWaker {
             epoch: epoch.clone(),
+            scratch: parking_lot::Mutex::new(bounded),
+            limit: page,
             online: 0b011, // vCPU 0 and 1 online, vCPU 2 offline
             delivered: AtomicUsize::new(0),
         });
         let dyn_waker: Arc<dyn SmpEpochWaker> = waker.clone();
         let guard = interrupt.wake_slot().activate(Arc::downgrade(&dyn_waker));
 
-        // Invalid vector, out-of-range vCPU, and offline vCPU return `Err`.
+        // Invalid vector, out-of-range vCPU, offline vCPU, and out-of-bounds scratch return `Err`.
         assert!(handle.signal_pv_irq(0, 0).is_err());
         assert!(handle.signal_pv_irq(3, 0xf4).is_err());
         assert!(handle.signal_pv_irq(2, 0xf4).is_err());
+        assert!(
+            handle
+                .with_user_scratch(page - 4, 8, |_, _| Ok(()))
+                .is_err()
+        );
+
+        // Atomic + slice user-scratch operations succeed strictly inside `[0 .. limit)`,
+        // and bounded `HostSharedMemory` also rejects any direct access at `>= limit`.
+        let prev = handle
+            .with_user_scratch(64, 64, |mem, off| {
+                mem.store_atomic::<std::sync::atomic::AtomicU32>(off, 1, Ordering::SeqCst)?;
+                let old =
+                    mem.swap_atomic::<std::sync::atomic::AtomicU32>(off, 0, Ordering::SeqCst)?;
+                let seq = mem.fetch_add_atomic::<std::sync::atomic::AtomicU32>(
+                    off + 4,
+                    7,
+                    Ordering::AcqRel,
+                )?;
+                assert_eq!(seq, 0);
+                assert_eq!(
+                    mem.compare_exchange_atomic::<std::sync::atomic::AtomicU32>(
+                        off + 4,
+                        7,
+                        9,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )?,
+                    Ok(7)
+                );
+                mem.copy_from_slice(b"hsrg", off + 16)?;
+                let mut rx = [0u8; 4];
+                mem.copy_to_slice(&mut rx, off + 16)?;
+                assert_eq!(&rx, b"hsrg");
+                assert!(mem.read::<u8>(page).is_err());
+                Ok(old)
+            })
+            .unwrap();
+        assert_eq!(prev, Some(1));
 
         // Wakes parked BSP 0 cleanly during `Active`.
         assert!(handle.signal_pv_irq(0, 0xf4).unwrap());
@@ -3816,11 +4103,17 @@ mod tests {
         assert_eq!(bsp.wait_parked(None).unwrap(), ParkExit::Woken);
 
         // Once `finish_runs` begins (`is_finishing_or_settled() == true`), `signal_pv_irq`
-        // returns `Ok(false)` without invoking `deliver_external_pv_irq`.
+        // and `with_user_scratch` return `Ok(false)` / `Ok(None)`.
         epoch
             .finish_runs(Instant::now() + Duration::from_secs(2), |_| Ok(()))
             .unwrap();
         assert!(!handle.signal_pv_irq(0, 0xf4).unwrap());
+        assert!(
+            handle
+                .with_user_scratch(0, 64, |_, _| Ok(1u32))
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(waker.delivered.load(Ordering::SeqCst), 1);
 
         let settled = bsp
@@ -3830,6 +4123,50 @@ mod tests {
         drop(guard);
         assert_eq!(epoch.verify_all_stopped().unwrap(), 0);
         assert!(!handle.signal_pv_irq(0, 0xf4).unwrap());
+        assert!(
+            handle
+                .with_user_scratch(0, 64, |_, _| Ok(1u32))
+                .unwrap()
+                .is_none()
+        );
+
+        // `[V6-1a]`: Once `set_stopped` publishes the stopped ready window (e.g. for
+        // post-`Halt` `"net_close"` / `"net_stream_ring_unbind"` TX flushes),
+        // `with_user_scratch` succeeds while `signal_pv_irq` stays `Ok(false)`, and
+        // `revoke` / `mark_dropped` cuts off access cleanly before `freeze_partition` / `Drop`.
+        let stopped_bounded = host.bounded(0..page).unwrap();
+        interrupt
+            .wake_slot()
+            .set_stopped(stopped_bounded, (0x1000_0000, page), false);
+        let user_handle =
+            crate::hypervisor::UserScratchHandle::from_slot_for_test(interrupt.wake_handle());
+        assert_eq!(user_handle.gpa_bounds(), Some((0x1000_0000, page)));
+        assert!(!handle.signal_pv_irq(0, 0xf4).unwrap());
+        let flushed = user_handle
+            .with_user_scratch(64 + 16, 4, |mem, off| {
+                let mut tx = [0u8; 4];
+                mem.copy_to_slice(&mut tx, off)?;
+                Ok(tx)
+            })
+            .unwrap();
+        assert_eq!(flushed, Some(*b"hsrg"));
+        assert!(
+            user_handle
+                .with_user_scratch(page, 1, |_, _| Ok(()))
+                .is_err()
+        );
+
+        interrupt.wake_slot().revoke(true);
+        assert_eq!(user_handle.generation(), 1);
+        assert_eq!(user_handle.gpa_bounds(), None);
+        assert!(
+            user_handle
+                .with_user_scratch(0, 4, |_, _| Ok(()))
+                .unwrap()
+                .is_none()
+        );
+        interrupt.mark_dropped();
+        assert_eq!(user_handle.gpa_bounds(), None);
     }
 
     #[test]
@@ -5277,6 +5614,8 @@ mod loom_tests {
     fn smp_wake_handle_races_finish_settle_and_cancel() {
         struct LoomWaker {
             epoch: Arc<Epoch>,
+            scratch: sync::Mutex<HostSharedMemory>,
+            limit: usize,
             fenced: Arc<AtomicBool>,
             post_fence_deliveries: Arc<AtomicUsize>,
         }
@@ -5301,19 +5640,22 @@ mod loom_tests {
                 }
                 Ok(())
             }
+
+            fn user_scratch(&self) -> (HostSharedMemory, usize) {
+                (self.scratch.lock().clone(), self.limit)
+            }
         }
 
-        // 1. Race `SmpWakeHandle::signal_pv_irq(0, 0xf4)` against `finish_runs` + `settle_effects`:
-        //    `CopyPermit` inside `signal_pv_irq` holds off `AllEffectsSettled` until delivery
-        //    finishes, so zero deliveries occur after `fence_non_kill` and `verify_all_stopped`
-        //    always returns `0` (`wakes & 1 == 0`).
+        // 1. Race `SmpWakeHandle::with_user_scratch` + `signal_pv_irq(0, 0xf4)` against
+        //    `finish_runs` + `settle_effects`: `CopyPermit` holds off `AllEffectsSettled`
+        //    until both scratch access and wake delivery finish, so zero accesses or
+        //    deliveries occur after `fence_non_kill` and `verify_all_stopped` returns `0`.
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(2);
         builder.check(|| {
-            let host = ExclusiveSharedMemory::new(page_size::get())
-                .unwrap()
-                .build()
-                .0;
+            let page = page_size::get();
+            let host = ExclusiveSharedMemory::new(page).unwrap().build().0;
+            let bounded = host.bounded(0..page).unwrap();
             let interrupt = Arc::new(SmpInterrupt::new());
             let handle = interrupt.wake_handle();
             let epoch = Arc::new(Epoch::new(2, &host).unwrap());
@@ -5325,12 +5667,27 @@ mod loom_tests {
             let post_fence_deliveries = Arc::new(AtomicUsize::new(0));
             let waker: Arc<dyn SmpEpochWaker> = Arc::new(LoomWaker {
                 epoch: epoch.clone(),
+                scratch: sync::Mutex::new(bounded),
+                limit: page,
                 fenced: fenced.clone(),
                 post_fence_deliveries: post_fence_deliveries.clone(),
             });
             let _wake_guard = interrupt.wake_slot().activate(Arc::downgrade(&waker));
 
-            let t_reactor = thread::spawn(move || handle.signal_pv_irq(0, 0xf4).unwrap());
+            let fenced_r = fenced.clone();
+            let post_r = post_fence_deliveries.clone();
+            let t_reactor = thread::spawn(move || {
+                let _ = handle
+                    .with_user_scratch(0, 8, |mem, off| {
+                        if fenced_r.load(Ordering::Acquire) {
+                            post_r.fetch_add(1, Ordering::SeqCst);
+                        }
+                        mem.write::<u64>(off, 0xfeed_face)?;
+                        Ok(())
+                    })
+                    .unwrap();
+                handle.signal_pv_irq(0, 0xf4).unwrap()
+            });
 
             let abort = epoch.arm_abort_guard();
             epoch.finish_runs(deadline, |_| Ok(())).unwrap();
@@ -5353,10 +5710,9 @@ mod loom_tests {
         let mut builder2 = loom::model::Builder::new();
         builder2.preemption_bound = Some(2);
         builder2.check(|| {
-            let host = ExclusiveSharedMemory::new(page_size::get())
-                .unwrap()
-                .build()
-                .0;
+            let page = page_size::get();
+            let host = ExclusiveSharedMemory::new(page).unwrap().build().0;
+            let bounded = host.bounded(0..page).unwrap();
             let interrupt = Arc::new(SmpInterrupt::new());
             let handle = interrupt.wake_handle();
             let epoch = Arc::new(Epoch::new(2, &host).unwrap());
@@ -5366,17 +5722,61 @@ mod loom_tests {
 
             let waker: Arc<dyn SmpEpochWaker> = Arc::new(LoomWaker {
                 epoch: epoch.clone(),
+                scratch: sync::Mutex::new(bounded),
+                limit: page,
                 fenced: Arc::new(AtomicBool::new(false)),
                 post_fence_deliveries: Arc::new(AtomicUsize::new(0)),
             });
             let wake_guard = interrupt.wake_slot().activate(Arc::downgrade(&waker));
 
-            let t_reactor = thread::spawn(move || handle.signal_pv_irq(0, 0xf4).unwrap());
+            let t_reactor = thread::spawn(move || {
+                let _ = handle
+                    .with_user_scratch(0, 8, |mem, off| {
+                        mem.write::<u64>(off, 0xcafe_babe)?;
+                        Ok(())
+                    })
+                    .unwrap();
+                handle.signal_pv_irq(0, 0xf4).unwrap()
+            });
             epoch.cancel_runs(deadline, |_| Ok(())).unwrap();
             let _ = t_reactor.join().unwrap();
             drop(wake_guard);
             drop(bsp);
             let _ = epoch.wait_idle();
+        });
+
+        // 3. `[V6-1a]`: Stopped-mode `with_user_scratch` racing `revoke` + `freeze_partition`:
+        //    `revoke` waits for any in-flight stopped-mode scratch drain to complete so
+        //    `freeze_partition` never fails with `ScratchAccessConflict`.
+        let mut builder3 = loom::model::Builder::new();
+        builder3.preemption_bound = Some(2);
+        builder3.check(|| {
+            let page = page_size::get();
+            let host = ExclusiveSharedMemory::new(2 * page).unwrap().build().0;
+            let token = host.acquire_scratch_lease().unwrap();
+            let mut windows = host.partition(token, &[0..page, page..2 * page]).unwrap();
+            let control = windows.pop().unwrap();
+            let user_scratch = windows.pop().unwrap();
+
+            let interrupt = Arc::new(SmpInterrupt::new());
+            interrupt
+                .wake_slot()
+                .set_stopped(user_scratch, (0x1000_0000, page), false);
+            let handle = interrupt.wake_handle();
+
+            let t_drain = thread::spawn(move || {
+                let _ = handle
+                    .with_user_scratch(0, 8, |mem, off| {
+                        mem.write::<u64>(off, 0x1234_5678)?;
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+
+            interrupt.wake_slot().revoke(true);
+            let frozen = host.freeze_partition(&control).unwrap();
+            t_drain.join().unwrap();
+            drop(frozen);
         });
     }
 }

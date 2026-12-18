@@ -1873,10 +1873,10 @@ mod tests {
             .unwrap()
             .write_rings(&layout, |src, off| Ok(host.copy_from_slice(src, off)?))
             .unwrap();
-        let (g2h, h2g, _start_blocks, _ipi_ctls, _mbx) =
+        let (g2h, h2g, _start_blocks, _ipi_ctls, _mbx, _user_scratch) =
             bind_smp_queues(&layout, &host, host.acquire_scratch_lease().unwrap()).unwrap();
         let virtq = export_smp_queues(&layout, &h2g, g2h.iter()).unwrap();
-        drop((g2h, h2g, _start_blocks, _ipi_ctls, _mbx));
+        drop((g2h, h2g, _start_blocks, _ipi_ctls, _mbx, _user_scratch));
         let mut scratch = vec![0u8; size];
         host.copy_to_slice(&mut scratch, 0).unwrap();
         (layout, virtq, scratch)

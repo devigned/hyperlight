@@ -1406,10 +1406,10 @@ mod tests {
             .unwrap()
             .write_rings(&layout, |src, off| Ok(host.copy_from_slice(src, off)?))
             .unwrap();
-        let (g2h, h2g, _sb, _ctls, _m) =
+        let (g2h, h2g, _sb, _ctls, _m, _u) =
             bind_smp_queues(&layout, &host, host.acquire_scratch_lease().unwrap()).unwrap();
         let virtq = export_smp_queues(&layout, &h2g, g2h.iter()).unwrap();
-        drop((g2h, h2g, _sb, _ctls, _m));
+        drop((g2h, h2g, _sb, _ctls, _m, _u));
         let scratch = SparsePageBlob::from_slice(&vec![0u8; size]).unwrap();
         let image = SparsePageBlob::from_slice(&vec![0u8; PAGE_SIZE]).unwrap();
         let paused = PausedMachine::new(PausedMachineInner {

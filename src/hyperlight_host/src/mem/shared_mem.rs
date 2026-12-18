@@ -230,6 +230,28 @@ pub trait AtomicAccess: atomic_access::Sealed {
     /// Bitwise AND `value` into the atomic value with `ordering`, returning the previous value.
     #[doc(hidden)]
     fn fetch_and(&self, value: Self::Value, ordering: Ordering) -> Self::Value;
+
+    /// Atomically swap `value` into the atomic value with `ordering`, returning the previous value.
+    #[doc(hidden)]
+    fn swap(&self, value: Self::Value, ordering: Ordering) -> Self::Value;
+
+    /// Wrapping-add `value` into the atomic value with `ordering`, returning the previous value.
+    #[doc(hidden)]
+    fn fetch_add(&self, value: Self::Value, ordering: Ordering) -> Self::Value;
+
+    /// Wrapping-subtract `value` from the atomic value with `ordering`, returning the previous value.
+    #[doc(hidden)]
+    fn fetch_sub(&self, value: Self::Value, ordering: Ordering) -> Self::Value;
+
+    /// Atomically compare with `current` and replace with `new` on match.
+    #[doc(hidden)]
+    fn compare_exchange(
+        &self,
+        current: Self::Value,
+        new: Self::Value,
+        success: Ordering,
+        failure: Ordering,
+    ) -> std::result::Result<Self::Value, Self::Value>;
 }
 
 macro_rules! impl_atomic_access {
@@ -253,6 +275,28 @@ macro_rules! impl_atomic_access {
 
             fn fetch_and(&self, value: Self::Value, ordering: Ordering) -> Self::Value {
                 <$atomic>::fetch_and(self, value, ordering)
+            }
+
+            fn swap(&self, value: Self::Value, ordering: Ordering) -> Self::Value {
+                <$atomic>::swap(self, value, ordering)
+            }
+
+            fn fetch_add(&self, value: Self::Value, ordering: Ordering) -> Self::Value {
+                <$atomic>::fetch_add(self, value, ordering)
+            }
+
+            fn fetch_sub(&self, value: Self::Value, ordering: Ordering) -> Self::Value {
+                <$atomic>::fetch_sub(self, value, ordering)
+            }
+
+            fn compare_exchange(
+                &self,
+                current: Self::Value,
+                new: Self::Value,
+                success: Ordering,
+                failure: Ordering,
+            ) -> std::result::Result<Self::Value, Self::Value> {
+                <$atomic>::compare_exchange(self, current, new, success, failure)
             }
         }
     };
@@ -1128,6 +1172,7 @@ impl ExclusiveSharedMemory {
             region: self.region.clone(),
             lock: lock.clone(),
             window: None,
+            bounds: None,
         };
         (
             hshm,
@@ -1416,6 +1461,7 @@ pub struct HostSharedMemory {
     region: Arc<HostMapping>,
     lock: Arc<RwLock<()>>,
     window: Option<Arc<HostWindow>>,
+    bounds: Option<Range<usize>>,
 }
 unsafe impl Send for HostSharedMemory {}
 
@@ -1617,7 +1663,7 @@ impl HostSharedMemory {
             .window
             .as_ref()
             .ok_or(SharedMemoryError::InvalidScratchWindow)?;
-        if self.window.is_some() || !window._reservation.guards(self) {
+        if self.window.is_some() || self.bounds.is_some() || !window._reservation.guards(self) {
             return Err(SharedMemoryError::InvalidScratchWindow);
         }
         window
@@ -1629,6 +1675,29 @@ impl HostSharedMemory {
             owner: self.clone(),
             window: window.clone(),
             retired: false,
+        })
+    }
+
+    /// Return a clone whose checked accesses are restricted to `bytes`.
+    pub(crate) fn bounded(&self, bytes: Range<usize>) -> Result<Self> {
+        if bytes.start > bytes.end || bytes.end > self.mem_size() {
+            return Err(SharedMemoryError::InvalidScratchWindow);
+        }
+        if let Some(existing) = &self.bounds
+            && (bytes.start < existing.start || bytes.end > existing.end)
+        {
+            return Err(SharedMemoryError::InvalidScratchWindow);
+        }
+        if let Some(window) = &self.window
+            && (bytes.start < window.bytes.start || bytes.end > window.bytes.end)
+        {
+            return Err(SharedMemoryError::InvalidScratchWindow);
+        }
+        Ok(Self {
+            region: self.region.clone(),
+            lock: self.lock.clone(),
+            window: self.window.clone(),
+            bounds: Some(bytes),
         })
     }
 
@@ -1649,7 +1718,7 @@ impl HostSharedMemory {
         token: ScratchLeaseToken,
         windows: &[Range<usize>],
     ) -> Result<Vec<Self>> {
-        if !token.guards(self) || self.window.is_some() {
+        if !token.guards(self) || self.window.is_some() || self.bounds.is_some() {
             return Err(SharedMemoryError::ScratchLeaseHeld);
         }
         if windows.is_empty() {
@@ -1680,11 +1749,17 @@ impl HostSharedMemory {
                     runs: runs.clone(),
                     _reservation: token.clone(),
                 })),
+                bounds: None,
             })
             .collect())
     }
 
     fn access(&self, offset: usize, len: usize) -> Result<AccessGuard<'_>> {
+        if let Some(bounds) = &self.bounds
+            && (offset < bounds.start || offset.checked_add(len).is_none_or(|end| end > bounds.end))
+        {
+            return Err(SharedMemoryError::InvalidScratchWindow);
+        }
         if let Some(window) = &self.window {
             if offset < window.bytes.start
                 || offset
@@ -1719,16 +1794,7 @@ impl HostSharedMemory {
         self.copy_from_slice(bytemuck::bytes_of(&data), offset)
     }
 
-    /// Load an integer atomic at `offset` with `ordering`.
-    pub fn load_atomic<A: AtomicAccess>(
-        &self,
-        offset: usize,
-        ordering: Ordering,
-    ) -> Result<A::Value> {
-        if matches!(ordering, Ordering::Release | Ordering::AcqRel) {
-            return Err(SharedMemoryError::InvalidAtomicLoadOrdering(ordering));
-        }
-
+    fn with_atomic<A: AtomicAccess, R>(&self, offset: usize, f: impl FnOnce(&A) -> R) -> Result<R> {
         bounds_check!(offset, size_of::<A>(), self.mem_size());
         let ptr = self.base_ptr().wrapping_add(offset);
         if !(ptr as usize).is_multiple_of(align_of::<A>()) {
@@ -1743,7 +1809,19 @@ impl HostSharedMemory {
         // SAFETY: The bounds and alignment checks cover an A within the mapping.
         // AtomicAccess is sealed to integer atomics, whose bit patterns are valid.
         let atomic = unsafe { &*ptr.cast::<A>() };
-        Ok(atomic.load(ordering))
+        Ok(f(atomic))
+    }
+
+    /// Load an integer atomic at `offset` with `ordering`.
+    pub fn load_atomic<A: AtomicAccess>(
+        &self,
+        offset: usize,
+        ordering: Ordering,
+    ) -> Result<A::Value> {
+        if matches!(ordering, Ordering::Release | Ordering::AcqRel) {
+            return Err(SharedMemoryError::InvalidAtomicLoadOrdering(ordering));
+        }
+        self.with_atomic::<A, _>(offset, |a| a.load(ordering))
     }
 
     /// Store an integer atomic at `offset` with `ordering`.
@@ -1756,78 +1834,82 @@ impl HostSharedMemory {
         if matches!(ordering, Ordering::Acquire | Ordering::AcqRel) {
             return Err(SharedMemoryError::InvalidAtomicStoreOrdering(ordering));
         }
-
-        bounds_check!(offset, size_of::<A>(), self.mem_size());
-        let ptr = self.base_ptr().wrapping_add(offset);
-        if !(ptr as usize).is_multiple_of(align_of::<A>()) {
-            return Err(SharedMemoryError::AtomicAccessUnaligned(
-                offset,
-                align_of::<A>(),
-            ));
-        }
-
-        let _guard = self.access(offset, size_of::<A>())?;
-
-        // SAFETY: The bounds and alignment checks cover an A within the mapping.
-        // AtomicAccess is sealed to integer atomics, whose bit patterns are valid.
-        let atomic = unsafe { &*ptr.cast::<A>() };
-        atomic.store(value, ordering);
-        Ok(())
+        self.with_atomic::<A, _>(offset, |a| a.store(value, ordering))
     }
 
     /// Atomically bitwise-OR `value` into an integer atomic at `offset` with `ordering`.
-    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
     pub fn fetch_or_atomic<A: AtomicAccess>(
         &self,
         offset: usize,
         value: A::Value,
         ordering: Ordering,
     ) -> Result<A::Value> {
-        bounds_check!(offset, size_of::<A>(), self.mem_size());
-        let ptr = self.base_ptr().wrapping_add(offset);
-        if !(ptr as usize).is_multiple_of(align_of::<A>()) {
-            return Err(SharedMemoryError::AtomicAccessUnaligned(
-                offset,
-                align_of::<A>(),
-            ));
-        }
-
-        let _guard = self.access(offset, size_of::<A>())?;
-
-        // SAFETY: The bounds and alignment checks cover an A within the mapping.
-        // AtomicAccess is sealed to integer atomics, whose bit patterns are valid.
-        let atomic = unsafe { &*ptr.cast::<A>() };
-        Ok(atomic.fetch_or(value, ordering))
+        self.with_atomic::<A, _>(offset, |a| a.fetch_or(value, ordering))
     }
 
     /// Atomically bitwise-AND `value` into an integer atomic at `offset` with `ordering`.
-    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
     pub fn fetch_and_atomic<A: AtomicAccess>(
         &self,
         offset: usize,
         value: A::Value,
         ordering: Ordering,
     ) -> Result<A::Value> {
-        bounds_check!(offset, size_of::<A>(), self.mem_size());
-        let ptr = self.base_ptr().wrapping_add(offset);
-        if !(ptr as usize).is_multiple_of(align_of::<A>()) {
-            return Err(SharedMemoryError::AtomicAccessUnaligned(
-                offset,
-                align_of::<A>(),
-            ));
+        self.with_atomic::<A, _>(offset, |a| a.fetch_and(value, ordering))
+    }
+
+    /// Atomically swap `value` into an integer atomic at `offset` with `ordering`.
+    pub fn swap_atomic<A: AtomicAccess>(
+        &self,
+        offset: usize,
+        value: A::Value,
+        ordering: Ordering,
+    ) -> Result<A::Value> {
+        self.with_atomic::<A, _>(offset, |a| a.swap(value, ordering))
+    }
+
+    /// Atomically wrapping-add `value` into an integer atomic at `offset` with `ordering`.
+    pub fn fetch_add_atomic<A: AtomicAccess>(
+        &self,
+        offset: usize,
+        value: A::Value,
+        ordering: Ordering,
+    ) -> Result<A::Value> {
+        self.with_atomic::<A, _>(offset, |a| a.fetch_add(value, ordering))
+    }
+
+    /// Atomically wrapping-subtract `value` from an integer atomic at `offset` with `ordering`.
+    pub fn fetch_sub_atomic<A: AtomicAccess>(
+        &self,
+        offset: usize,
+        value: A::Value,
+        ordering: Ordering,
+    ) -> Result<A::Value> {
+        self.with_atomic::<A, _>(offset, |a| a.fetch_sub(value, ordering))
+    }
+
+    /// Atomically compare with `current` and replace with `new` on match at `offset`.
+    pub fn compare_exchange_atomic<A: AtomicAccess>(
+        &self,
+        offset: usize,
+        current: A::Value,
+        new: A::Value,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<std::result::Result<A::Value, A::Value>> {
+        if matches!(failure, Ordering::Release | Ordering::AcqRel) {
+            return Err(SharedMemoryError::InvalidAtomicLoadOrdering(failure));
         }
-
-        let _guard = self.access(offset, size_of::<A>())?;
-
-        // SAFETY: The bounds and alignment checks cover an A within the mapping.
-        // AtomicAccess is sealed to integer atomics, whose bit patterns are valid.
-        let atomic = unsafe { &*ptr.cast::<A>() };
-        Ok(atomic.fetch_and(value, ordering))
+        self.with_atomic::<A, _>(offset, |a| {
+            a.compare_exchange(current, new, success, failure)
+        })
     }
 
     /// Run `f` with the contents as a plain slice. The write lock keeps every
     /// other host access to this memory out until `f` returns.
     pub(crate) fn with_exclusive_contents<T>(&self, f: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        if self.window.is_some() || self.bounds.is_some() {
+            return Err(SharedMemoryError::InvalidScratchWindow);
+        }
         let guard = self.lock.try_write()?;
         self.region.allow_unrestricted_access()?;
         let exclusive = ExclusiveSharedMemory {
@@ -2022,6 +2104,9 @@ impl SharedMemory for HostSharedMemory {
         &self.region
     }
     fn with_exclusivity<T, F: FnOnce(&mut [u8]) -> T>(&mut self, f: F) -> Result<T> {
+        if self.window.is_some() || self.bounds.is_some() {
+            return Err(SharedMemoryError::InvalidScratchWindow);
+        }
         let _guard = self.lock.try_write()?;
         self.region.allow_unrestricted_access()?;
         // SAFETY: The guard excludes guest execution and all shared accesses.

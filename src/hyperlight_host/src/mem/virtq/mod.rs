@@ -97,10 +97,12 @@ type SmpQueues = (
     HostSharedMemory,
     Vec<HostSharedMemory>,
     HostSharedMemory,
+    HostSharedMemory,
 );
 
 /// Bind N G2H queues, one BSP H2G queue, BSP `VcpuStartBlock[0..N]`, per-vCPU
-/// `VcpuIpiControl[0..N]` windows, and the initialization mailbox.
+/// `VcpuIpiControl[0..N]` windows, the initialization mailbox, and the disjoint
+/// `[0 .. arena_scratch_offset)` user-scratch window.
 pub(crate) fn bind_smp_queues(
     layout: &SandboxMemoryLayout,
     scratch: &HostSharedMemory,
@@ -113,7 +115,7 @@ pub(crate) fn bind_smp_queues(
         return Err(new_error!("invalid SMP queue count or scratch size"));
     }
 
-    let mut windows = Vec::with_capacity(2 * (n + 1) + n + 2);
+    let mut windows = Vec::with_capacity(2 * (n + 1) + n + 3);
     let mut rings = Vec::with_capacity(n + 1);
     let gva = |gpa: u64| {
         gpa.checked_sub(scratch_base_gpa(size))
@@ -172,7 +174,14 @@ pub(crate) fn bind_smp_queues(
     }
     let mailbox = gva(arena.mbx_addr())?;
     windows.push(mailbox..mailbox + size_of::<u64>() as u64);
+    let user_scratch_start = scratch_base_gva(size);
+    let user_scratch_end = gva(arena.base_addr())?;
+    windows.push(user_scratch_start..user_scratch_end);
     let mut windows = SubSliceMemOps::partition(scratch, token, windows)?;
+    let user_scratch = windows
+        .pop()
+        .ok_or_else(|| new_error!("missing user scratch window"))?
+        .host_window();
     let mailbox = windows
         .pop()
         .ok_or_else(|| new_error!("missing BSP mailbox window"))?
@@ -210,7 +219,14 @@ pub(crate) fn bind_smp_queues(
     let h2g = queues
         .pop()
         .ok_or_else(|| new_error!("missing BSP H2G queue"))?;
-    Ok((queues, h2g, start_blocks, ipi_controls, mailbox))
+    Ok((
+        queues,
+        h2g,
+        start_blocks,
+        ipi_controls,
+        mailbox,
+        user_scratch,
+    ))
 }
 
 /// Serializable host consumer state for one stopped SMP partition (`H2G` and `G2H[0..N]`).

@@ -163,7 +163,7 @@ fn smp_bootstrap_discards_stale_rings() {
             );
         }
         let host = scratch.build().0;
-        let (g2h, mut h2g, _, _, _) =
+        let (g2h, mut h2g, _, _, _, _) =
             bind_smp_queues(&layout, &host, host.acquire_scratch_lease().unwrap()).unwrap();
         for mut queue in g2h {
             assert!(queue.poll(0).unwrap().is_none());
@@ -213,7 +213,7 @@ fn smp_queues_copy_from_their_own_pools() {
                 .unwrap();
             producers.push(producer);
         }
-        let (g2h, h2g, start_blocks, ipi_ctls, mbx) =
+        let (g2h, h2g, start_blocks, ipi_ctls, mbx, user_scratch) =
             bind_smp_queues(&layout, &scratch, scratch.acquire_scratch_lease().unwrap()).unwrap();
         assert_eq!(g2h.len(), n as usize);
         assert_eq!(ipi_ctls.len(), n as usize);
@@ -222,6 +222,13 @@ fn smp_queues_copy_from_their_own_pools() {
                 let sb_off = (arena.start_block_addr(0).unwrap() - scratch_base_gpa(size)) as usize;
                 start_blocks.write(sb_off, 0xabcd_u64).unwrap();
                 assert_eq!(start_blocks.read::<u64>(sb_off).unwrap(), 0xabcd_u64);
+                user_scratch.write(0, 0x1234_5678u64).unwrap();
+                assert_eq!(user_scratch.read::<u64>(0).unwrap(), 0x1234_5678u64);
+                assert!(
+                    user_scratch
+                        .read::<u8>(layout.arena_scratch_offset())
+                        .is_err()
+                );
                 for (id, ctl) in ipi_ctls.iter().enumerate() {
                     let ctl_off =
                         (arena.ipi_control_addr(id).unwrap() - scratch_base_gpa(size)) as usize;
@@ -236,7 +243,7 @@ fn smp_queues_copy_from_their_own_pools() {
                 }
             })
             .unwrap();
-        drop((start_blocks, ipi_ctls, mbx));
+        drop((start_blocks, ipi_ctls, mbx, user_scratch));
         let epoch = crate::hypervisor::epoch::Epoch::new(n as usize, &scratch).unwrap();
         let copies = std::thread::scope(|scope| {
             let mut workers = Vec::new();
@@ -559,7 +566,7 @@ fn smp_queues_stopped_state_round_trip() {
         .unwrap();
     g2h1_prod.submit_available(&req_chain).unwrap();
 
-    let (mut src_g2h, mut src_h2g, src_sb, src_ctls, src_mbx) =
+    let (mut src_g2h, mut src_h2g, src_sb, src_ctls, src_mbx, src_user) =
         bind_smp_queues(&layout, &src, src.acquire_scratch_lease().unwrap()).unwrap();
     let (recv, reply) = src_h2g.poll(0).unwrap().unwrap();
     src_h2g.complete(recv, reply).unwrap();
@@ -574,7 +581,7 @@ fn smp_queues_stopped_state_round_trip() {
         .unwrap();
 
     // Detached chain on G2H[0] must block stopped export until completed.
-    drop((src_sb, src_ctls, src_mbx));
+    drop((src_sb, src_ctls, src_mbx, src_user));
     let exported = export_smp_queues(&layout, &src_h2g, src_g2h.iter()).unwrap();
     let json = serde_json::to_vec(&exported).unwrap();
     let decoded: SmpVirtqState = serde_json::from_slice(&json).unwrap();
@@ -588,7 +595,7 @@ fn smp_queues_stopped_state_round_trip() {
     dst_init.copy_from_slice(&scratch_bytes, 0).unwrap();
     let dst = dst_init.build().0;
 
-    let (mut dst_g2h, mut dst_h2g, _dst_sb, _dst_ctls, _dst_mbx) =
+    let (mut dst_g2h, mut dst_h2g, _dst_sb, _dst_ctls, _dst_mbx, _dst_user) =
         bind_smp_queues(&layout, &dst, dst.acquire_scratch_lease().unwrap()).unwrap();
     import_smp_queues(&layout, &decoded, &mut dst_h2g, dst_g2h.iter_mut()).unwrap();
     assert_eq!(dst_h2g.avail_cursor().head(), 1);
@@ -602,7 +609,7 @@ fn smp_queues_stopped_state_round_trip() {
     // Out-of-pool available descriptor in H2G (slot 2, still available) must be rejected on import.
     let mut at_two = export_smp_queues(&layout, &dst_h2g, dst_g2h.iter()).unwrap();
     assert_eq!(at_two.h2g.ring.avail_cursor.head, 2);
-    drop((dst_g2h, dst_h2g, _dst_sb, _dst_ctls, _dst_mbx));
+    drop((dst_g2h, dst_h2g, _dst_sb, _dst_ctls, _dst_mbx, _dst_user));
     let h2g_ring_gva = gva(arena.h2g_ring_addr());
     // SAFETY: Layout reserves the aligned H2G ring in scratch.
     let h2g_layout =
@@ -613,7 +620,7 @@ fn smp_queues_stopped_state_round_trip() {
     assert!(bad.is_avail(true));
     bad.addr = g2h1_pool_gva; // Wrong pool (G2H[1] instead of H2G).
     write_desc(&dst_mem, h2g_layout, 2, bad);
-    let (mut dst_g2h, mut dst_h2g, _s, _c, _m) =
+    let (mut dst_g2h, mut dst_h2g, _s, _c, _m, _u) =
         bind_smp_queues(&layout, &dst, dst.acquire_scratch_lease().unwrap()).unwrap();
     assert!(import_smp_queues(&layout, &at_two, &mut dst_h2g, dst_g2h.iter_mut()).is_err());
     at_two.h2g.next_token = 99;

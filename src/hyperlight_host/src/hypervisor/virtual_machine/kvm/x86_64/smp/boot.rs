@@ -284,6 +284,7 @@ struct EpochContext {
     image: std::sync::Arc<Image>,
     epoch: std::sync::Arc<super::Epoch>,
     wake_slot: std::sync::Arc<SmpWakeSlot>,
+    user_scratch: parking_lot::Mutex<HostSharedMemory>,
     kicks: std::sync::Arc<super::Kicks>,
     vm: std::sync::Arc<kvm_ioctls::VmFd>,
     ipi_pacers: std::sync::Arc<[parking_lot::Mutex<super::IpiPacer>]>,
@@ -324,6 +325,13 @@ impl SmpEpochWaker for EpochContext {
             self.pool.activate_dormant(target_id, ap_worker);
         }
         Ok(())
+    }
+
+    fn user_scratch(&self) -> (HostSharedMemory, usize) {
+        (
+            self.user_scratch.lock().clone(),
+            self.image.layout.arena_scratch_offset(),
+        )
     }
 }
 
@@ -1212,7 +1220,7 @@ impl Image {
         self.initialize_scratch(&mut scratch)?;
         let host = scratch.build().0;
         let token = host.acquire_scratch_lease()?;
-        let (queues, h2g, start_blocks, ipi_controls, mailbox) =
+        let (queues, h2g, start_blocks, ipi_controls, mailbox, user_scratch) =
             bind_smp_queues(&self.layout, &host, token)?;
         let partition = Partition::new(kvm, count, start_blocks, gpa, cfg)?;
         let partition = self.attach(partition, reuse, initrd)?;
@@ -1239,6 +1247,7 @@ impl Image {
             continuations: vec![None; count],
             cpus,
             mailbox,
+            user_scratch,
             partition,
             host,
             h2g,
@@ -1270,6 +1279,7 @@ struct Machine {
     // Close vCPU fds before releasing the VM and its memory slots.
     cpus: Vec<VcpuSlot>,
     mailbox: HostSharedMemory,
+    user_scratch: HostSharedMemory,
     partition: Partition,
     host: HostSharedMemory,
     h2g: H2gConsumer,
@@ -1379,9 +1389,10 @@ impl Machine {
             host,
             h2g,
             mailbox,
+            user_scratch,
             ..
         } = self;
-        drop((watchdog, pool, cpus, host, h2g, mailbox));
+        drop((watchdog, pool, cpus, host, h2g, mailbox, user_scratch));
         let (backing, scratch) = partition.into_crash_backings()?;
         Some(RetainedCrashDump {
             threads,
@@ -1498,6 +1509,7 @@ impl Machine {
             image: image.clone(),
             epoch: epoch.clone(),
             wake_slot: interrupt.wake_slot().clone(),
+            user_scratch: parking_lot::Mutex::new(self.user_scratch.clone()),
             kicks: partition.kicks.clone(),
             vm: partition.vm.clone(),
             ipi_pacers: partition.ipi_pacers.clone(),
@@ -2160,6 +2172,36 @@ impl SmpSandbox {
         self.interrupt.wake_handle()
     }
 
+    pub(crate) fn user_scratch_gpa_bounds(&self) -> (u64, usize) {
+        let size = self.image.layout.get_scratch_size();
+        (
+            scratch_base_gpa(size),
+            self.image.layout.arena_scratch_offset(),
+        )
+    }
+
+    pub(crate) fn with_stopped_user_scratch<R>(
+        &mut self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(&HostSharedMemory, usize) -> Result<R>,
+    ) -> Result<R> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| new_error!("user scratch range {offset:#x}+{len:#x} overflows"))?;
+        let limit = self.image.layout.arena_scratch_offset();
+        if end > limit {
+            return Err(new_error!(
+                "user scratch access {offset:#x}+{len:#x} exceeds user scratch limit {limit:#x}"
+            ));
+        }
+        let machine = self
+            .machine
+            .as_ref()
+            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        f(&machine.user_scratch, offset)
+    }
+
     pub(crate) fn exit_stats(&self) -> KvmSmpExitStats {
         let mut out = self.retired_stats;
         if let Some(m) = &self.machine {
@@ -2169,6 +2211,7 @@ impl SmpSandbox {
     }
 
     fn take_machine(&mut self) -> Option<Machine> {
+        self.interrupt.wake_slot().revoke(false);
         let m = self.machine.take()?;
         m.fold_stats_into(&mut self.retired_stats);
         Some(m)
@@ -2291,10 +2334,15 @@ impl SmpSandbox {
         });
         match outcome {
             Ok((machine, regs)) => {
+                let bounds = self.user_scratch_gpa_bounds();
+                self.interrupt
+                    .wake_slot()
+                    .set_stopped(machine.user_scratch.clone(), bounds, false);
                 self.machine = Some(machine);
                 Ok(regs)
             }
             Err(err) => {
+                self.interrupt.wake_slot().revoke(false);
                 if let Some(machine) = crashed_machine.take() {
                     machine.fold_stats_into(&mut self.retired_stats);
                     #[cfg(crashdump)]
@@ -2316,6 +2364,7 @@ impl SmpSandbox {
             .machine
             .take()
             .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        self.interrupt.wake_slot().revoke(false);
         #[cfg(crashdump)]
         {
             self.last_crashdump = None;
@@ -2356,8 +2405,13 @@ impl SmpSandbox {
                     Err(crate::HyperlightError::ExecutionCanceledByHost())
                 ))
         {
+            let bounds = self.user_scratch_gpa_bounds();
+            self.interrupt
+                .wake_slot()
+                .set_stopped(machine.user_scratch.clone(), bounds, false);
             self.machine = Some(machine);
         } else {
+            self.interrupt.wake_slot().revoke(false);
             machine.fold_stats_into(&mut self.retired_stats);
             #[cfg(crashdump)]
             if !matches!(
@@ -2380,6 +2434,7 @@ impl SmpSandbox {
             return Err(crate::HyperlightError::UnrecoverableSandbox);
         }
         let interrupt = self.interrupt.clone();
+        interrupt.wake_slot().revoke(false);
         interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
             let (src_epoch, src_kicks) = {
                 let m = this
@@ -2407,6 +2462,7 @@ impl SmpSandbox {
     /// sandbox's persistent [`InterruptHandle`], preserving `snapshot_generation`.
     pub(crate) fn resume_from_token(&mut self, paused: PausedMachine) -> Result<()> {
         let interrupt = self.interrupt.clone();
+        interrupt.wake_slot().revoke(false);
         interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
             let inner = paused.consume()?;
             let prev = this
@@ -2439,6 +2495,7 @@ impl SmpSandbox {
             return Err(crate::HyperlightError::UnrecoverableSandbox);
         }
         let interrupt = self.interrupt.clone();
+        interrupt.wake_slot().revoke(false);
         interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
             let prev = {
                 let m = this
@@ -2479,6 +2536,10 @@ impl SmpSandbox {
             std::sync::Arc::downgrade(&dst_kicks),
         )?;
         interrupt.check_not_cancelled(op_id)?;
+        let bounds = self.user_scratch_gpa_bounds();
+        interrupt
+            .wake_slot()
+            .set_stopped(candidate.user_scratch.clone(), bounds, true);
         self.machine = Some(candidate);
         Ok(())
     }
@@ -2905,7 +2966,7 @@ impl SmpSandbox {
             .apply_to_fresh_zeroed(scratch.as_mut_slice())?;
         let host = scratch.build().0;
         let token = host.acquire_scratch_lease()?;
-        let (mut queues, mut h2g, start_blocks, ipi_controls, mailbox) =
+        let (mut queues, mut h2g, start_blocks, ipi_controls, mailbox, user_scratch) =
             bind_smp_queues(&self.image.layout, &host, token)?;
         crate::mem::virtq::import_smp_queues(
             &self.image.layout,
@@ -3368,6 +3429,7 @@ impl SmpSandbox {
             continuations: inner.continuations.iter().copied().map(Some).collect(),
             cpus,
             mailbox,
+            user_scratch,
             partition,
             host,
             h2g,

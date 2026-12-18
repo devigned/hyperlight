@@ -117,6 +117,23 @@ pub(crate) struct SingleCpu {
     vm: HyperlightVm,
 }
 
+impl SingleCpu {
+    fn user_scratch_gpa_bounds(&self) -> (u64, usize) {
+        let size = self.mem_mgr.layout.get_scratch_size();
+        (
+            hyperlight_common::layout::scratch_base_gpa(size),
+            self.mem_mgr.layout.arena_scratch_offset(),
+        )
+    }
+
+    fn publish_user_scratch(&self) -> Result<()> {
+        let (base_gpa, limit) = self.user_scratch_gpa_bounds();
+        let bounded = self.mem_mgr.scratch_mem.bounded(0..limit)?;
+        self.vm.user_scratch_slot.publish(bounded, base_gpa, limit);
+        Ok(())
+    }
+}
+
 #[cfg(smp_backend)]
 #[allow(
     clippy::large_enum_variant,
@@ -199,6 +216,37 @@ impl SmpSandboxBackend {
             Self::Whp(s) => s.wake_handle(),
             #[cfg(all(hvf, target_arch = "aarch64"))]
             Self::Hvf(s) => s.wake_handle(),
+        }
+    }
+
+    fn user_scratch_gpa_bounds(&self) -> (u64, usize) {
+        match self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(s) => s.user_scratch_gpa_bounds(),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(s) => s.user_scratch_gpa_bounds(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(s) => s.user_scratch_gpa_bounds(),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.user_scratch_gpa_bounds(),
+        }
+    }
+
+    fn with_stopped_user_scratch<R>(
+        &mut self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(&HostSharedMemory, usize) -> Result<R>,
+    ) -> Result<R> {
+        match self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(s) => s.with_stopped_user_scratch(offset, len, f),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(s) => s.with_stopped_user_scratch(offset, len, f),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(s) => s.with_stopped_user_scratch(offset, len, f),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.with_stopped_user_scratch(offset, len, f),
         }
     }
 
@@ -584,6 +632,7 @@ impl Sandbox {
         if self.status.is_ready() {
             self.status = SandboxStatus::Poisoned;
             if let Ok(cpu) = self.backend.single_mut() {
+                cpu.vm.user_scratch_slot.revoke(false);
                 cpu.mem_mgr.mux.fail();
             }
         }
@@ -602,12 +651,14 @@ impl Sandbox {
         vm: HyperlightVm,
         config: crate::sandbox::SandboxConfiguration,
     ) -> Sandbox {
+        let single = SingleCpu { mem_mgr: mgr, vm };
+        let _ = single.publish_user_scratch();
         Self {
             status: SandboxStatus::Ready,
             #[cfg(feature = "streams")]
             progress_pending: false,
             host_funcs,
-            backend: Backend::Single(SingleCpu { mem_mgr: mgr, vm }),
+            backend: Backend::Single(single),
             snapshot: None,
             pt_root_finder: None,
             config,
@@ -967,6 +1018,7 @@ impl Sandbox {
     /// continues from it.
     fn capture_snapshot(&mut self, scratch_size: usize) -> Result<Arc<Snapshot>> {
         let cpu = self.backend.single_mut()?;
+        cpu.vm.user_scratch_slot.revoke(false);
         cpu.mem_mgr.clear_abort_buffers();
 
         let mapped_regions_iter = cpu.vm.get_mapped_regions();
@@ -1047,6 +1099,7 @@ impl Sandbox {
             self.snapshot = None;
             return Err(HyperlightVmError::Restore(error.into()).into());
         }
+        cpu.publish_user_scratch()?;
 
         self.snapshot = Some(snapshot.clone());
         Ok(snapshot)
@@ -1233,6 +1286,7 @@ impl Sandbox {
             .map_err(|error| HyperlightVmError::Restore(error.into()))?;
 
         self.snapshot = None;
+        self.backend.single_mut()?.vm.user_scratch_slot.revoke(true);
 
         if let Err(error) = self.remove_dynamic_mappings() {
             self.poison();
@@ -1269,6 +1323,7 @@ impl Sandbox {
         if let Some(log_level) = self.config.get_max_guest_log_level() {
             cpu.mem_mgr.request_guest_log_level_update(log_level)?;
         }
+        cpu.publish_user_scratch()?;
 
         // The restored snapshot is now our most current snapshot
         self.snapshot = Some(snapshot.clone());
@@ -1335,7 +1390,15 @@ impl Sandbox {
 
         let old = std::mem::replace(self, recreated);
         match old.backend {
-            Backend::Single(cpu) => self.backend.single_mut()?.vm.adopt_interrupt_handle(cpu.vm),
+            Backend::Single(cpu) => {
+                self.backend.single_mut()?.vm.adopt_interrupt_handle(cpu.vm);
+                self.backend.single()?.publish_user_scratch()?;
+                self.backend
+                    .single()?
+                    .vm
+                    .user_scratch_slot
+                    .bump_generation();
+            }
             #[cfg(smp_backend)]
             Backend::Smp(..) => unreachable!("checked above"),
         }
@@ -1872,6 +1935,58 @@ impl Sandbox {
             Backend::Single(_) => crate::hypervisor::epoch::SmpWakeHandle::inactive(),
             #[cfg(smp_backend)]
             Backend::Smp(cpu, _) => cpu.wake_handle(),
+        }
+    }
+
+    /// Returns `(scratch_base_gpa, arena_scratch_offset)` for this sandbox's user
+    /// scratch region, strictly below `TransportArena` and host-reserved metadata.
+    pub fn user_scratch_gpa_bounds(&self) -> (u64, usize) {
+        match &self.backend {
+            Backend::Single(cpu) => cpu.user_scratch_gpa_bounds(),
+            #[cfg(smp_backend)]
+            Backend::Smp(cpu, _) => cpu.user_scratch_gpa_bounds(),
+        }
+    }
+
+    /// Returns a thread-safe handle for bounded access to this sandbox's
+    /// `[0 .. arena_scratch_offset)` user scratch region.
+    pub fn user_scratch_handle(&self) -> crate::hypervisor::UserScratchHandle {
+        match &self.backend {
+            Backend::Single(cpu) => {
+                crate::hypervisor::UserScratchHandle::from_single(cpu.vm.user_scratch_slot.clone())
+            }
+            #[cfg(smp_backend)]
+            Backend::Smp(cpu, _) => {
+                crate::hypervisor::UserScratchHandle::from_smp(cpu.wake_handle())
+            }
+        }
+    }
+
+    /// Run `f` against this stopped ready sandbox's `[0 .. arena_scratch_offset)`
+    /// user scratch region.
+    pub fn with_stopped_user_scratch<R>(
+        &mut self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(&HostSharedMemory, usize) -> Result<R>,
+    ) -> Result<R> {
+        self.check_ready()?;
+        match &mut self.backend {
+            Backend::Single(cpu) => {
+                let end = offset.checked_add(len).ok_or_else(|| {
+                    crate::new_error!("user scratch range {offset:#x}+{len:#x} overflows")
+                })?;
+                let limit = cpu.mem_mgr.layout.arena_scratch_offset();
+                if end > limit {
+                    return Err(crate::new_error!(
+                        "user scratch access {offset:#x}+{len:#x} exceeds user scratch limit {limit:#x}"
+                    ));
+                }
+                let bounded = cpu.mem_mgr.scratch_mem.bounded(0..limit)?;
+                f(&bounded, offset)
+            }
+            #[cfg(smp_backend)]
+            Backend::Smp(cpu, _) => cpu.with_stopped_user_scratch(offset, len, f),
         }
     }
 

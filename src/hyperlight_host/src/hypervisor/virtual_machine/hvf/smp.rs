@@ -1120,12 +1120,53 @@ mod tests {
             .build_hvf_smp(Duration::from_secs(5))
             .unwrap();
         let wake_handle = sbox2.smp_wake_handle();
+        let scratch_handle = sbox2.user_scratch_handle();
+        let (scratch_base_gpa, user_scratch_limit) = sbox2.user_scratch_gpa_bounds();
+        assert!(scratch_base_gpa > 0 && user_scratch_limit >= 0x4000);
+        assert_eq!(
+            scratch_handle.gpa_bounds(),
+            Some((scratch_base_gpa, user_scratch_limit))
+        );
+        let probe_off = user_scratch_limit - 64;
+        sbox2
+            .with_stopped_user_scratch(probe_off, 64, |mem, off| {
+                mem.write::<u32>(off, 0x4853_5247)?;
+                assert!(mem.read::<u8>(user_scratch_limit).is_err());
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            sbox2
+                .with_stopped_user_scratch(user_scratch_limit - 4, 8, |_, _| Ok(()))
+                .is_err()
+        );
+        assert_eq!(
+            scratch_handle
+                .with_user_scratch(probe_off, 4, |mem, off| Ok(mem.read::<u32>(off)?))
+                .unwrap(),
+            Some(0x4853_5247)
+        );
         assert!(!wake_handle.signal_pv_irq(0, 0xf4).unwrap());
         let wake_thread = {
             let wh = wake_handle.clone();
+            let sh = scratch_handle.clone();
             std::thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while Instant::now() < deadline {
+                    if let Some(magic) = sh
+                        .with_user_scratch(probe_off, 8, |mem, off| {
+                            let m = mem.read::<u32>(off)?;
+                            mem.store_atomic::<std::sync::atomic::AtomicU32>(
+                                off + 4,
+                                0xfeed_00f4,
+                                Ordering::SeqCst,
+                            )?;
+                            Ok(m)
+                        })
+                        .unwrap()
+                    {
+                        assert_eq!(magic, 0x4853_5247);
+                    }
                     if wh.signal_pv_irq(0, 0xf4).unwrap() {
                         return;
                     }
@@ -1138,6 +1179,21 @@ mod tests {
         wake_thread.join().unwrap();
         assert_eq!(got, 0xf4);
         assert!(!wake_handle.signal_pv_irq(0, 0xf4).unwrap());
+        // Stopped post-`Halt` access remains available for TX drain until `Drop`.
+        assert_eq!(
+            scratch_handle
+                .with_user_scratch(probe_off + 4, 4, |mem, off| Ok(mem.read::<u32>(off)?))
+                .unwrap(),
+            Some(0xfeed_00f4)
+        );
+        drop(sbox2);
+        assert_eq!(scratch_handle.gpa_bounds(), None);
+        assert!(
+            scratch_handle
+                .with_user_scratch(probe_off, 4, |_, _| Ok(()))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1927,24 +1983,29 @@ mod tests {
 
                 assert_eq!(rsp.send_cmd(&format!("z0,{sym_dispatch:x},4")), "OK");
 
-                // 2b. Plant hardware breakpoint on `_hyperlight_ap_resume` and continue (`vCont;c`):
-                // on 2-vCPU `step` wakes AP 1 (`tid == 2`); on 4-vCPU any AP (`2..=4`) may hit first.
+                // 2b. Plant hardware breakpoint on `_hyperlight_ap_resume` and continue (`vCont;c`)
+                // until AP 1 (`tid == 2`, woken by `step`'s IPI) hits `sym_ap_resume`, stepping
+                // any peer AP (`3..=4`) that had a leftover boot wake past `sym_ap_resume`.
                 assert_eq!(rsp.send_cmd(&format!("Z1,{sym_ap_resume:x},4")), "OK");
-                let hw_stop = rsp.send_cmd("vCont;c");
-                assert!(
-                    hw_stop.contains("T05") && hw_stop.contains("hwbreak:"),
-                    "expected HW BP hit on an AP, got {hw_stop}"
-                );
-                let ap_tid = {
-                    let after = hw_stop.split("thread:").nth(1).unwrap();
-                    let hex_tid = after.split(';').next().unwrap();
-                    u32::from_str_radix(hex_tid, 16).unwrap()
+                let ap_tid = loop {
+                    let hw_stop = rsp.send_cmd("vCont;c");
+                    assert!(
+                        hw_stop.contains("T05") && hw_stop.contains("hwbreak:"),
+                        "expected HW BP hit on an AP, got {hw_stop}"
+                    );
+                    let tid = {
+                        let after = hw_stop.split("thread:").nth(1).unwrap();
+                        let hex_tid = after.split(';').next().unwrap();
+                        u32::from_str_radix(hex_tid, 16).unwrap()
+                    };
+                    assert!((2..=count as u32).contains(&tid));
+                    if tid == 2 {
+                        break tid;
+                    }
+                    assert_eq!(rsp.send_cmd(&format!("z1,{sym_ap_resume:x},4")), "OK");
+                    let _ = rsp.send_cmd(&format!("vCont;s:{tid:x}"));
+                    assert_eq!(rsp.send_cmd(&format!("Z1,{sym_ap_resume:x},4")), "OK");
                 };
-                if count == 2 {
-                    assert_eq!(ap_tid, 2);
-                } else {
-                    assert!((2..=count as u32).contains(&ap_tid));
-                }
                 let (_ap_x0, _ap_sp, ap_pc0) = rsp.read_aarch64_x0_sp_pc(ap_tid);
                 assert_eq!(ap_pc0, sym_ap_resume);
                 let (_bsp_x0, _bsp_sp, bsp_pc_before_step) = rsp.read_aarch64_x0_sp_pc(1);

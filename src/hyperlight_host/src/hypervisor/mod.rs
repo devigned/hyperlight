@@ -31,6 +31,7 @@ pub(crate) mod epoch;
 
 #[cfg(not(any(test, smp_backend)))]
 pub(crate) mod epoch {
+    use crate::mem::shared_mem::HostSharedMemory;
     use crate::{Result, new_error};
 
     /// Thread-safe handle for signaling a paravirtualized interrupt vector to a vCPU
@@ -48,6 +49,14 @@ pub(crate) mod epoch {
             Self
         }
 
+        pub(crate) fn user_scratch_gpa_bounds(&self) -> Option<(u64, usize)> {
+            None
+        }
+
+        pub(crate) fn generation(&self) -> u64 {
+            0
+        }
+
         /// Signal paravirtualized interrupt `vector` (`32..=255`) to `vcpu_id` if an
         /// SMP guest execution epoch is currently active.
         ///
@@ -59,6 +68,446 @@ pub(crate) mod epoch {
             }
             Ok(false)
         }
+
+        /// Run `f` against the active SMP epoch's `[0 .. arena_scratch_offset)` user
+        /// scratch window while holding an epoch copy permit.
+        ///
+        /// Returns `Ok(None)` when no SMP backend or epoch is active.
+        pub fn with_user_scratch<R>(
+            &self,
+            offset: usize,
+            len: usize,
+            _f: impl FnOnce(&HostSharedMemory, usize) -> Result<R>,
+        ) -> Result<Option<R>> {
+            offset
+                .checked_add(len)
+                .ok_or_else(|| new_error!("user scratch range {offset:#x}+{len:#x} overflows"))?;
+            Ok(None)
+        }
+    }
+}
+
+struct SingleScratchActive {
+    mem: crate::mem::shared_mem::HostSharedMemory,
+    base_gpa: u64,
+    limit: usize,
+}
+
+struct SingleScratchState {
+    active: Option<SingleScratchActive>,
+    in_flight: usize,
+    in_guest: bool,
+    dropped: bool,
+    generation: u64,
+}
+
+/// Synchronized user-scratch slot for a single-vCPU [`crate::Sandbox`].
+pub(crate) struct SingleScratchSlot {
+    #[cfg(not(loom))]
+    state: parking_lot::Mutex<SingleScratchState>,
+    #[cfg(not(loom))]
+    drained: parking_lot::Condvar,
+    #[cfg(loom)]
+    state: loom::sync::Mutex<SingleScratchState>,
+    #[cfg(loom)]
+    drained: loom::sync::Condvar,
+}
+
+impl std::fmt::Debug for SingleScratchSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleScratchSlot").finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct GuestRunScratchGuard<'a>(&'a SingleScratchSlot);
+
+impl Drop for GuestRunScratchGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(not(loom))]
+        {
+            self.0.state.lock().in_guest = false;
+        }
+        #[cfg(loom)]
+        {
+            self.0.state.lock().unwrap().in_guest = false;
+        }
+    }
+}
+
+struct SingleFlightGuard<'a> {
+    slot: &'a SingleScratchSlot,
+    mem: Option<crate::mem::shared_mem::HostSharedMemory>,
+}
+
+impl Drop for SingleFlightGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.mem.take());
+        #[cfg(not(loom))]
+        {
+            let mut st = self.slot.state.lock();
+            st.in_flight -= 1;
+            if st.in_flight == 0 {
+                self.slot.drained.notify_all();
+            }
+        }
+        #[cfg(loom)]
+        {
+            let mut st = self.slot.state.lock().unwrap();
+            st.in_flight -= 1;
+            if st.in_flight == 0 {
+                self.slot.drained.notify_all();
+            }
+        }
+    }
+}
+
+impl SingleScratchSlot {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        let init = SingleScratchState {
+            active: None,
+            in_flight: 0,
+            in_guest: false,
+            dropped: false,
+            generation: 0,
+        };
+        std::sync::Arc::new(Self {
+            #[cfg(not(loom))]
+            state: parking_lot::Mutex::new(init),
+            #[cfg(not(loom))]
+            drained: parking_lot::Condvar::new(),
+            #[cfg(loom)]
+            state: loom::sync::Mutex::new(init),
+            #[cfg(loom)]
+            drained: loom::sync::Condvar::new(),
+        })
+    }
+
+    pub(crate) fn publish(
+        &self,
+        mem: crate::mem::shared_mem::HostSharedMemory,
+        base_gpa: u64,
+        limit: usize,
+    ) {
+        #[cfg(not(loom))]
+        let mut state = self.state.lock();
+        #[cfg(loom)]
+        let mut state = self.state.lock().unwrap();
+        if !state.dropped {
+            state.active = Some(SingleScratchActive {
+                mem,
+                base_gpa,
+                limit,
+            });
+        }
+    }
+
+    pub(crate) fn revoke(&self, bump_generation: bool) {
+        #[cfg(not(loom))]
+        {
+            let mut state = self.state.lock();
+            state.active = None;
+            if bump_generation {
+                state.generation = state.generation.wrapping_add(1);
+            }
+            while state.in_flight > 0 {
+                self.drained.wait(&mut state);
+            }
+        }
+        #[cfg(loom)]
+        {
+            let mut state = self.state.lock().unwrap();
+            state.active = None;
+            if bump_generation {
+                state.generation = state.generation.wrapping_add(1);
+            }
+            while state.in_flight > 0 {
+                state = self.drained.wait(state).unwrap();
+            }
+        }
+    }
+
+    pub(crate) fn bump_generation(&self) {
+        #[cfg(not(loom))]
+        let mut state = self.state.lock();
+        #[cfg(loom)]
+        let mut state = self.state.lock().unwrap();
+        state.generation = state.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn mark_dropped(&self) {
+        #[cfg(not(loom))]
+        {
+            let mut state = self.state.lock();
+            state.dropped = true;
+            state.active = None;
+            state.in_guest = false;
+            while state.in_flight > 0 {
+                self.drained.wait(&mut state);
+            }
+        }
+        #[cfg(loom)]
+        {
+            let mut state = self.state.lock().unwrap();
+            state.dropped = true;
+            state.active = None;
+            state.in_guest = false;
+            while state.in_flight > 0 {
+                state = self.drained.wait(state).unwrap();
+            }
+        }
+    }
+
+    pub(crate) fn enter_guest_run(&self) -> GuestRunScratchGuard<'_> {
+        #[cfg(not(loom))]
+        {
+            let mut state = self.state.lock();
+            state.in_guest = true;
+            while state.in_flight > 0 {
+                self.drained.wait(&mut state);
+            }
+        }
+        #[cfg(loom)]
+        {
+            let mut state = self.state.lock().unwrap();
+            state.in_guest = true;
+            while state.in_flight > 0 {
+                state = self.drained.wait(state).unwrap();
+            }
+        }
+        GuestRunScratchGuard(self)
+    }
+
+    fn gpa_bounds(&self) -> Option<(u64, usize)> {
+        #[cfg(not(loom))]
+        let state = self.state.lock();
+        #[cfg(loom)]
+        let state = self.state.lock().unwrap();
+        if state.dropped {
+            return None;
+        }
+        state.active.as_ref().map(|a| (a.base_gpa, a.limit))
+    }
+
+    fn generation(&self) -> u64 {
+        #[cfg(not(loom))]
+        let state = self.state.lock();
+        #[cfg(loom)]
+        let state = self.state.lock().unwrap();
+        state.generation
+    }
+
+    fn with_user_scratch<R>(
+        &self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(&crate::mem::shared_mem::HostSharedMemory, usize) -> crate::Result<R>,
+    ) -> crate::Result<Option<R>> {
+        let end = offset.checked_add(len).ok_or_else(|| {
+            crate::new_error!("user scratch range {offset:#x}+{len:#x} overflows")
+        })?;
+        let guard = {
+            #[cfg(not(loom))]
+            let mut state = self.state.lock();
+            #[cfg(loom)]
+            let mut state = self.state.lock().unwrap();
+            if state.dropped || state.in_guest {
+                return Ok(None);
+            }
+            let Some(active) = &state.active else {
+                return Ok(None);
+            };
+            if end > active.limit {
+                return Err(crate::new_error!(
+                    "user scratch access {offset:#x}+{len:#x} exceeds user scratch limit {:#x}",
+                    active.limit
+                ));
+            }
+            let cloned = active.mem.clone();
+            state.in_flight += 1;
+            SingleFlightGuard {
+                slot: self,
+                mem: Some(cloned),
+            }
+        };
+        let mem = guard
+            .mem
+            .as_ref()
+            .ok_or_else(|| crate::new_error!("missing single-vCPU scratch window"))?;
+        f(mem, offset).map(Some)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum UserScratchBackend {
+    Single(std::sync::Arc<SingleScratchSlot>),
+    #[cfg_attr(not(smp_backend), allow(dead_code))]
+    Smp(epoch::SmpWakeHandle),
+}
+
+/// Thread-safe handle for bounded host access to a [`crate::Sandbox`]'s
+/// `[0 .. arena_scratch_offset)` user scratch region.
+#[derive(Clone, Debug)]
+pub struct UserScratchHandle {
+    backend: UserScratchBackend,
+}
+
+const _: () = {
+    fn assert_bounds<T: Clone + Send + Sync + 'static + std::fmt::Debug>() {}
+    let _ = assert_bounds::<UserScratchHandle>;
+};
+
+impl UserScratchHandle {
+    pub(crate) fn from_single(slot: std::sync::Arc<SingleScratchSlot>) -> Self {
+        Self {
+            backend: UserScratchBackend::Single(slot),
+        }
+    }
+
+    #[cfg(smp_backend)]
+    pub(crate) fn from_smp(wake: epoch::SmpWakeHandle) -> Self {
+        Self {
+            backend: UserScratchBackend::Smp(wake),
+        }
+    }
+
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn from_slot_for_test(wake: epoch::SmpWakeHandle) -> Self {
+        Self {
+            backend: UserScratchBackend::Smp(wake),
+        }
+    }
+
+    /// Return `(scratch_base_gpa, arena_scratch_offset)` while the owning sandbox
+    /// is live and ready, or `None` when revoked, paused, or dropped.
+    pub fn gpa_bounds(&self) -> Option<(u64, usize)> {
+        match &self.backend {
+            UserScratchBackend::Single(slot) => slot.gpa_bounds(),
+            UserScratchBackend::Smp(wake) => wake.user_scratch_gpa_bounds(),
+        }
+    }
+
+    /// Return the sandbox reset/recreate/move generation counter.
+    pub fn generation(&self) -> u64 {
+        match &self.backend {
+            UserScratchBackend::Single(slot) => slot.generation(),
+            UserScratchBackend::Smp(wake) => wake.generation(),
+        }
+    }
+
+    /// Run `f` against the `[0 .. arena_scratch_offset)` user scratch region.
+    ///
+    /// * On single-vCPU sandboxes, succeeds when the sandbox is ready and not
+    ///   executing guest instructions (including inside synchronous/concurrent
+    ///   host functions and between guest calls), returning `Ok(None)` while the
+    ///   vCPU is in guest mode or when poisoned, restoring, or dropped.
+    /// * On multi-vCPU sandboxes, delegates to [`epoch::SmpWakeHandle::with_user_scratch`]
+    ///   under an active epoch copy permit, returning `Ok(None)` when idle,
+    ///   finishing/settling, paused, cancelled, or dropped.
+    pub fn with_user_scratch<R>(
+        &self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(&crate::mem::shared_mem::HostSharedMemory, usize) -> crate::Result<R>,
+    ) -> crate::Result<Option<R>> {
+        match &self.backend {
+            UserScratchBackend::Single(slot) => slot.with_user_scratch(offset, len, f),
+            UserScratchBackend::Smp(wake) => wake.with_user_scratch(offset, len, f),
+        }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod user_scratch_tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::{SingleScratchSlot, UserScratchHandle};
+    use crate::mem::shared_mem::ExclusiveSharedMemory;
+
+    #[test]
+    fn single_scratch_slot_gates_guest_runs_rebinding_and_drop() {
+        let page = page_size::get();
+        let mem1 = ExclusiveSharedMemory::new(2 * page).unwrap().build().0;
+        let slot = SingleScratchSlot::new();
+        let handle = UserScratchHandle::from_single(slot.clone());
+
+        assert_eq!(handle.gpa_bounds(), None);
+        assert!(
+            handle
+                .with_user_scratch(0, 4, |_, _| Ok(()))
+                .unwrap()
+                .is_none()
+        );
+
+        slot.publish(mem1.bounded(0..page).unwrap(), 0x2000_0000, page);
+        assert_eq!(handle.gpa_bounds(), Some((0x2000_0000, page)));
+        assert_eq!(handle.generation(), 0);
+
+        assert_eq!(
+            handle
+                .with_user_scratch(0, 8, |m, off| {
+                    m.store_atomic::<AtomicU32>(off, 0x1122_3344, Ordering::Release)?;
+                    assert!(m.read::<u8>(page).is_err());
+                    Ok(m.load_atomic::<AtomicU32>(off, Ordering::Acquire)?)
+                })
+                .unwrap(),
+            Some(0x1122_3344)
+        );
+        assert!(
+            handle
+                .with_user_scratch(page - 2, 4, |_, _| Ok(()))
+                .is_err()
+        );
+
+        // Entering guest mode blocks external scratch reads/writes until `run_vcpu` exits.
+        {
+            let _guest = slot.enter_guest_run();
+            assert!(
+                handle
+                    .with_user_scratch(0, 4, |_, _| Ok(()))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            handle
+                .with_user_scratch(0, 4, |m, off| Ok(m.read::<u32>(off)?))
+                .unwrap(),
+            Some(0x1122_3344)
+        );
+
+        // Simulated `Snapshot::restore` with a replaced larger scratch mapping:
+        // revokes `mem1` first, bumps generation, then rebinds cleanly to `mem2`.
+        slot.revoke(true);
+        assert_eq!(handle.generation(), 1);
+        assert_eq!(handle.gpa_bounds(), None);
+        assert!(
+            handle
+                .with_user_scratch(0, 4, |_, _| Ok(()))
+                .unwrap()
+                .is_none()
+        );
+
+        let mem2 = ExclusiveSharedMemory::new(4 * page).unwrap().build().0;
+        mem2.write::<u32>(0, 0x5566_7788).unwrap();
+        slot.publish(mem2.bounded(0..2 * page).unwrap(), 0x1000_0000, 2 * page);
+        assert_eq!(handle.gpa_bounds(), Some((0x1000_0000, 2 * page)));
+        assert_eq!(
+            handle
+                .with_user_scratch(0, 4, |m, off| Ok(m.read::<u32>(off)?))
+                .unwrap(),
+            Some(0x5566_7788)
+        );
+        assert_eq!(mem1.read::<u32>(0).unwrap(), 0x1122_3344);
+
+        // `Drop` permanently revokes the handle and releases its `HostSharedMemory`.
+        slot.mark_dropped();
+        assert_eq!(handle.gpa_bounds(), None);
+        assert!(
+            handle
+                .with_user_scratch(0, 4, |_, _| Ok(()))
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
