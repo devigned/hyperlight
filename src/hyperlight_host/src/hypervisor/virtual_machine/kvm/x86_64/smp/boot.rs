@@ -17,7 +17,8 @@ use super::image::{Image, Initrd, Privatization, SealedKvmSmpInitrd};
 use super::{Cpu, Partition};
 use crate::hypervisor::InterruptHandle;
 use crate::hypervisor::epoch::{
-    ApPool, ApPoolHandle, ApRunOutcome, EpochKicker, ParkExit, SmpInterrupt, Worker,
+    ApPool, ApPoolHandle, ApRunOutcome, EpochKicker, ParkExit, SmpEpochWaker, SmpInterrupt,
+    SmpWakeHandle, SmpWakeSlot, Worker,
 };
 #[cfg(gdb)]
 use crate::hypervisor::gdb::VcpuStopReason;
@@ -242,6 +243,7 @@ struct VcpuSlot {
     fd: VcpuFd,
     scratch: HostSharedMemory,
     queue: G2hConsumer,
+    g2h_bufs: crate::sandbox::outb::G2hBuffers,
     ap: Option<Ap>,
     stats: super::VcpuExitStats,
     #[cfg(all(gdb, not(loom)))]
@@ -281,6 +283,7 @@ struct KvmDebugMem {
 struct EpochContext {
     image: std::sync::Arc<Image>,
     epoch: std::sync::Arc<super::Epoch>,
+    wake_slot: std::sync::Arc<SmpWakeSlot>,
     kicks: std::sync::Arc<super::Kicks>,
     vm: std::sync::Arc<kvm_ioctls::VmFd>,
     ipi_pacers: std::sync::Arc<[parking_lot::Mutex<super::IpiPacer>]>,
@@ -294,6 +297,34 @@ struct EpochContext {
     deadline: Instant,
     #[cfg(all(gdb, not(loom)))]
     debug: Option<(std::sync::Arc<SmpDebugSession>, KvmDebugMem)>,
+}
+
+impl SmpEpochWaker for EpochContext {
+    fn epoch(&self) -> &std::sync::Arc<super::Epoch> {
+        &self.epoch
+    }
+
+    fn is_vcpu_online(&self, vcpu_id: usize) -> bool {
+        let count = self.image.layout.get_transport_arena().num_vcpus();
+        vcpu_id < count && (self.online.load(Ordering::Acquire) & (1 << vcpu_id)) != 0
+    }
+
+    fn deliver_external_pv_irq(&self, vcpu_id: usize, vector: u8) -> Result<()> {
+        let count = self.image.layout.get_transport_arena().num_vcpus();
+        let mut stats = super::VcpuExitStats::default();
+        if let Some((target_id, ap_worker)) = Partition::send_ipi(
+            &self.vm,
+            &self.epoch,
+            count,
+            (u32::from(vector) << 16) | vcpu_id as u32,
+            &mut stats,
+            #[cfg(test)]
+            &self.msi_count,
+        )? {
+            self.pool.activate_dormant(target_id, ap_worker);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(gdb, not(loom)))]
@@ -508,7 +539,7 @@ fn run_ap_worker(
             &ctx.vm,
             &ctx.kicks,
         );
-        let worker_with_queue = worker.with_lease(&mut slot.queue);
+        let worker_with_queue = worker.with_lease((&mut slot.queue, &mut slot.g2h_bufs));
         ctx.run_ap(
             &mut cpu,
             worker_with_queue,
@@ -539,7 +570,13 @@ impl EpochContext {
         &self,
         cpu: &mut Cpu<'_>,
         start_blocks: Option<&HostSharedMemory>,
-        worker: &mut Worker<'w, &'q mut G2hConsumer>,
+        worker: &mut Worker<
+            'w,
+            (
+                &'q mut G2hConsumer,
+                &'q mut crate::sandbox::outb::G2hBuffers,
+            ),
+        >,
         stats: &mut super::VcpuExitStats,
         owed_out: &mut Option<super::OwedOut>,
         installed_without_entry: &mut bool,
@@ -681,7 +718,7 @@ impl EpochContext {
                     Err(mem_err) => Err((mem_err.into(), false)),
                 }
             },
-            |exit, queue| {
+            |exit, (queue, g2h_bufs)| {
                 let (port, value, next_owed) = match exit {
                     Ok(StepExit::Io(p, v, o)) => {
                         stats.vm_exits += 1;
@@ -731,17 +768,13 @@ impl EpochContext {
                 *owed_out = Some(next_owed);
                 if port == OutBAction::VirtqNotify as u16 && value == 0 {
                     stats.virtq_notify_exits += 1;
-                    let mut mux = hyperlight_common::stream::Mux::new(
-                        hyperlight_common::stream::Side::Host,
-                        hyperlight_common::stream::DEFAULT_WINDOW,
-                    );
-                    let mut encode_buffer = Vec::new();
                     crate::sandbox::outb::handle_g2h(
                         queue,
                         layout.get_g2h_queue_dims(),
                         &self.registry,
-                        &mut mux,
-                        &mut encode_buffer,
+                        &mut g2h_bufs.mux,
+                        &mut g2h_bufs.encode,
+                        &mut g2h_bufs.rx_scratch,
                         false,
                         || {
                             access().map_err(|e| match e {
@@ -857,7 +890,13 @@ impl EpochContext {
     fn run_ap<'w, 'q>(
         &self,
         cpu: &mut Cpu<'_>,
-        mut worker: Worker<'w, &'q mut G2hConsumer>,
+        mut worker: Worker<
+            'w,
+            (
+                &'q mut G2hConsumer,
+                &'q mut crate::sandbox::outb::G2hBuffers,
+            ),
+        >,
         ap: &mut Ap,
         stats: &mut super::VcpuExitStats,
         #[cfg(all(gdb, not(loom)))] debug_armed: &mut KvmDebugArmed,
@@ -1108,7 +1147,10 @@ impl EpochContext {
         if !self.epoch.is_finishing_or_settled() {
             return Err(crate::HyperlightError::ExecutionCanceledByHost());
         }
-        let mut settled = match worker.settle_effects(|| self.kicks.fence_non_kill()) {
+        let mut settled = match worker.settle_effects(|| {
+            self.wake_slot.clear();
+            self.kicks.fence_non_kill();
+        }) {
             Ok(s) => s,
             Err(_) if !self.epoch.is_finishing_or_settled() => {
                 return Err(crate::HyperlightError::ExecutionCanceledByHost());
@@ -1183,6 +1225,7 @@ impl Image {
                     fd: partition.create_vcpu(i as u8)?,
                     scratch: ipi_ctl,
                     queue,
+                    g2h_bufs: crate::sandbox::outb::G2hBuffers::default(),
                     ap: None,
                     stats: super::VcpuExitStats::default(),
                     #[cfg(all(gdb, not(loom)))]
@@ -1454,6 +1497,7 @@ impl Machine {
         let ctx = std::sync::Arc::new(EpochContext {
             image: image.clone(),
             epoch: epoch.clone(),
+            wake_slot: interrupt.wake_slot().clone(),
             kicks: partition.kicks.clone(),
             vm: partition.vm.clone(),
             ipi_pacers: partition.ipi_pacers.clone(),
@@ -1631,6 +1675,10 @@ impl Machine {
             if arm_watchdog {
                 guard.watchdog_arm = Some(self.watchdog.arm(deadline, &epoch, &partition.kicks)?);
             }
+            let dyn_waker: std::sync::Arc<dyn SmpEpochWaker> = ctx.clone();
+            let _wake_guard = interrupt
+                .wake_slot()
+                .activate(std::sync::Arc::downgrade(&dyn_waker));
 
             let bsp_slot = guard
                 .bsp
@@ -1698,7 +1746,7 @@ impl Machine {
                 }
             }
 
-            let mut worker = epoch.admit(0, &mut bsp_slot.queue)?;
+            let mut worker = epoch.admit(0, (&mut bsp_slot.queue, &mut bsp_slot.g2h_bufs))?;
             #[cfg(all(gdb, not(loom)))]
             let _bsp_dbg_loop = DebugLoopGuard::enter(debug_session.map(|d| d.as_ref()), 0);
             let bsp_abort = epoch.arm_abort_guard();
@@ -1749,7 +1797,10 @@ impl Machine {
                         if let Some((dbg, _)) = ctx.debug.as_ref() {
                             dbg.release_all_for_epoch_end();
                         }
-                        let mut settled = worker.settle_effects(|| ctx.kicks.fence_non_kill())?;
+                        let mut settled = worker.settle_effects(|| {
+                            ctx.wake_slot.clear();
+                            ctx.kicks.fence_non_kill();
+                        })?;
                         let regs = settled.complete_once(|_| {
                             bsp_cpu.complete_scalar_out(image, owed, startup, &mut bsp_slot.stats)
                         })?;
@@ -2103,6 +2154,10 @@ impl SmpSandbox {
 
     pub(crate) fn interrupt_handle(&self) -> std::sync::Arc<dyn InterruptHandle> {
         self.interrupt.clone()
+    }
+
+    pub(crate) fn wake_handle(&self) -> SmpWakeHandle {
+        self.interrupt.wake_handle()
     }
 
     pub(crate) fn exit_stats(&self) -> KvmSmpExitStats {
@@ -3292,6 +3347,7 @@ impl SmpSandbox {
                 fd,
                 scratch: ipi_ctl,
                 queue,
+                g2h_bufs: crate::sandbox::outb::G2hBuffers::default(),
                 ap,
                 stats: super::VcpuExitStats::default(),
                 #[cfg(all(gdb, not(loom)))]

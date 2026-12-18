@@ -19,7 +19,9 @@ mod mem;
 #[allow(deprecated)]
 pub(crate) mod tests;
 
-pub(crate) use codec::{RecvMessage, recv_one_way, try_write_response};
+pub(crate) use codec::{
+    MAX_RETAINED_G2H_SCRATCH, RecvMessage, recv_one_way, recv_one_way_with, try_write_response,
+};
 use hyperlight_common::layout::{QueueDims, scratch_base_gpa, scratch_base_gva};
 use hyperlight_common::transport::MailboxValue;
 use hyperlight_common::virtq::{

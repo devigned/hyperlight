@@ -20,7 +20,7 @@ use super::{HvfKicks, Partition, TargetGuard, VcpuExitStats};
 use crate::hypervisor::InterruptHandle;
 use crate::hypervisor::epoch::{
     ApPool, ApPoolHandle, ApRunOutcome, DeadlineWatchdog, Epoch, EpochKicker, IpiPacer, IpiPrep,
-    ParkExit, SmpInterrupt, WatchdogArmGuard, Worker,
+    ParkExit, SmpEpochWaker, SmpInterrupt, SmpWakeHandle, SmpWakeSlot, WatchdogArmGuard, Worker,
 };
 #[cfg(gdb)]
 use crate::hypervisor::gdb::VcpuStopReason;
@@ -78,6 +78,7 @@ struct CachedVcpuState {
 struct VcpuSlot {
     ipi_controls: Box<[HostSharedMemory]>,
     queue: G2hConsumer,
+    g2h_bufs: crate::sandbox::outb::G2hBuffers,
     ap: Option<ApState>,
     stats: VcpuExitStats,
     #[cfg(any(crashdump, gdb))]
@@ -104,7 +105,9 @@ struct EpochContext {
     image: Arc<Image>,
     space: Arc<MemorySpace>,
     epoch: Arc<Epoch>,
+    wake_slot: Arc<SmpWakeSlot>,
     kicks: Arc<HvfKicks>,
+    ipi_controls: Box<[parking_lot::Mutex<HostSharedMemory>]>,
     ipi_pacers: Arc<[parking_lot::Mutex<IpiPacer>]>,
     pool: ApWorkerPoolHandle,
     registry: Arc<FunctionRegistry>,
@@ -116,6 +119,70 @@ struct EpochContext {
     #[cfg(test)]
     #[cfg_attr(loom, allow(dead_code))]
     wait_for_park: bool,
+}
+
+impl SmpEpochWaker for EpochContext {
+    fn epoch(&self) -> &Arc<Epoch> {
+        &self.epoch
+    }
+
+    fn is_vcpu_online(&self, vcpu_id: usize) -> bool {
+        let count = self.image.layout.get_transport_arena().num_vcpus();
+        vcpu_id < count && (self.online.load(Ordering::Acquire) & (1 << vcpu_id)) != 0
+    }
+
+    fn deliver_external_pv_irq(&self, vcpu_id: usize, vector: u8) -> Result<()> {
+        if vector == VcpuIpiControl::WAKE_VECTOR
+            && let Some(activated) = self.epoch.try_wake_parked_only(vcpu_id)?
+        {
+            if let Some(worker) = activated {
+                self.pool.activate_dormant(vcpu_id, worker);
+            }
+            return Ok(());
+        }
+        let (word_off, bit_mask) = VcpuIpiControl::pv_irq_slot(vector)
+            .ok_or_else(|| new_error!("invalid HVF PV IRQ vector {vector}"))?;
+        let dest_off = ipi_ctl_scratch_offset(&self.image.layout, vcpu_id)?;
+        match self.epoch.prepare_ipi(vcpu_id, vector)? {
+            IpiPrep::Coalesced(activated) => {
+                self.ipi_controls[vcpu_id]
+                    .lock()
+                    .fetch_or_atomic::<AtomicU64>(
+                        dest_off + word_off,
+                        bit_mask,
+                        Ordering::SeqCst,
+                    )?;
+                if let Some(worker) = activated {
+                    self.pool.activate_dormant(vcpu_id, worker);
+                }
+            }
+            IpiPrep::Send { pre_gen } => {
+                self.ipi_controls[vcpu_id]
+                    .lock()
+                    .fetch_or_atomic::<AtomicU64>(
+                        dest_off + word_off,
+                        bit_mask,
+                        Ordering::SeqCst,
+                    )?;
+                if let Some(worker) = self
+                    .epoch
+                    .wake_or_activate(vcpu_id, Some((vector, pre_gen)))?
+                {
+                    self.pool.activate_dormant(vcpu_id, worker);
+                } else {
+                    self.kicks.kick_one(vcpu_id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl EpochContext {
+    fn fence_all_non_kill(&self) {
+        self.wake_slot.clear();
+        self.kicks.fence_non_kill();
+    }
 }
 
 #[cfg(all(gdb, not(loom)))]
@@ -364,7 +431,7 @@ fn bsp_owner_loop(shared: Arc<BspOwnerShared>, mut cpu: HvfCpu) {
                 cpu.set_vcpu_regs(&regs)
                     .map_err(|e| new_error!("set BSP regs: {e}"))?;
             }
-            let worker_with_queue = worker.with_lease(&mut slot.queue);
+            let worker_with_queue = worker.with_lease((&mut slot.queue, &mut slot.g2h_bufs));
             ctx.run_bsp(
                 &mut cpu,
                 &slot.ipi_controls,
@@ -388,7 +455,7 @@ fn bsp_owner_loop(shared: Arc<BspOwnerShared>, mut cpu: HvfCpu) {
                 cpu.set_vcpu_regs(&regs)
                     .map_err(|e| new_error!("set BSP regs: {e}"))?;
             }
-            let worker_with_queue = worker.with_lease(&mut slot.queue);
+            let worker_with_queue = worker.with_lease((&mut slot.queue, &mut slot.g2h_bufs));
             ctx.run_bsp(
                 &mut cpu,
                 &slot.ipi_controls,
@@ -508,7 +575,7 @@ fn run_ap_worker(
         } else {
             None
         };
-        let worker_with_queue = worker.with_lease(&mut slot.queue);
+        let worker_with_queue = worker.with_lease((&mut slot.queue, &mut slot.g2h_bufs));
         ctx.run_ap(
             ap_id,
             &mut local.cpu,
@@ -683,7 +750,7 @@ impl EpochContext {
         cpu: &mut HvfCpu,
         ipi_controls: &[HostSharedMemory],
         start_blocks: Option<&HostSharedMemory>,
-        worker: &mut Worker<'_, &mut G2hConsumer>,
+        worker: &mut Worker<'_, (&mut G2hConsumer, &mut crate::sandbox::outb::G2hBuffers)>,
         stats: &mut VcpuExitStats,
     ) -> Result<Action> {
         let layout = &self.image.layout;
@@ -755,7 +822,7 @@ impl EpochContext {
                     Ok((exit, halt_regs))
                 })?
             },
-            |run_res, queue| -> Result<Action> {
+            |run_res, (queue, g2h_bufs)| -> Result<Action> {
                 let (exit, halt_regs) = run_res?;
                 stats.vm_exits += 1;
                 match exit {
@@ -787,17 +854,13 @@ impl EpochContext {
                         let value = port_value(port, &bytes)?;
                         if port == OutBAction::VirtqNotify as u16 && value == 0 {
                             stats.virtq_notify_exits += 1;
-                            let mut mux = hyperlight_common::stream::Mux::new(
-                                hyperlight_common::stream::Side::Host,
-                                hyperlight_common::stream::DEFAULT_WINDOW,
-                            );
-                            let mut encode_buffer = Vec::new();
                             crate::sandbox::outb::handle_g2h(
                                 queue,
                                 layout.get_g2h_queue_dims(),
                                 &self.registry,
-                                &mut mux,
-                                &mut encode_buffer,
+                                &mut g2h_bufs.mux,
+                                &mut g2h_bufs.encode,
+                                &mut g2h_bufs.rx_scratch,
                                 false,
                                 || {
                                     self.epoch.enter_window_copy().map_err(|e| match e {
@@ -1001,7 +1064,7 @@ impl EpochContext {
         cpu: &mut HvfCpu,
         ipi_controls: &[HostSharedMemory],
         start_blocks: Option<&HostSharedMemory>,
-        mut worker: Worker<'_, &mut G2hConsumer>,
+        mut worker: Worker<'_, (&mut G2hConsumer, &mut crate::sandbox::outb::G2hBuffers)>,
         stats: &mut VcpuExitStats,
     ) -> Result<CommonRegisters> {
         let abort_guard = self.epoch.arm_abort_guard();
@@ -1035,7 +1098,7 @@ impl EpochContext {
                     if let Some((dbg, _)) = self.debug.as_ref() {
                         dbg.release_all_for_epoch_end();
                     }
-                    let settled = worker.settle_effects(|| self.kicks.fence_non_kill())?;
+                    let settled = worker.settle_effects(|| self.fence_all_non_kill())?;
                     let _ = settled.mark_stopped()?;
                     abort_guard.disarm();
                     return Ok(regs);
@@ -1139,7 +1202,7 @@ impl EpochContext {
         id: u8,
         cpu: &mut HvfCpu,
         ipi_controls: &[HostSharedMemory],
-        mut worker: Worker<'_, &mut G2hConsumer>,
+        mut worker: Worker<'_, (&mut G2hConsumer, &mut crate::sandbox::outb::G2hBuffers)>,
         start: &ApStart,
         initial_park: Option<Option<Instant>>,
         stats: &mut VcpuExitStats,
@@ -1158,7 +1221,7 @@ impl EpochContext {
             match worker.wait_parked(park_deadline)? {
                 ParkExit::Closed => {
                     let _ = worker
-                        .settle_and_stop_or_cancel(abort_guard, || self.kicks.fence_non_kill())?;
+                        .settle_and_stop_or_cancel(abort_guard, || self.fence_all_non_kill())?;
                     return Ok(ApContinuation::Parked {
                         deadline: park_deadline,
                     });
@@ -1166,9 +1229,8 @@ impl EpochContext {
                 exit @ (ParkExit::Woken | ParkExit::Deadline) => {
                     install_ap_warm_resume_regs(cpu, id, start)?;
                     if self.epoch.is_closed() {
-                        let _ = worker.settle_and_stop_or_cancel(abort_guard, || {
-                            self.kicks.fence_non_kill()
-                        })?;
+                        let _ = worker
+                            .settle_and_stop_or_cancel(abort_guard, || self.fence_all_non_kill())?;
                         return Ok(ApContinuation::RunningOrInterrupted);
                     }
                     if exit == ParkExit::Woken {
@@ -1183,7 +1245,7 @@ impl EpochContext {
                     {
                         if matches!(err, crate::HyperlightError::ExecutionCanceledByHost()) {
                             let _ = worker.settle_and_stop_or_cancel(abort_guard, || {
-                                self.kicks.fence_non_kill()
+                                self.fence_all_non_kill()
                             })?;
                             return Ok(ApContinuation::RunningOrInterrupted);
                         }
@@ -1214,7 +1276,7 @@ impl EpochContext {
                     match worker.wait_parked(park_deadline)? {
                         ParkExit::Closed => {
                             let _ = worker.settle_and_stop_or_cancel(abort_guard, || {
-                                self.kicks.fence_non_kill()
+                                self.fence_all_non_kill()
                             })?;
                             return Ok(ApContinuation::Parked {
                                 deadline: park_deadline,
@@ -1224,7 +1286,7 @@ impl EpochContext {
                             install_ap_warm_resume_regs(cpu, id, start)?;
                             if self.epoch.is_closed() {
                                 let _ = worker.settle_and_stop_or_cancel(abort_guard, || {
-                                    self.kicks.fence_non_kill()
+                                    self.fence_all_non_kill()
                                 })?;
                                 return Ok(ApContinuation::RunningOrInterrupted);
                             }
@@ -1247,7 +1309,7 @@ impl EpochContext {
                                 {
                                     let _ = worker
                                         .settle_and_stop_or_cancel(abort_guard, || {
-                                            self.kicks.fence_non_kill()
+                                            self.fence_all_non_kill()
                                         })?;
                                     return Ok(ApContinuation::RunningOrInterrupted);
                                 }
@@ -1261,7 +1323,7 @@ impl EpochContext {
                 }
                 Err(crate::HyperlightError::ExecutionCanceledByHost()) => {
                     let _ = worker
-                        .settle_and_stop_or_cancel(abort_guard, || self.kicks.fence_non_kill())?;
+                        .settle_and_stop_or_cancel(abort_guard, || self.fence_all_non_kill())?;
                     return Ok(ApContinuation::RunningOrInterrupted);
                 }
                 Err(err) => {
@@ -1339,6 +1401,7 @@ impl Image {
             .map(|queue| VcpuSlot {
                 ipi_controls: ipi_shared.clone(),
                 queue,
+                g2h_bufs: crate::sandbox::outb::G2hBuffers::default(),
                 ap: None,
                 stats: VcpuExitStats::default(),
                 #[cfg(any(crashdump, gdb))]
@@ -1572,11 +1635,20 @@ impl Machine {
         let gdb_active = debug_ctx.as_ref().is_some_and(|(d, _)| d.is_enabled());
 
         let start_blocks_for_bsp = startup.then(|| self.start_blocks.clone());
+        let ctx_ipi_controls: Box<[parking_lot::Mutex<HostSharedMemory>]> = self.cpus[0]
+            .ipi_controls
+            .iter()
+            .cloned()
+            .map(parking_lot::Mutex::new)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let ctx = Arc::new(EpochContext {
             image: image.clone(),
             space: partition.space.clone(),
             epoch: epoch.clone(),
+            wake_slot: active_op.0.wake_slot().clone(),
             kicks: partition.kicks.clone(),
+            ipi_controls: ctx_ipi_controls,
             ipi_pacers: partition.ipi_pacers.clone(),
             pool: self.ap_pool.handle(),
             registry: registry.clone(),
@@ -1741,6 +1813,8 @@ impl Machine {
                 guard.watchdog_arm =
                     Some(watchdog.arm(deadline, &epoch, Arc::downgrade(&kicks_dyn))?);
             }
+            let dyn_waker: Arc<dyn SmpEpochWaker> = ctx.clone();
+            let _wake_guard = active_op.0.wake_slot().activate(Arc::downgrade(&dyn_waker));
 
             let bsp_in = guard
                 .bsp
@@ -1922,6 +1996,10 @@ impl SmpSandbox {
 
     pub(crate) fn interrupt_handle(&self) -> Arc<dyn InterruptHandle> {
         self.interrupt.clone()
+    }
+
+    pub(crate) fn wake_handle(&self) -> SmpWakeHandle {
+        self.interrupt.wake_handle()
     }
 
     pub(crate) fn ready(&self) -> bool {

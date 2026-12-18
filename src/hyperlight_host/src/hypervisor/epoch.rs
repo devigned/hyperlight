@@ -779,6 +779,32 @@ impl Epoch {
         })
     }
 
+    /// Admit an external host-thread wakeup (`SmpWakeHandle::signal_pv_irq`) strictly
+    /// while this epoch is in `Active` (`!state.closed`). Returns `Ok(None)` cleanly
+    /// once `finish_runs`, `AllEffectsSettled`, cancellation, kill, or tombstoning starts.
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
+    pub(crate) fn enter_external_wake(&self, vcpu_id: usize) -> Result<Option<CopyPermit<'_>>> {
+        let mut state = self.state.lock();
+        if vcpu_id >= usize::from(state.count) {
+            return Err(new_error!("invalid SMP vCPU id {vcpu_id}"));
+        }
+        if state.closed
+            || state.finishing
+            || state.all_settled
+            || state.killed
+            || state.aborted
+            || state.tombstoned
+        {
+            return Ok(None);
+        }
+        state.copies += 1;
+        Ok(Some(CopyPermit {
+            epoch: self,
+            #[cfg(test)]
+            paused_runs: false,
+        }))
+    }
+
     /// Stop new entries before kicking peers. Each caller operates only on its
     /// own queue. No coordinator lock is held while copying queue bytes.
     #[cfg(test)]
@@ -1885,6 +1911,108 @@ impl std::fmt::Debug for InterruptSlot {
     }
 }
 
+/// Backend-specific active-epoch adapter for [`SmpWakeHandle`].
+#[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
+pub(crate) trait SmpEpochWaker: Send + Sync {
+    fn epoch(&self) -> &std::sync::Arc<Epoch>;
+    fn is_vcpu_online(&self, vcpu_id: usize) -> bool;
+    fn deliver_external_pv_irq(&self, vcpu_id: usize, vector: u8) -> Result<()>;
+}
+
+/// Shared active-epoch wake registration slot owned by [`SmpInterrupt`].
+#[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
+pub(crate) struct SmpWakeSlot {
+    active: Mutex<Option<std::sync::Weak<dyn SmpEpochWaker>>>,
+}
+
+impl std::fmt::Debug for SmpWakeSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmpWakeSlot").finish_non_exhaustive()
+    }
+}
+
+/// RAII scope that clears [`SmpWakeSlot`] when an SMP epoch exits.
+#[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
+pub(crate) struct SmpWakeGuard<'a> {
+    slot: &'a SmpWakeSlot,
+}
+
+impl Drop for SmpWakeGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.clear();
+    }
+}
+
+#[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
+impl SmpWakeSlot {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            active: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn activate(&self, waker: std::sync::Weak<dyn SmpEpochWaker>) -> SmpWakeGuard<'_> {
+        *self.active.lock() = Some(waker);
+        SmpWakeGuard { slot: self }
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.active.lock() = None;
+    }
+}
+
+/// Thread-safe handle for signaling a paravirtualized interrupt vector to a vCPU
+/// of an active multi-vCPU [`crate::Sandbox`] epoch from another host thread.
+#[derive(Clone, Debug)]
+pub struct SmpWakeHandle {
+    slot: Option<std::sync::Arc<SmpWakeSlot>>,
+}
+
+const _: () = {
+    fn assert_bounds<T: Clone + Send + Sync + 'static + std::fmt::Debug>() {}
+    let _ = assert_bounds::<SmpWakeHandle>;
+};
+
+impl SmpWakeHandle {
+    pub(crate) const fn inactive() -> Self {
+        Self { slot: None }
+    }
+
+    #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
+    pub(crate) fn from_slot(slot: std::sync::Arc<SmpWakeSlot>) -> Self {
+        Self { slot: Some(slot) }
+    }
+
+    /// Signal paravirtualized interrupt `vector` (`32..=255`) to `vcpu_id` if an
+    /// SMP guest execution epoch is currently active.
+    ///
+    /// Returns `Ok(false)` when the sandbox is single-vCPU, idle between guest
+    /// calls, paused, cancelled, or finishing/settling the current epoch.
+    pub fn signal_pv_irq(&self, vcpu_id: usize, vector: u8) -> Result<bool> {
+        if hyperlight_common::layout::VcpuIpiControl::pv_irq_slot(vector).is_none() {
+            return Err(new_error!("invalid PV IRQ vector {vector}"));
+        }
+        let Some(slot) = &self.slot else {
+            return Ok(false);
+        };
+        let Some(waker) = slot.active.lock().as_ref().and_then(|w| w.upgrade()) else {
+            return Ok(false);
+        };
+        let epoch = waker.epoch();
+        let Some(_permit) = epoch.enter_external_wake(vcpu_id)? else {
+            return Ok(false);
+        };
+        if !waker.is_vcpu_online(vcpu_id) {
+            return Err(new_error!("SMP vCPU {vcpu_id} is offline"));
+        }
+        match waker.deliver_external_pv_irq(vcpu_id, vector) {
+            Ok(()) => Ok(true),
+            Err(crate::HyperlightError::ExecutionCanceledByHost()) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+}
+
 /// Persistent caller-facing interrupt handle across calls and 1-to-1 live moves.
 #[cfg_attr(not(smp_backend), allow(dead_code))]
 #[derive(Debug)]
@@ -1892,6 +2020,7 @@ pub(crate) struct SmpInterrupt {
     state: crate::hypervisor::InterruptHandleStateMachine,
     next_op: AtomicU64,
     slot: Mutex<InterruptSlot>,
+    wake_slot: std::sync::Arc<SmpWakeSlot>,
     #[cfg(all(gdb, not(loom), smp_backend))]
     debug_session: Mutex<Option<std::sync::Weak<crate::hypervisor::gdb::smp::SmpDebugSession>>>,
 }
@@ -1903,6 +2032,7 @@ struct OperationScope<'a> {
 
 impl Drop for OperationScope<'_> {
     fn drop(&mut self) {
+        self.interrupt.wake_slot.clear();
         let mut slot = self.interrupt.slot.lock();
         if !matches!(*slot, InterruptSlot::Dropped) && slot_op_id(&slot) == Some(self.op_id) {
             *slot = InterruptSlot::Idle;
@@ -1929,9 +2059,18 @@ impl SmpInterrupt {
             state: crate::hypervisor::InterruptHandleStateMachine::new(),
             next_op: AtomicU64::new(1),
             slot: Mutex::new(InterruptSlot::Idle),
+            wake_slot: SmpWakeSlot::new(),
             #[cfg(all(gdb, not(loom), smp_backend))]
             debug_session: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn wake_slot(&self) -> &std::sync::Arc<SmpWakeSlot> {
+        &self.wake_slot
+    }
+
+    pub(crate) fn wake_handle(&self) -> SmpWakeHandle {
+        SmpWakeHandle::from_slot(self.wake_slot.clone())
     }
 
     #[cfg(all(gdb, not(loom), smp_backend))]
@@ -1956,6 +2095,7 @@ impl SmpInterrupt {
     }
 
     pub(crate) fn mark_dropped(&self) {
+        self.wake_slot.clear();
         *self.slot.lock() = InterruptSlot::Dropped;
     }
 
@@ -2058,6 +2198,7 @@ impl SmpInterrupt {
         if let Some(kicks) = source_kicks {
             kicks.tombstone_kicks();
         }
+        self.wake_slot.clear();
         Ok(())
     }
 
@@ -2190,8 +2331,10 @@ impl crate::hypervisor::InterruptHandleInternal for SmpInterrupt {
             }
         };
         let Some((epoch, kicks)) = active_target else {
+            self.wake_slot.clear();
             return true;
         };
+        self.wake_slot.clear();
         #[cfg(all(gdb, not(loom), smp_backend))]
         if let Some(dbg) = self.debug_session.lock().as_ref().and_then(|w| w.upgrade()) {
             dbg.release_all_for_epoch_end();
@@ -3604,6 +3747,89 @@ mod tests {
         assert!(matches!(promoted, Some(Some(_))));
         let w2 = promoted.unwrap().unwrap();
         assert_eq!(w2.wait_parked(None).unwrap(), ParkExit::Woken);
+    }
+
+    #[test]
+    fn smp_wake_handle_validation_and_quiescence() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockWaker {
+            epoch: Arc<Epoch>,
+            online: u8,
+            delivered: AtomicUsize,
+        }
+
+        impl SmpEpochWaker for MockWaker {
+            fn epoch(&self) -> &Arc<Epoch> {
+                &self.epoch
+            }
+
+            fn is_vcpu_online(&self, vcpu_id: usize) -> bool {
+                vcpu_id < 8 && (self.online & (1 << vcpu_id)) != 0
+            }
+
+            fn deliver_external_pv_irq(&self, vcpu_id: usize, vector: u8) -> Result<()> {
+                self.delivered.fetch_add(1, Ordering::SeqCst);
+                if let IpiPrep::Send { pre_gen } = self.epoch.prepare_ipi(vcpu_id, vector)? {
+                    let _ = self
+                        .epoch
+                        .wake_or_activate(vcpu_id, Some((vector, pre_gen)))?;
+                }
+                Ok(())
+            }
+        }
+
+        // 1. Inactive handle (`Single` sandbox): rejects `< 32`, returns `Ok(false)` on `32..=255`.
+        let inactive = SmpWakeHandle::inactive();
+        assert!(inactive.signal_pv_irq(0, 31).is_err());
+        assert!(!inactive.signal_pv_irq(0, 0xf4).unwrap());
+
+        // 2. SMP wake slot before activation, during active epoch, during `Finishing`, and after drop.
+        let host = ExclusiveSharedMemory::new(page_size::get())
+            .unwrap()
+            .build()
+            .0;
+        let interrupt = SmpInterrupt::new();
+        let handle = interrupt.wake_handle();
+        assert!(!handle.signal_pv_irq(0, 0xf4).unwrap());
+
+        let epoch = Arc::new(Epoch::new(3, &host).unwrap());
+        let bsp = epoch.admit(0, ()).unwrap();
+        epoch.register_dormant(1).unwrap();
+        let waker = Arc::new(MockWaker {
+            epoch: epoch.clone(),
+            online: 0b011, // vCPU 0 and 1 online, vCPU 2 offline
+            delivered: AtomicUsize::new(0),
+        });
+        let dyn_waker: Arc<dyn SmpEpochWaker> = waker.clone();
+        let guard = interrupt.wake_slot().activate(Arc::downgrade(&dyn_waker));
+
+        // Invalid vector, out-of-range vCPU, and offline vCPU return `Err`.
+        assert!(handle.signal_pv_irq(0, 0).is_err());
+        assert!(handle.signal_pv_irq(3, 0xf4).is_err());
+        assert!(handle.signal_pv_irq(2, 0xf4).is_err());
+
+        // Wakes parked BSP 0 cleanly during `Active`.
+        assert!(handle.signal_pv_irq(0, 0xf4).unwrap());
+        assert_eq!(waker.delivered.load(Ordering::SeqCst), 1);
+        assert_eq!(bsp.wait_parked(None).unwrap(), ParkExit::Woken);
+
+        // Once `finish_runs` begins (`is_finishing_or_settled() == true`), `signal_pv_irq`
+        // returns `Ok(false)` without invoking `deliver_external_pv_irq`.
+        epoch
+            .finish_runs(Instant::now() + Duration::from_secs(2), |_| Ok(()))
+            .unwrap();
+        assert!(!handle.signal_pv_irq(0, 0xf4).unwrap());
+        assert_eq!(waker.delivered.load(Ordering::SeqCst), 1);
+
+        let settled = bsp
+            .settle_effects(|| interrupt.wake_slot().clear())
+            .unwrap();
+        settled.mark_stopped().unwrap();
+        drop(guard);
+        assert_eq!(epoch.verify_all_stopped().unwrap(), 0);
+        assert!(!handle.signal_pv_irq(0, 0xf4).unwrap());
     }
 
     #[test]
@@ -5044,6 +5270,113 @@ mod loom_tests {
             t_ap1.join().unwrap().unwrap();
             t_ap2.join().unwrap().unwrap();
             assert_eq!(epoch.verify_all_stopped().unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn smp_wake_handle_races_finish_settle_and_cancel() {
+        struct LoomWaker {
+            epoch: Arc<Epoch>,
+            fenced: Arc<AtomicBool>,
+            post_fence_deliveries: Arc<AtomicUsize>,
+        }
+
+        impl SmpEpochWaker for LoomWaker {
+            fn epoch(&self) -> &Arc<Epoch> {
+                &self.epoch
+            }
+
+            fn is_vcpu_online(&self, vcpu_id: usize) -> bool {
+                vcpu_id < 2
+            }
+
+            fn deliver_external_pv_irq(&self, vcpu_id: usize, vector: u8) -> Result<()> {
+                if self.fenced.load(Ordering::Acquire) {
+                    self.post_fence_deliveries.fetch_add(1, Ordering::SeqCst);
+                }
+                if let IpiPrep::Send { pre_gen } = self.epoch.prepare_ipi(vcpu_id, vector)? {
+                    let _ = self
+                        .epoch
+                        .wake_or_activate(vcpu_id, Some((vector, pre_gen)))?;
+                }
+                Ok(())
+            }
+        }
+
+        // 1. Race `SmpWakeHandle::signal_pv_irq(0, 0xf4)` against `finish_runs` + `settle_effects`:
+        //    `CopyPermit` inside `signal_pv_irq` holds off `AllEffectsSettled` until delivery
+        //    finishes, so zero deliveries occur after `fence_non_kill` and `verify_all_stopped`
+        //    always returns `0` (`wakes & 1 == 0`).
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let host = ExclusiveSharedMemory::new(page_size::get())
+                .unwrap()
+                .build()
+                .0;
+            let interrupt = Arc::new(SmpInterrupt::new());
+            let handle = interrupt.wake_handle();
+            let epoch = Arc::new(Epoch::new(2, &host).unwrap());
+            let bsp = epoch.admit(0, ()).unwrap();
+            epoch.register_dormant(1).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            let fenced = Arc::new(AtomicBool::new(false));
+            let post_fence_deliveries = Arc::new(AtomicUsize::new(0));
+            let waker: Arc<dyn SmpEpochWaker> = Arc::new(LoomWaker {
+                epoch: epoch.clone(),
+                fenced: fenced.clone(),
+                post_fence_deliveries: post_fence_deliveries.clone(),
+            });
+            let _wake_guard = interrupt.wake_slot().activate(Arc::downgrade(&waker));
+
+            let t_reactor = thread::spawn(move || handle.signal_pv_irq(0, 0xf4).unwrap());
+
+            let abort = epoch.arm_abort_guard();
+            epoch.finish_runs(deadline, |_| Ok(())).unwrap();
+            let settled = bsp
+                .settle_effects(|| {
+                    interrupt.wake_slot().clear();
+                    fenced.store(true, Ordering::Release);
+                })
+                .unwrap();
+            let _ = settled.mark_stopped().unwrap();
+            abort.disarm();
+
+            let _delivered = t_reactor.join().unwrap();
+            assert_eq!(post_fence_deliveries.load(Ordering::Acquire), 0);
+            assert_eq!(epoch.verify_all_stopped().unwrap(), 0);
+        });
+
+        // 2. Race `SmpWakeHandle::signal_pv_irq(0, 0xf4)` against `cancel_runs`:
+        //    never errors with `ExecutionCanceledByHost`, and never leaks `CopyPermit`.
+        let mut builder2 = loom::model::Builder::new();
+        builder2.preemption_bound = Some(2);
+        builder2.check(|| {
+            let host = ExclusiveSharedMemory::new(page_size::get())
+                .unwrap()
+                .build()
+                .0;
+            let interrupt = Arc::new(SmpInterrupt::new());
+            let handle = interrupt.wake_handle();
+            let epoch = Arc::new(Epoch::new(2, &host).unwrap());
+            let bsp = epoch.admit(0, ()).unwrap();
+            epoch.register_dormant(1).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            let waker: Arc<dyn SmpEpochWaker> = Arc::new(LoomWaker {
+                epoch: epoch.clone(),
+                fenced: Arc::new(AtomicBool::new(false)),
+                post_fence_deliveries: Arc::new(AtomicUsize::new(0)),
+            });
+            let wake_guard = interrupt.wake_slot().activate(Arc::downgrade(&waker));
+
+            let t_reactor = thread::spawn(move || handle.signal_pv_irq(0, 0xf4).unwrap());
+            epoch.cancel_runs(deadline, |_| Ok(())).unwrap();
+            let _ = t_reactor.join().unwrap();
+            drop(wake_guard);
+            drop(bsp);
+            let _ = epoch.wait_idle();
         });
     }
 }

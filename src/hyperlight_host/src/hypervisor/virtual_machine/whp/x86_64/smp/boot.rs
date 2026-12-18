@@ -26,7 +26,8 @@ use super::{whp_get_vp_registers, whp_read_common_fpu, whp_write_common_fpu};
 use crate::bindings::*;
 use crate::hypervisor::InterruptHandle;
 use crate::hypervisor::epoch::{
-    ApPool, ApPoolHandle, ApRunOutcome, Epoch, ParkExit, SmpInterrupt, Worker,
+    ApPool, ApPoolHandle, ApRunOutcome, Epoch, ParkExit, SmpEpochWaker, SmpInterrupt,
+    SmpWakeHandle, SmpWakeSlot, Worker,
 };
 #[cfg(gdb)]
 use crate::hypervisor::gdb::VcpuStopReason;
@@ -104,6 +105,7 @@ fn install_ap_resume_regs(handle: WhpHandle, id: u8, ap: &ApState) -> Result<()>
 struct VcpuSlot {
     scratch: HostSharedMemory,
     queue: G2hConsumer,
+    g2h_bufs: crate::sandbox::outb::G2hBuffers,
     ap: Option<ApState>,
     stats: VcpuExitStats,
     #[cfg(all(gdb, not(loom)))]
@@ -123,6 +125,7 @@ struct WhpDebugMem {
 struct EpochContext {
     image: Arc<Image>,
     epoch: Arc<Epoch>,
+    wake_slot: Arc<SmpWakeSlot>,
     kicks: Arc<WhpKicks>,
     handle: WhpHandle,
     ipi_pacers: Arc<[parking_lot::Mutex<crate::hypervisor::epoch::IpiPacer>]>,
@@ -133,6 +136,46 @@ struct EpochContext {
     deadline: Instant,
     #[cfg(all(gdb, not(loom)))]
     debug: Option<(Arc<SmpDebugSession>, WhpDebugMem)>,
+}
+
+impl SmpEpochWaker for EpochContext {
+    fn epoch(&self) -> &Arc<Epoch> {
+        &self.epoch
+    }
+
+    fn is_vcpu_online(&self, vcpu_id: usize) -> bool {
+        let count = self.image.layout.get_transport_arena().num_vcpus();
+        vcpu_id < count && (self.online.load(Ordering::Acquire) & (1 << vcpu_id)) != 0
+    }
+
+    fn deliver_external_pv_irq(&self, vcpu_id: usize, vector: u8) -> Result<()> {
+        let count = self.image.layout.get_transport_arena().num_vcpus();
+        let mut stats = VcpuExitStats::default();
+        let activated = {
+            let guard = self.kicks.partition_lock.read();
+            let Some(handle) = *guard else {
+                return Err(crate::HyperlightError::ExecutionCanceledByHost());
+            };
+            Partition::send_ipi(
+                handle,
+                &self.epoch,
+                count,
+                (u32::from(vector) << 16) | vcpu_id as u32,
+                &mut stats,
+            )?
+        };
+        if let Some((target_id, ap_worker)) = activated {
+            self.pool.activate_dormant(target_id, ap_worker);
+        }
+        Ok(())
+    }
+}
+
+impl EpochContext {
+    fn fence_all_non_kill(&self) {
+        self.wake_slot.clear();
+        self.kicks.fence_non_kill();
+    }
 }
 
 #[cfg(all(gdb, not(loom)))]
@@ -295,7 +338,13 @@ impl EpochContext {
         id: usize,
         control: &HostSharedMemory,
         start_blocks: Option<&HostSharedMemory>,
-        worker: &mut Worker<'w, &'q mut G2hConsumer>,
+        worker: &mut Worker<
+            'w,
+            (
+                &'q mut G2hConsumer,
+                &'q mut crate::sandbox::outb::G2hBuffers,
+            ),
+        >,
         stats: &mut VcpuExitStats,
         #[cfg(all(gdb, not(loom)))] debug_armed: &mut bool,
     ) -> Result<Action> {
@@ -371,7 +420,7 @@ impl EpochContext {
                     Err(mem_err) => Err(mem_err.into()),
                 }
             },
-            |run_res, queue| {
+            |run_res, (queue, g2h_bufs)| {
                 let access = || self.epoch.enter_window_copy();
                 let exit_context = match run_res? {
                     RunExit::Msg(ctx) => ctx,
@@ -428,17 +477,13 @@ impl EpochContext {
 
                         if port == OutBAction::VirtqNotify as u16 && value == 0 {
                             stats.virtq_notify_exits += 1;
-                            let mut mux = hyperlight_common::stream::Mux::new(
-                                hyperlight_common::stream::Side::Host,
-                                hyperlight_common::stream::DEFAULT_WINDOW,
-                            );
-                            let mut encode_buffer = Vec::new();
                             crate::sandbox::outb::handle_g2h(
                                 queue,
                                 layout.get_g2h_queue_dims(),
                                 &self.registry,
-                                &mut mux,
-                                &mut encode_buffer,
+                                &mut g2h_bufs.mux,
+                                &mut g2h_bufs.encode,
+                                &mut g2h_bufs.rx_scratch,
                                 false,
                                 || {
                                     access().map_err(|e| match e {
@@ -604,11 +649,17 @@ impl EpochContext {
         result
     }
 
-    fn run_ap(
+    fn run_ap<'q>(
         &self,
         id: u8,
         control: &HostSharedMemory,
-        mut worker: Worker<'_, &mut G2hConsumer>,
+        mut worker: Worker<
+            '_,
+            (
+                &'q mut G2hConsumer,
+                &'q mut crate::sandbox::outb::G2hBuffers,
+            ),
+        >,
         ap: &mut ApState,
         stats: &mut VcpuExitStats,
         #[cfg(all(gdb, not(loom)))] debug_armed: &mut bool,
@@ -640,14 +691,14 @@ impl EpochContext {
             }
             match worker.wait_parked(deadline)? {
                 ParkExit::Closed => {
-                    worker.settle_and_stop_or_cancel(abort, || self.kicks.fence_non_kill())?;
+                    worker.settle_and_stop_or_cancel(abort, || self.fence_all_non_kill())?;
                     return Ok(ApContinuation::Parked { deadline });
                 }
                 ParkExit::Woken | ParkExit::Deadline => {
                     install_ap_resume_regs(self.handle, id, ap)?;
                     ap.continuation = ApContinuation::RunningOrInterrupted;
                     if self.epoch.is_closed() {
-                        worker.settle_and_stop_or_cancel(abort, || self.kicks.fence_non_kill())?;
+                        worker.settle_and_stop_or_cancel(abort, || self.fence_all_non_kill())?;
                         return Ok(ApContinuation::RunningOrInterrupted);
                     }
                     #[cfg(all(gdb, not(loom)))]
@@ -666,7 +717,7 @@ impl EpochContext {
                         ) {
                             if matches!(err, crate::HyperlightError::ExecutionCanceledByHost()) {
                                 worker.settle_and_stop_or_cancel(abort, || {
-                                    self.kicks.fence_non_kill()
+                                    self.fence_all_non_kill()
                                 })?;
                                 return Ok(ApContinuation::RunningOrInterrupted);
                             }
@@ -689,7 +740,7 @@ impl EpochContext {
             ) {
                 Ok(Action::Continue) => {
                     if self.epoch.is_closed() {
-                        worker.settle_and_stop_or_cancel(abort, || self.kicks.fence_non_kill())?;
+                        worker.settle_and_stop_or_cancel(abort, || self.fence_all_non_kill())?;
                         return Ok(ApContinuation::RunningOrInterrupted);
                     }
                 }
@@ -702,7 +753,7 @@ impl EpochContext {
                         dbg.on_debug_exit(id_idx, reason, &*self.kicks);
                         if self.epoch.is_closed() {
                             worker
-                                .settle_and_stop_or_cancel(abort, || self.kicks.fence_non_kill())?;
+                                .settle_and_stop_or_cancel(abort, || self.fence_all_non_kill())?;
                             return Ok(ApContinuation::RunningOrInterrupted);
                         }
                         continue;
@@ -730,7 +781,7 @@ impl EpochContext {
                     match worker.wait_parked(deadline)? {
                         ParkExit::Closed => {
                             worker
-                                .settle_and_stop_or_cancel(abort, || self.kicks.fence_non_kill())?;
+                                .settle_and_stop_or_cancel(abort, || self.fence_all_non_kill())?;
                             return Ok(ApContinuation::Parked { deadline });
                         }
                         ParkExit::Woken | ParkExit::Deadline => {
@@ -738,7 +789,7 @@ impl EpochContext {
                             ap.continuation = ApContinuation::RunningOrInterrupted;
                             if self.epoch.is_closed() {
                                 worker.settle_and_stop_or_cancel(abort, || {
-                                    self.kicks.fence_non_kill()
+                                    self.fence_all_non_kill()
                                 })?;
                                 return Ok(ApContinuation::RunningOrInterrupted);
                             }
@@ -761,7 +812,7 @@ impl EpochContext {
                                         crate::HyperlightError::ExecutionCanceledByHost()
                                     ) {
                                         worker.settle_and_stop_or_cancel(abort, || {
-                                            self.kicks.fence_non_kill()
+                                            self.fence_all_non_kill()
                                         })?;
                                         return Ok(ApContinuation::RunningOrInterrupted);
                                     }
@@ -775,7 +826,7 @@ impl EpochContext {
                     return Err(new_error!("unexpected BSP action on WHP AP {id}"));
                 }
                 Err(crate::HyperlightError::ExecutionCanceledByHost()) => {
-                    worker.settle_and_stop_or_cancel(abort, || self.kicks.fence_non_kill())?;
+                    worker.settle_and_stop_or_cancel(abort, || self.fence_all_non_kill())?;
                     return Ok(ApContinuation::RunningOrInterrupted);
                 }
                 Err(err) => {
@@ -808,7 +859,7 @@ fn ap_worker_entry(
         .ap
         .as_mut()
         .ok_or_else(|| new_error!("missing WHP AP {id} state"))?;
-    let bound = worker.with_lease(&mut slot.queue);
+    let bound = worker.with_lease((&mut slot.queue, &mut slot.g2h_bufs));
     let cont = ctx.run_ap(
         id,
         &slot.scratch,
@@ -1019,6 +1070,7 @@ impl Machine {
         let ctx = Arc::new(EpochContext {
             image: image.clone(),
             epoch: epoch.clone(),
+            wake_slot: op.0.wake_slot().clone(),
             kicks: partition.kicks.clone(),
             handle,
             ipi_pacers: partition.ipi_pacers.clone(),
@@ -1186,6 +1238,8 @@ impl Machine {
             if arm_watchdog {
                 guard.watchdog_arm = Some(self.watchdog.arm(deadline, &epoch, &partition.kicks)?);
             }
+            let dyn_waker: Arc<dyn SmpEpochWaker> = ctx.clone();
+            let _wake_guard = op.0.wake_slot().activate(Arc::downgrade(&dyn_waker));
 
             let bsp_slot = guard
                 .bsp
@@ -1212,7 +1266,7 @@ impl Machine {
                 boot_long_mode(handle, 0, root, &bsp_regs, 0, image.cpl0_syscall_entry)?;
             }
 
-            let mut worker = epoch.admit(0, &mut bsp_slot.queue)?;
+            let mut worker = epoch.admit(0, (&mut bsp_slot.queue, &mut bsp_slot.g2h_bufs))?;
             #[cfg(all(gdb, not(loom)))]
             let _bsp_dbg_loop = DebugLoopGuard::enter(debug_session.map(|d| d.as_ref()), 0);
             let bsp_abort = epoch.arm_abort_guard();
@@ -1252,7 +1306,7 @@ impl Machine {
                         if let Some((dbg, _)) = ctx.debug.as_ref() {
                             dbg.release_all_for_epoch_end();
                         }
-                        let settled = worker.settle_effects(|| ctx.kicks.fence_non_kill())?;
+                        let settled = worker.settle_effects(|| ctx.fence_all_non_kill())?;
                         settled.mark_stopped()?;
                         bsp_abort.disarm();
                         guard.clean_halt = true;
@@ -1439,6 +1493,7 @@ impl Image {
             .map(|(queue, ipi_ctl)| VcpuSlot {
                 scratch: ipi_ctl,
                 queue,
+                g2h_bufs: crate::sandbox::outb::G2hBuffers::default(),
                 ap: None,
                 stats: VcpuExitStats::default(),
                 #[cfg(all(gdb, not(loom)))]
@@ -1541,6 +1596,10 @@ impl SmpSandbox {
 
     pub(crate) fn interrupt_handle(&self) -> Arc<dyn InterruptHandle> {
         self.interrupt.clone()
+    }
+
+    pub(crate) fn wake_handle(&self) -> SmpWakeHandle {
+        self.interrupt.wake_handle()
     }
 
     pub(crate) fn exit_stats(&self) -> KvmSmpExitStats {

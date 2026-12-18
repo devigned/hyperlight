@@ -50,10 +50,16 @@ impl RecvMessage {
         self.header.cid
     }
 
-    /// Decode a host function call, accepting the readers it moves through `mux`.
-    pub(crate) fn decode_call(&mut self, mux: &mut Mux) -> anyhow::Result<FunctionCall> {
-        let control = self.read_control()?;
-        FunctionCall::decode(&control, &mut self.chain, mux)
+    /// Decode a host function call using caller-supplied `scratch` storage,
+    /// accepting the readers it moves through `mux`.
+    pub(crate) fn decode_call_with(
+        &mut self,
+        mux: &mut Mux,
+        scratch: &mut Vec<u8>,
+    ) -> anyhow::Result<FunctionCall> {
+        let length = self.header.control_len as usize;
+        read_chain_into_scratch(&mut self.chain, scratch, length, "G2H control data")?;
+        FunctionCall::decode(scratch, &mut self.chain, mux)
     }
 
     /// Decode a guest function result, accepting the reader it moves through `mux`.
@@ -64,15 +70,30 @@ impl RecvMessage {
 
     /// Logs carry no external values.
     pub(crate) fn decode_log(&mut self) -> anyhow::Result<GuestLogData> {
-        let control = self.read_control()?;
-        self.chain.finish()?;
-        GuestLogData::try_from(control.as_slice())
+        let mut scratch = Vec::new();
+        self.decode_log_with(&mut scratch)
     }
 
-    /// Apply a Stream message's records and DATA to `mux`.
-    pub(crate) fn recv_records(&mut self, mux: &mut Mux) -> anyhow::Result<()> {
-        let control = self.read_control()?;
-        mux.recv_records(&control, &mut self.chain)?;
+    /// Decode a guest log message using caller-supplied `scratch` storage.
+    pub(crate) fn decode_log_with(
+        &mut self,
+        scratch: &mut Vec<u8>,
+    ) -> anyhow::Result<GuestLogData> {
+        let length = self.header.control_len as usize;
+        read_chain_into_scratch(&mut self.chain, scratch, length, "G2H control data")?;
+        self.chain.finish()?;
+        GuestLogData::try_from(scratch.as_slice())
+    }
+
+    /// Apply a Stream message's records and DATA to `mux` using `scratch`.
+    pub(crate) fn recv_records_with(
+        &mut self,
+        mux: &mut Mux,
+        scratch: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let length = self.header.control_len as usize;
+        read_chain_into_scratch(&mut self.chain, scratch, length, "G2H control data")?;
+        mux.recv_records(scratch, &mut self.chain)?;
         Ok(())
     }
 
@@ -93,8 +114,20 @@ impl RecvMessage {
 pub(crate) fn recv_one_way(
     consumer: &mut G2hConsumer,
     mux: &mut Mux,
+    message: RecvMessage,
+    reply: ReplyChain<SubSliceMemOps>,
+) -> anyhow::Result<()> {
+    let mut scratch = Vec::new();
+    recv_one_way_with(consumer, mux, message, reply, &mut scratch)
+}
+
+/// Process one G2H `Log` or `Stream` message reusing `scratch` and complete its chain.
+pub(crate) fn recv_one_way_with(
+    consumer: &mut G2hConsumer,
+    mux: &mut Mux,
     mut message: RecvMessage,
     reply: ReplyChain<SubSliceMemOps>,
+    scratch: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
     let kind = message.kind();
 
@@ -111,10 +144,14 @@ pub(crate) fn recv_one_way(
     }
 
     let log = if kind == MsgKind::Log {
-        Some(message.decode_log().context("Invalid G2H log")?)
+        Some(
+            message
+                .decode_log_with(scratch)
+                .context("Invalid G2H log")?,
+        )
     } else {
         message
-            .recv_records(mux)
+            .recv_records_with(mux, scratch)
             .context("Invalid G2H stream message")?;
         None
     };
@@ -150,6 +187,29 @@ pub(crate) fn try_write_response<M: MemOps, G>(
     }
 
     Ok(Some(guard))
+}
+
+/// Maximum reusable G2H scratch capacity retained across exits (`64 KiB`).
+pub(crate) const MAX_RETAINED_G2H_SCRATCH: usize = 64 * 1024;
+
+fn read_chain_into_scratch(
+    chain: &mut RecvChain<SubSliceMemOps>,
+    scratch: &mut Vec<u8>,
+    length: usize,
+    what: &str,
+) -> anyhow::Result<()> {
+    scratch.clear();
+    if scratch.capacity() > MAX_RETAINED_G2H_SCRATCH && length <= MAX_RETAINED_G2H_SCRATCH {
+        scratch.shrink_to(MAX_RETAINED_G2H_SCRATCH);
+    }
+    if scratch.capacity() < length {
+        scratch
+            .try_reserve(length - scratch.len())
+            .with_context(|| format!("Failed to allocate {length} bytes for {what}"))?;
+    }
+    scratch.resize(length, 0);
+    chain.read_exact(scratch)?;
+    Ok(())
 }
 
 /// Allocate zeroed host-owned storage without panicking on reserve failure.
@@ -284,6 +344,32 @@ mod tests {
             let mut external = [0; 3];
             chain.read_exact(&mut external).unwrap();
             assert_eq!(&external, b"ext");
+        });
+    }
+
+    #[test]
+    fn scratch_reuse_preserves_allocation_and_bounds_retained_capacity() {
+        let mut scratch = Vec::with_capacity(256);
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+
+        let small = message(4, 4, b"ping");
+        with_message(&small, &[small.len() as u32], |request| {
+            let mut msg = RecvMessage::new(request).unwrap();
+            read_chain_into_scratch(&mut msg.chain, &mut scratch, 4, "test").unwrap();
+            assert_eq!(scratch.as_slice(), b"ping");
+            assert_eq!(scratch.as_ptr(), initial_ptr);
+            assert_eq!(scratch.capacity(), initial_cap);
+        });
+
+        // Simulate a transient >64 KiB burst followed by a normal small message:
+        scratch.reserve(MAX_RETAINED_G2H_SCRATCH * 2);
+        assert!(scratch.capacity() > MAX_RETAINED_G2H_SCRATCH);
+        with_message(&small, &[small.len() as u32], |request| {
+            let mut msg = RecvMessage::new(request).unwrap();
+            read_chain_into_scratch(&mut msg.chain, &mut scratch, 4, "test").unwrap();
+            assert_eq!(scratch.as_slice(), b"ping");
+            assert!(scratch.capacity() <= MAX_RETAINED_G2H_SCRATCH);
         });
     }
 

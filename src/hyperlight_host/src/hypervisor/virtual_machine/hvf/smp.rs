@@ -874,6 +874,270 @@ mod tests {
                     + stats.halt_exits
             );
         }
+
+        // Verify `MultiUseSandbox::smp_wake_handle().signal_pv_irq(0, 0xf4)` end-to-end on
+        // Apple Silicon HVF: inactive (`Ok(false)`) before and after `call`, and delivers
+        // `ASYNC_COMPLETE_VECTOR` (`0xf4`) to wake parked BSP 0 during `call`.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut reply_buf = Vec::new();
+        {
+            let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+            let result = FunctionCallResult::new(Ok(smallvec![Value::UInt(0xf4)]));
+            let pending = PendingMessage::new_result(result, 1, &mut mux).unwrap();
+            let msg = pending.encode(&mut reply_buf).unwrap();
+            std::fs::write(
+                dir2.path().join("reply_f4.bin"),
+                msg.chunks().flatten().copied().collect::<Vec<_>>(),
+            )
+            .unwrap();
+            drop(msg);
+            pending.settle(Ok(())).unwrap();
+        }
+        let asm2 = r#"
+            .section .note.hyperlight-features,"a",%note
+            .balign 4
+            .long 11, 16, 2
+            .asciz "Hyperlight"
+            .balign 4
+            .quad 1
+            .long 8, 0
+
+            .text
+            .global _start, dispatch, bsp_halt_init, bsp_halt_call
+            _start:
+                adrp x9, bsp_stack_top
+                add x9, x9, :lo12:bsp_stack_top
+                mov sp, x9
+                adrp x10, el1_vectors
+                add x10, x10, :lo12:el1_vectors
+                msr vbar_el1, x10
+                isb
+                bl c_bsp_boot
+                brk #1
+
+            dispatch:
+                adrp x10, el1_vectors
+                add x10, x10, :lo12:el1_vectors
+                msr vbar_el1, x10
+                isb
+                bl c_bsp_call
+                brk #2
+
+            bsp_halt_init:
+                mov sp, x1
+                movz x9, #0xe360
+                movk x9, #0xffff, lsl #16
+                movk x9, #0xffff, lsl #32
+                str w0, [x9]
+                brk #3
+
+            bsp_halt_call:
+                mov x0, #0
+                movz x9, #0xe360
+                movk x9, #0xffff, lsl #16
+                movk x9, #0xffff, lsl #32
+                str w0, [x9]
+                brk #4
+
+            .balign 2048
+            el1_vectors:
+                .rept 5
+                brk #0x10
+                .balign 128
+                .endr
+                b on_irq
+                .balign 128
+                .rept 10
+                brk #0x11
+                .balign 128
+                .endr
+
+            on_irq:
+                sub sp, sp, #176
+                stp x0, x1, [sp, #0]
+                stp x2, x3, [sp, #16]
+                stp x4, x5, [sp, #32]
+                stp x6, x7, [sp, #48]
+                stp x8, x9, [sp, #64]
+                stp x10, x11, [sp, #80]
+                stp x12, x13, [sp, #96]
+                stp x14, x15, [sp, #112]
+                stp x16, x17, [sp, #128]
+                stp x18, x29, [sp, #144]
+                str x30, [sp, #160]
+                bl c_on_f4_irq
+                ldr x30, [sp, #160]
+                ldp x18, x29, [sp, #144]
+                ldp x16, x17, [sp, #128]
+                ldp x14, x15, [sp, #112]
+                ldp x12, x13, [sp, #96]
+                ldp x10, x11, [sp, #80]
+                ldp x8, x9, [sp, #64]
+                ldp x6, x7, [sp, #48]
+                ldp x4, x5, [sp, #32]
+                ldp x2, x3, [sp, #16]
+                ldp x0, x1, [sp, #0]
+                add sp, sp, #176
+                hvc #0x484d
+                eret
+
+            .section .rodata
+            .global reply_f4, reply_f4_len
+            reply_f4: .incbin "reply_f4.bin"
+            reply_f4_end:
+            .balign 4
+            reply_f4_len: .long reply_f4_end - reply_f4
+
+            .bss
+            .balign 16
+            .global bsp_stack_top
+            .skip 8192
+            bsp_stack_top:
+        "#;
+        let c2 = r#"
+            #include <stdint.h>
+
+            #define META_TOP_END UINT64_C(0x0000ffffffffe000)
+            #define SCRATCH_OFFSET UINT64_C(0x0000fff000002000)
+            #define IO_PAGE_BASE UINT64_C(0x0000ffffffffe000)
+
+            extern const unsigned char reply_f4[];
+            extern const uint32_t reply_f4_len;
+            extern void dispatch(void);
+            extern void bsp_halt_init(uint64_t entry, uint64_t sp) __attribute__((noreturn));
+            extern void bsp_halt_call(void) __attribute__((noreturn));
+            extern unsigned char bsp_stack_top[];
+
+            struct desc { uint64_t addr; uint32_t len; uint16_t id, flags; };
+            static volatile uint32_t f4_seen;
+
+            static inline void io_out(unsigned port, uint32_t val) {
+                uint64_t addr = IO_PAGE_BASE + (uint64_t)port * 8;
+                __asm__ volatile ("str %w0, [%1]" :: "r"(val), "r"(addr) : "memory");
+            }
+            static uint64_t meta(unsigned offset) {
+                return *(const uint64_t *)(META_TOP_END - offset);
+            }
+            static uint64_t align_up(uint64_t n, unsigned a) {
+                return (n + a - 1) & -(uint64_t)a;
+            }
+            static uint64_t arena(void) { return meta(0x38) + SCRATCH_OFFSET; }
+            static uint64_t ring_stride(unsigned offset) { return align_up(16 * meta(offset) + 8, 16); }
+            static uint64_t start_offset(void) {
+                return align_up(meta(0x70) * ring_stride(0x40) + ring_stride(0x58), 64);
+            }
+            static volatile uint64_t *ipi_ctl_ptr(unsigned id) {
+                return (volatile uint64_t *)(arena() + start_offset() + 64 * meta(0x70) + 64 * (uint64_t)id);
+            }
+
+            void c_on_f4_irq(void) {
+                volatile uint64_t *ctl = ipi_ctl_ptr(0);
+                uint64_t w3 = __atomic_exchange_n(&ctl[5], 0, __ATOMIC_ACQ_REL);
+                if (w3 & (UINT64_C(1) << (0xf4 - 224)))
+                    __atomic_store_n(&f4_seen, 1, __ATOMIC_RELEASE);
+            }
+
+            void c_bsp_boot(void) {
+                uint64_t ring = arena() + ring_stride(0x40);
+                volatile struct desc *q = (volatile struct desc *)ring;
+                uint64_t pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096) + meta(0x48) * 4096;
+                q[0].addr = pool;
+                q[0].len = meta(0x68);
+                q[0].id = 0;
+                __atomic_store_n(&q[0].flags, 0x82, __ATOMIC_RELEASE);
+                *(volatile uint64_t *)align_up(ring + 16 * meta(0x58) + 8, 8) = 1;
+                bsp_halt_init((uint64_t)(uintptr_t)dispatch, (uint64_t)(uintptr_t)bsp_stack_top);
+            }
+
+            void c_bsp_call(void) {
+                uint64_t pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096);
+                const volatile unsigned char *in = (const volatile unsigned char *)(pool + meta(0x48) * 4096);
+                uint32_t cid = *(const volatile uint32_t *)(in + 4);
+
+                ipi_ctl_ptr(0)[2] = 0;
+                __asm__ volatile ("msr daifclr, #2\n\tisb" ::: "memory");
+                while (!__atomic_load_n(&f4_seen, __ATOMIC_ACQUIRE)) {
+                    io_out(112, 0);
+                }
+                __asm__ volatile ("msr daifset, #2\n\tisb" ::: "memory");
+
+                volatile struct desc *q = (volatile struct desc *)arena();
+                volatile unsigned char *out = (volatile unsigned char *)pool;
+                for (unsigned j = 0; j < reply_f4_len; ++j)
+                    out[j] = reply_f4[j];
+                *(volatile uint32_t *)(out + 4) = cid;
+                q[0].addr = pool;
+                q[0].len = reply_f4_len;
+                q[0].id = 0;
+                __atomic_store_n(&q[0].flags, 0x80, __ATOMIC_RELEASE);
+                bsp_halt_call();
+            }
+        "#;
+        let asm2_path = dir2.path().join("boot2.S");
+        let c2_path = dir2.path().join("main2.c");
+        std::fs::write(&asm2_path, asm2).unwrap();
+        std::fs::write(&c2_path, c2).unwrap();
+        for (i, src) in [&asm2_path, &c2_path].into_iter().enumerate() {
+            let st = std::process::Command::new("clang")
+                .current_dir(dir2.path())
+                .args(flags)
+                .arg(src)
+                .arg("-o")
+                .arg(dir2.path().join(format!("o{i}.o")))
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        let elf2_path = dir2.path().join("wake_f4.elf");
+        let link2 = std::process::Command::new("ld.lld")
+            .current_dir(dir2.path())
+            .args([
+                "--nostdlib",
+                "--no-dynamic-linker",
+                "-static",
+                "--entry=_start",
+                "--image-base=0x1000000",
+                "--build-id=none",
+                "-z",
+                "max-page-size=16384",
+                "-z",
+                "separate-code",
+                "o0.o",
+                "o1.o",
+                "-o",
+            ])
+            .arg(&elf2_path)
+            .status()
+            .unwrap();
+        assert!(link2.success());
+        let elf2 = std::fs::read(&elf2_path).unwrap();
+
+        #[allow(deprecated)]
+        let mut sbox2: crate::MultiUseSandbox = SandboxBuilder::from_bytes(elf2)
+            .scratch_size(0x20_0000)
+            .num_vcpus(2)
+            .unwrap()
+            .build_hvf_smp(Duration::from_secs(5))
+            .unwrap();
+        let wake_handle = sbox2.smp_wake_handle();
+        assert!(!wake_handle.signal_pv_irq(0, 0xf4).unwrap());
+        let wake_thread = {
+            let wh = wake_handle.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if wh.signal_pv_irq(0, 0xf4).unwrap() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                panic!("SmpWakeHandle::signal_pv_irq never observed active SMP epoch");
+            })
+        };
+        let got: u32 = sbox2.call("wait_async", 7u32).unwrap();
+        wake_thread.join().unwrap();
+        assert_eq!(got, 0xf4);
+        assert!(!wake_handle.signal_pv_irq(0, 0xf4).unwrap());
     }
 
     #[test]

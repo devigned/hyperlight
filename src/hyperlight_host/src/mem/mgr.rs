@@ -392,6 +392,8 @@ pub(crate) struct SandboxMemoryManager<S: SharedMemory> {
     pub(crate) mux: Mux,
     /// Reusable control storage for outgoing messages.
     pub(crate) encode_buffer: Vec<u8>,
+    /// Reusable control storage for incoming G2H messages.
+    pub(crate) rx_scratch: Vec<u8>,
     /// Correlation ID sequence survives consumer replacement and manager cloning.
     next_guest_cid: u32,
 }
@@ -428,6 +430,7 @@ impl<S: Clone + SharedMemory> Clone for SandboxMemoryManager<S> {
             h2g_consumer: None,
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
+            rx_scratch: Vec::new(),
             next_guest_cid: self.next_guest_cid,
         }
     }
@@ -574,6 +577,7 @@ where
             h2g_consumer: None,
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
+            rx_scratch: Vec::new(),
             next_guest_cid: 1,
         }
     }
@@ -659,6 +663,7 @@ impl SandboxMemoryManager<ExclusiveSharedMemory> {
             h2g_consumer: None,
             mux: self.mux,
             encode_buffer: self.encode_buffer,
+            rx_scratch: self.rx_scratch,
             next_guest_cid: self.next_guest_cid,
         };
         let guest_mgr = SandboxMemoryManager {
@@ -672,6 +677,7 @@ impl SandboxMemoryManager<ExclusiveSharedMemory> {
             h2g_consumer: None,
             mux: Mux::new(Side::Host, DEFAULT_WINDOW),
             encode_buffer: Vec::new(),
+            rx_scratch: Vec::new(),
             next_guest_cid: self.next_guest_cid,
         };
         host_mgr.update_scratch_bookkeeping()?;

@@ -223,6 +223,27 @@ fn invoke_host_function(
     }))
 }
 
+/// Per-lane reusable G2H decode/encode scratch state for SMP vCPU slots.
+#[cfg_attr(not(smp_backend), allow(dead_code))]
+pub(crate) struct G2hBuffers {
+    pub(crate) mux: hyperlight_common::stream::Mux,
+    pub(crate) encode: Vec<u8>,
+    pub(crate) rx_scratch: Vec<u8>,
+}
+
+impl Default for G2hBuffers {
+    fn default() -> Self {
+        Self {
+            mux: hyperlight_common::stream::Mux::new(
+                hyperlight_common::stream::Side::Host,
+                hyperlight_common::stream::DEFAULT_WINDOW,
+            ),
+            encode: Vec::new(),
+            rx_scratch: Vec::new(),
+        }
+    }
+}
+
 /// Drain G2H messages published before this notification.
 fn outb_virtq_call(
     mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
@@ -233,6 +254,7 @@ fn outb_virtq_call(
         transports,
         mux,
         encode_buffer,
+        rx_scratch,
         ..
     } = mem_mgr;
     let consumer = transports.first_mut().and_then(|t| t.g2h_consumer.as_mut());
@@ -242,17 +264,26 @@ fn outb_virtq_call(
         ));
     };
 
-    handle_g2h(consumer, dims, host_funcs, mux, encode_buffer, true, || {
-        Ok(())
-    })
+    handle_g2h(
+        consumer,
+        dims,
+        host_funcs,
+        mux,
+        encode_buffer,
+        rx_scratch,
+        true,
+        || Ok(()),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_g2h<G>(
     consumer: &mut virtq::G2hConsumer,
     dims: hyperlight_common::layout::QueueDims,
     host_funcs: &FunctionRegistry,
     mux: &mut hyperlight_common::stream::Mux,
     encode_buffer: &mut Vec<u8>,
+    rx_scratch: &mut Vec<u8>,
     allow_streams: bool,
     mut access: impl FnMut() -> Result<G, HandleOutbError>,
 ) -> Result<(), HandleOutbError> {
@@ -288,7 +319,7 @@ pub(crate) fn handle_g2h<G>(
                 ));
             }
             _ => {
-                virtq::recv_one_way(consumer, mux, message, reply)
+                virtq::recv_one_way_with(consumer, mux, message, reply, rx_scratch)
                     .map_err(|error| HandleOutbError::ReadHostFunctionCall(format!("{error:#}")))?;
                 drop(guard);
             }
@@ -309,7 +340,7 @@ pub(crate) fn handle_g2h<G>(
     })?;
 
     let call = message
-        .decode_call(mux)
+        .decode_call_with(mux, rx_scratch)
         .map_err(|error| HandleOutbError::ReadHostFunctionCall(error.to_string()))?;
 
     if call.function_call_type() != FunctionCallType::Host {
@@ -408,6 +439,11 @@ pub(crate) fn handle_g2h<G>(
     pending
         .settle(consumer.complete(message.into_chain(), resp))
         .map_err(|err| HandleOutbError::WriteHostFunctionResponse(err.to_string()))?;
+
+    if encode_buffer.capacity() > virtq::MAX_RETAINED_G2H_SCRATCH {
+        encode_buffer.clear();
+        encode_buffer.shrink_to(virtq::MAX_RETAINED_G2H_SCRATCH);
+    }
 
     Ok(())
 }

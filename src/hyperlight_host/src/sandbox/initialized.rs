@@ -189,6 +189,19 @@ impl SmpSandboxBackend {
         }
     }
 
+    fn wake_handle(&self) -> crate::hypervisor::epoch::SmpWakeHandle {
+        match self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(s) => s.wake_handle(),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(s) => s.wake_handle(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(s) => s.wake_handle(),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.wake_handle(),
+        }
+    }
+
     fn exit_stats(&self) -> super::snapshot::KvmSmpExitStats {
         match self {
             #[cfg(all(kvm, target_arch = "x86_64"))]
@@ -1849,6 +1862,16 @@ impl Sandbox {
             Backend::Single(cpu) => cpu.vm.interrupt_handle(),
             #[cfg(smp_backend)]
             Backend::Smp(cpu, _) => cpu.interrupt_handle(),
+        }
+    }
+
+    /// Returns a thread-safe handle for signaling paravirtualized interrupt vectors
+    /// to an active multi-vCPU guest execution epoch.
+    pub fn smp_wake_handle(&self) -> crate::hypervisor::epoch::SmpWakeHandle {
+        match &self.backend {
+            Backend::Single(_) => crate::hypervisor::epoch::SmpWakeHandle::inactive(),
+            #[cfg(smp_backend)]
+            Backend::Smp(cpu, _) => cpu.wake_handle(),
         }
     }
 
