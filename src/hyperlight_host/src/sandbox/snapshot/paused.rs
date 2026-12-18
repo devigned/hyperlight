@@ -84,10 +84,11 @@ pub(crate) const CAP_EXCEPTION_PAYLOAD: u32 = 164;
 pub(crate) const CAP_SREGS2: u32 = 200;
 pub(crate) const CAP_XSAVE2: u32 = 208;
 
-/// KVM paravirtualized steal-time MSR (`0x4B56_4D05`), allowed `READ | WRITE` on
-/// KVM SMP and captured/validated across 1-to-1 `PausedMachine` moves.
+/// KVM paravirtualized steal-time MSR (`0x4B56_4D03` in `asm/kvm_para.h`; note
+/// `0x4B56_4D05` is `MSR_KVM_POLL_CONTROL`), allowed `READ | WRITE` on KVM SMP and
+/// captured/validated across 1-to-1 `PausedMachine` moves.
 #[cfg_attr(not(any(test, target_arch = "x86_64")), allow(dead_code))]
-pub(crate) const MSR_KVM_STEAL_TIME: u32 = 0x4b56_4d05;
+pub(crate) const MSR_KVM_STEAL_TIME: u32 = 0x4b56_4d03;
 
 /// Exact 11-MSR versioned install manifest (`0x3B` `MSR_IA32_TSC_ADJUST` is queried and
 /// asserted zero on capture, then excluded from destination `KVM_SET_MSRS`).
@@ -2310,7 +2311,7 @@ mod tests {
                 .is_err()
         );
 
-        // `[V6-3c]`: Format version v2 + `MSR_KVM_STEAL_TIME` (`0x4b56_4d05`) validation.
+        // `[V6-3c]`: Format version v2 + `MSR_KVM_STEAL_TIME` (`0x4b56_4d03`) validation.
         assert_eq!(PAUSED_MACHINE_FORMAT_VERSION, 2);
         let mut old_ver = base_cfg.clone();
         old_ver.format_version = 1;

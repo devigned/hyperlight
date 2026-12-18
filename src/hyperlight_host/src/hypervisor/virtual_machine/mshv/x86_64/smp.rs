@@ -167,7 +167,13 @@ pub(super) fn mshv_smp_synthetic_features() -> u64 {
     bf.set_hypervisor_present(1);
     bf.set_hv1(1);
     bf.set_access_hypercall_regs(1);
-    bf.set_tb_flush_hypercalls(1);
+    // Keep `tb_flush_hypercalls` disabled (0): under `/dev/mshv` Root Scheduler,
+    // `HvCallFlushVirtualAddress*` blocks inside `MSHV_RUN_VP` waiting for every
+    // initialized VP in the partition, which deadlocks when peer VPs are parked in
+    // userspace (`ParkVcpu` / dormant `ApPool`) or inside `InExit` host calls.
+    // Leaving `tb_flush_hypercalls == 0` clears `RecommendUsingHypercallForRemoteFlush`
+    // (`CPUID.0x40000004:EAX` bit 2) and fails `0x0002`/`0x0003` fast with
+    // `HV_STATUS_ACCESS_DENIED` while keeping `HvCallNotifyLongSpinWait` (`0x10008`) live.
     bf.set_notify_long_spin_wait(1);
     let features = hv_partition_synthetic_processor_features {
         __bindgen_anon_1: bf,
@@ -474,16 +480,15 @@ mod tests {
     };
 
     #[test]
-    fn synthetic_features_enable_hypercall_tlb_flush_and_spin_wait_only() {
+    fn synthetic_features_enable_hypercall_and_spin_wait_without_root_sched_tlb_deadlock() {
         let bits = mshv_smp_synthetic_features();
         let expected = (1u64 << 0)  // hypervisor_present
             | (1u64 << 1)           // hv1
             | (1u64 << 7)           // access_hypercall_regs
-            | (1u64 << 25)          // tb_flush_hypercalls
             | (1u64 << 27); // notify_long_spin_wait
         assert_eq!(bits, expected);
-        // SynIC (bit 4) and synthetic timers (bit 5) remain disabled.
-        assert_eq!(bits & ((1 << 4) | (1 << 5)), 0);
+        // SynIC (bit 4), synthetic timers (bit 5), and `tb_flush_hypercalls` (bit 25) remain disabled.
+        assert_eq!(bits & ((1 << 4) | (1 << 5) | (1 << 25)), 0);
     }
 
     fn mshv_smp_fixture(extra: &[(&str, &str)], args: &[String]) -> Vec<u8> {
@@ -913,6 +918,549 @@ mod tests {
             assert_eq!(sbox.call::<u32>("step", 7u32).unwrap(), 17);
             client.join().unwrap();
             assert_eq!(sbox.call::<u32>("step", 7u32).unwrap(), 18);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86-64 /dev/mshv and a native ELF assembler"]
+    fn mshv_smp_hypercall_tlb_flush_spin_wait_and_user_scratch() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+            let res = FunctionCallResult::new(Ok(smallvec![Value::UInt(0x4d53_4856)]));
+            let pending = PendingMessage::new_result(res, 1, &mut mux).unwrap();
+            let msg = pending.encode(&mut buf).unwrap();
+            std::fs::write(
+                dir.path().join("reply_mshv.bin"),
+                msg.chunks().flatten().copied().collect::<Vec<_>>(),
+            )
+            .unwrap();
+            drop(msg);
+            pending.settle(Ok(())).unwrap();
+        }
+
+        let asm = r#"
+.section .note.hyperlight-features,"a",@note
+.balign 4
+.long 11, 16, 2
+.asciz "Hyperlight"
+.balign 4
+.quad 1
+.long 8, 0
+
+.text
+.global _start, ap_entry, _hyperlight_ap_resume, dispatch, bsp_halt_init, bsp_halt_call
+_start:
+    lea bsp_stack_top(%rip), %rsp
+    lea bsp_tables(%rip), %rdi
+    call setup_tables
+    call c_bsp_boot
+    ud2
+
+dispatch:
+    lea bsp_tables(%rip), %rdi
+    call setup_tables
+    call c_bsp_call
+    ud2
+
+bsp_halt_init:
+    mov %rsi, %rsp
+    mov %edi, %eax
+    outl %eax, $108
+    ud2
+
+bsp_halt_call:
+    xor %eax, %eax
+    outl %eax, $108
+    ud2
+
+ap_entry:
+    mov %rdi, %r12
+    lea ap_tables(%rip), %rdi
+    imul $4352, %r12, %rax
+    add %rax, %rdi
+    call setup_tables
+    mov %r12, %rdi
+    call c_ap_boot
+    ud2
+
+_hyperlight_ap_resume:
+    mov %cr3, %rax
+    mov %rax, %cr3
+    sti
+    nop
+    cli
+    xor %eax, %eax
+    outl %eax, $112
+    jmp _hyperlight_ap_resume
+
+setup_tables:
+    movabs $0x00af9b000000ffff, %rax
+    mov %rax, 8(%rdi)
+    movabs $0x00cf93000000ffff, %rax
+    mov %rax, 16(%rdi)
+    lea 64(%rdi), %rax
+    movw $103, 24(%rdi)
+    mov %ax, 26(%rdi)
+    shr $16, %rax
+    mov %al, 28(%rdi)
+    movb $0x89, 29(%rdi)
+    mov %ah, 31(%rdi)
+    shr $16, %rax
+    mov %eax, 32(%rdi)
+    movw $104, 166(%rdi)
+    sub $16, %rsp
+    movw $39, (%rsp)
+    mov %rdi, 2(%rsp)
+    lgdt (%rsp)
+    mov $16, %eax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    mov $24, %eax
+    ltr %ax
+    lea 256(%rdi), %rdi
+    lea on_f4(%rip), %rax
+    mov %ax, 0xf40(%rdi)
+    movw $8, 0xf42(%rdi)
+    movb $0x8e, 0xf45(%rdi)
+    shr $16, %rax
+    mov %ax, 0xf46(%rdi)
+    shr $16, %rax
+    mov %eax, 0xf48(%rdi)
+
+    movw $4095, (%rsp)
+    mov %rdi, 2(%rsp)
+    lidt (%rsp)
+    add $16, %rsp
+    pushq $8
+    lea 1f(%rip), %rax
+    push %rax
+    lretq
+1:
+    ret
+
+on_f4:
+    lock incl bsp_f4_irqs(%rip)
+    push %rax
+    mov $0xfee000b0, %eax
+    movl $0, (%rax)
+    pop %rax
+    iretq
+
+.section .rodata
+.global reply_mshv, reply_mshv_len
+reply_mshv: .incbin "reply_mshv.bin"
+reply_mshv_end:
+.balign 4
+reply_mshv_len: .long reply_mshv_end - reply_mshv
+
+.data
+.global bsp_f4_irqs
+.balign 4
+bsp_f4_irqs: .long 0
+
+.bss
+.balign 16
+.global stacks, bsp_stack_top
+stacks: .skip 8 * 4096
+.skip 8192
+bsp_stack_top:
+.balign 64
+bsp_tables: .skip 4352
+ap_tables: .skip 8 * 4352
+"#;
+
+        let c_src = r#"
+#include <stdint.h>
+
+#define META_TOP_END UINT64_C(0xfffffffffffff000)
+#define SCRATCH_OFFSET UINT64_C(0xffffffeffffff000)
+#define RING_OFF UINT64_C(0x22000)
+#define HV_X64_MSR_GUEST_OS_ID 0x40000000u
+#define HV_X64_MSR_HYPERCALL   0x40000001u
+
+extern const unsigned char reply_mshv[];
+extern const uint32_t reply_mshv_len;
+extern void ap_entry(void);
+extern void _hyperlight_ap_resume(void);
+extern void dispatch(void);
+extern void bsp_halt_init(uint64_t entry, uint64_t sp) __attribute__((noreturn));
+extern void bsp_halt_call(void) __attribute__((noreturn));
+extern unsigned char stacks[];
+extern unsigned char bsp_stack_top[];
+
+struct desc { uint64_t addr; uint32_t len; uint16_t id, flags; };
+struct hv_flush_vas {
+    uint64_t address_space;
+    uint64_t flags;
+    uint64_t processor_mask;
+};
+struct hv_flush_list {
+    uint64_t address_space;
+    uint64_t flags;
+    uint64_t processor_mask;
+    uint64_t gva_list[1];
+};
+
+static volatile uint32_t ap_checked;
+static volatile uint32_t release_aps;
+static volatile uint64_t hc_gva_saved;
+static uint64_t percpu_slots[8];
+
+static inline void outl_port(uint16_t port, uint32_t val) {
+    __asm__ volatile ("outl %0, %1" :: "a"(val), "Nd"(port) : "memory");
+}
+static inline void wrmsr64(uint32_t msr, uint64_t val) {
+    uint32_t lo = (uint32_t)val, hi = (uint32_t)(val >> 32);
+    __asm__ volatile ("wrmsr" :: "c"(msr), "a"(lo), "d"(hi) : "memory");
+}
+static inline uint64_t rdmsr64(uint32_t msr) {
+    uint32_t lo, hi;
+    __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
+static inline void cpuid_leaf(uint32_t leaf, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
+    uint32_t idx = 0;
+    __asm__ volatile ("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(idx));
+}
+static inline uint64_t hv_do_hypercall(uint64_t hc_gva, uint64_t ctl, uint64_t in_gpa_or_rdx, uint64_t out_gpa_or_r8) {
+    uint64_t status;
+    __asm__ volatile (
+        "call *%[page]"
+        : "=a"(status), "+c"(ctl), "+d"(in_gpa_or_rdx), "+r"(out_gpa_or_r8)
+        : [page] "r"(hc_gva)
+        : "r9", "r10", "r11", "cc", "memory"
+    );
+    return status;
+}
+
+static uint64_t meta(unsigned off) {
+    return *(const uint64_t *)(META_TOP_END - off);
+}
+static uint64_t scratch_base_gpa(void) {
+    return UINT64_C(0x1000000000) - meta(0x08);
+}
+static uint64_t align_up(uint64_t n, unsigned a) {
+    return (n + a - 1) & -(uint64_t)a;
+}
+static uint64_t arena(void) { return meta(0x38) + SCRATCH_OFFSET; }
+static uint64_t ring_stride(unsigned off) { return align_up(16 * meta(off) + 8, 16); }
+static uint64_t start_offset(void) {
+    return align_up(meta(0x70) * ring_stride(0x40) + ring_stride(0x58), 64);
+}
+static uintptr_t start_block(unsigned id) {
+    return arena() + start_offset() + 64 * id;
+}
+static volatile uint64_t *ipi_ctl_ptr(unsigned id) {
+    return (volatile uint64_t *)(start_block(0) + 64 * meta(0x70) + 64 * (uint64_t)id);
+}
+
+static void make_scratch_page_rx(uint64_t gpa, uint64_t gva) {
+    uint64_t table;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(table));
+    for (unsigned shift = 39; shift > 12; shift -= 9) {
+        uint64_t *entries = (uint64_t *)(table + SCRATCH_OFFSET);
+        uint64_t entry = entries[(gva >> shift) & 511];
+        if (!(entry & 1) || (entry & 128))
+            __builtin_trap();
+        /* Clear NX on intermediate table entries so leaf execution is permitted! */
+        if (entry & (UINT64_C(1) << 63)) {
+            entry &= ~(UINT64_C(1) << 63);
+            entries[(gva >> shift) & 511] = entry;
+        }
+        table = entry & UINT64_C(0x000ffffffffff000);
+    }
+    uint64_t *ptes = (uint64_t *)(table + SCRATCH_OFFSET);
+    /* Stage-1 strict W^X: Present (1), RW = 0, NX = 0! */
+    ptes[(gva >> 12) & 511] = gpa | 1;
+    __asm__ volatile ("invlpg (%0)" :: "r"(gva) : "memory");
+}
+
+void c_ap_boot(uint64_t id) {
+    __atomic_add_fetch(&ap_checked, 1, __ATOMIC_ACQ_REL);
+    while (!__atomic_load_n(&release_aps, __ATOMIC_ACQUIRE))
+        __asm__ volatile ("pause" ::: "memory");
+    ipi_ctl_ptr((unsigned)id)[2] = 0;
+    outl_port(112, 0);
+    __builtin_trap();
+}
+
+void c_bsp_boot(void) {
+    unsigned n = (unsigned)meta(0x70);
+    uint32_t a, b, c, d;
+    cpuid_leaf(0x40000000u, &a, &b, &c, &d);
+    /* "Microsoft Hv" */
+    if (a < 0x40000004u || b != 0x7263694du || c != 0x666f736fu || d != 0x76482074u)
+        __builtin_trap();
+    cpuid_leaf(0x40000003u, &a, &b, &c, &d);
+    /* AccessHypercallMsrs = EAX bit 5 */
+    if ((a & (1u << 5)) == 0)
+        __builtin_trap();
+    cpuid_leaf(0x40000004u, &a, &b, &c, &d);
+    /* RecommendUsingHypercallForRemoteFlush (EAX bit 2) MUST be 0 under MSHV Root
+     * Scheduler so guests never deadlock HvCallFlushVirtualAddress* on parked VPs! */
+    if ((a & (1u << 2)) != 0)
+        __builtin_trap();
+
+    /* Carve two 4 KiB scratch frames: one R+X hypercall stub page, one R+W GPA flush input page. */
+    uint64_t *alloc = (uint64_t *)(META_TOP_END - 0x10);
+    uint64_t hc_gpa = *alloc;
+    *alloc += 4096;
+    uint64_t flush_gpa = *alloc;
+    *alloc += 4096;
+    uint64_t hc_gva = hc_gpa + SCRATCH_OFFSET;
+    make_scratch_page_rx(hc_gpa, hc_gva);
+
+    wrmsr64(HV_X64_MSR_GUEST_OS_ID, (UINT64_C(1) << 48) | (UINT64_C(1) << 16) | 1u);
+    wrmsr64(HV_X64_MSR_HYPERCALL, hc_gpa | 1u);
+    if ((rdmsr64(HV_X64_MSR_HYPERCALL) & 1u) == 0)
+        __builtin_trap();
+    if (*(const volatile uint8_t *)hc_gva == 0)
+        __builtin_trap();
+
+    hc_gva_saved = hc_gva;
+
+    for (unsigned id = 1; id < n; ++id) {
+        volatile uint64_t *blk = (volatile uint64_t *)start_block(id);
+        blk[0] = (uint64_t)(uintptr_t)ap_entry;
+        blk[1] = (uint64_t)(uintptr_t)_hyperlight_ap_resume;
+        blk[2] = (uint64_t)(uintptr_t)(stacks + (uintptr_t)id * 4096);
+        blk[3] = (uint64_t)(uintptr_t)&percpu_slots[id];
+        blk[4] = 0;
+        outl_port(110, id);
+    }
+    while (__atomic_load_n(&ap_checked, __ATOMIC_ACQUIRE) != n - 1)
+        __asm__ volatile ("pause" ::: "memory");
+
+    /* Part A (all VPs active in MSHV_RUN_VP): GPA-backed HvCallFlushVirtualAddressSpace
+     * (0x0002) + rep HvCallFlushVirtualAddressList (0x0003) return HV_STATUS_SUCCESS (0)
+     * across 2, 4, and 8 vCPUs with 0 PORT_SEND_IPI exits! */
+    uint64_t peer_mask = ((UINT64_C(1) << n) - 1u) & ~UINT64_C(1);
+    volatile struct hv_flush_vas *vas =
+        (volatile struct hv_flush_vas *)(flush_gpa + SCRATCH_OFFSET);
+    vas->address_space = 0;
+    vas->flags = 0x2u;
+    vas->processor_mask = peer_mask;
+    {
+        uint64_t ctl = 0x0002u, rdx = flush_gpa, st_vas;
+        register uint64_t r8_out __asm__("r8") = 0;
+        __asm__ volatile (
+            "call *%[page]"
+            : "=a"(st_vas), "+c"(ctl), "+d"(rdx), "+r"(r8_out)
+            : [page] "r"(hc_gva)
+            : "r9", "r10", "r11", "cc", "memory"
+        );
+        if ((st_vas & 0xffffu) != 0)
+            __builtin_trap();
+    }
+    volatile struct hv_flush_list *fl =
+        (volatile struct hv_flush_list *)(flush_gpa + SCRATCH_OFFSET);
+    fl->address_space = 0;
+    fl->flags = 0x2u;
+    fl->processor_mask = peer_mask;
+    fl->gva_list[0] = hc_gva & ~UINT64_C(0xfff);
+    {
+        uint64_t ctl = 0x0003u | (UINT64_C(1) << 32), rdx = flush_gpa, st_list;
+        register uint64_t r8_out __asm__("r8") = 0;
+        __asm__ volatile (
+            "call *%[page]"
+            : "=a"(st_list), "+c"(ctl), "+d"(rdx), "+r"(r8_out)
+            : [page] "r"(hc_gva)
+            : "r9", "r10", "r11", "cc", "memory"
+        );
+        if ((st_list & 0xffffu) != 0)
+            __builtin_trap();
+    }
+
+    /* Release APs to park in host userspace, then verify fast HvCallNotifyLongSpinWait
+     * (0x10008) succeeds in L0 Hyper-V even while peer VPs are parked! */
+    __atomic_store_n(&release_aps, 1, __ATOMIC_RELEASE);
+    register uint64_t r8_zero __asm__("r8") = 0;
+    uint64_t st_spin;
+    {
+        uint64_t ctl = 0x10008u, rdx = 256u;
+        __asm__ volatile (
+            "call *%[page]"
+            : "=a"(st_spin), "+c"(ctl), "+d"(rdx), "+r"(r8_zero)
+            : [page] "r"(hc_gva)
+            : "r9", "r10", "r11", "cc", "memory"
+        );
+    }
+    if ((st_spin & 0xffffu) != 0)
+        __builtin_trap();
+
+    /* Record diagnostic success marker in user scratch at RING_OFF. */
+    volatile uint32_t *ring_hdr =
+        (volatile uint32_t *)(scratch_base_gpa() + RING_OFF + SCRATCH_OFFSET);
+    ring_hdr[0] = 0x48535247u;
+    ring_hdr[1] = n;
+
+    uint64_t ring = arena() + ring_stride(0x40);
+    volatile struct desc *q = (volatile struct desc *)ring;
+    uint64_t pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096) + meta(0x48) * 4096;
+    unsigned cap = (unsigned)meta(0x58);
+    if (cap > 8) cap = 8;
+    for (unsigned i = 0; i < cap; ++i) {
+        q[i].addr = pool + i * meta(0x68);
+        q[i].len = meta(0x68);
+        q[i].id = i;
+        __atomic_store_n(&q[i].flags, 0x82, __ATOMIC_RELEASE);
+    }
+    *(volatile uint64_t *)align_up(ring + 16 * meta(0x58) + 8, 8) = 1;
+    bsp_halt_init((uint64_t)(uintptr_t)dispatch, (uint64_t)(uintptr_t)bsp_stack_top);
+}
+
+void c_bsp_call(void) {
+    unsigned n = (unsigned)meta(0x70);
+    uint64_t ring = arena() + ring_stride(0x40);
+    volatile struct desc *h2g = (volatile struct desc *)ring;
+    uint64_t pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096);
+    const volatile unsigned char *in =
+        (const volatile unsigned char *)(pool + meta(0x48) * 4096);
+    uint32_t cid = *(const volatile uint32_t *)(in + 4);
+    uint16_t old_flags = __atomic_load_n(&h2g[0].flags, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&h2g[0].flags, (old_flags & 0x8000) ? 0x8080 : 0x0000, __ATOMIC_RELEASE);
+
+    /* Repeat fast HvCallNotifyLongSpinWait during call while APs are dormant/parked,
+     * and wait on UserScratchHandle + 0xf4! */
+    {
+        uint64_t ctl = 0x10008u, rdx = 512u, st_spin;
+        register uint64_t r8_out __asm__("r8") = 0;
+        __asm__ volatile (
+            "call *%[page]"
+            : "=a"(st_spin), "+c"(ctl), "+d"(rdx), "+r"(r8_out)
+            : [page] "r"(hc_gva_saved)
+            : "r9", "r10", "r11", "cc", "memory"
+        );
+        if ((st_spin & 0xffffu) != 0)
+            __builtin_trap();
+    }
+
+    volatile uint32_t *ring_hdr =
+        (volatile uint32_t *)(scratch_base_gpa() + RING_OFF + SCRATCH_OFFSET);
+    ipi_ctl_ptr(0)[2] = 0;
+    __asm__ volatile ("cli" ::: "memory");
+    while (__atomic_load_n(&ring_hdr[2], __ATOMIC_ACQUIRE) == 0) {
+        outl_port(112, 0);
+        __asm__ volatile ("sti; nop; cli" ::: "memory");
+    }
+    __atomic_store_n(&ring_hdr[3], 0x5afe0000u + n, __ATOMIC_RELEASE);
+
+    volatile struct desc *g2h = (volatile struct desc *)arena();
+    volatile unsigned char *out = (volatile unsigned char *)pool;
+    for (unsigned j = 0; j < reply_mshv_len; ++j)
+        out[j] = reply_mshv[j];
+    *(volatile uint32_t *)(out + 4) = cid;
+    g2h->addr = pool;
+    g2h->len = reply_mshv_len;
+    g2h->id = 0;
+    __atomic_store_n(&g2h->flags, 0x80, __ATOMIC_RELEASE);
+    bsp_halt_call();
+}
+"#;
+
+        std::fs::write(dir.path().join("boot.S"), asm).unwrap();
+        std::fs::write(dir.path().join("guest.c"), c_src).unwrap();
+        let elf_out = dir.path().join("mshv_hc.elf");
+        let st = Command::new("cc")
+            .current_dir(dir.path())
+            .args([
+                "-O2",
+                "-ffreestanding",
+                "-fno-pie",
+                "-fno-stack-protector",
+                "-mno-red-zone",
+                "-nostdlib",
+                "-static",
+                "-no-pie",
+                "-Wl,--build-id=none",
+                "-o",
+            ])
+            .arg(&elf_out)
+            .arg("boot.S")
+            .arg("guest.c")
+            .output()
+            .unwrap();
+        assert!(
+            st.status.success(),
+            "cc failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let elf = std::fs::read(&elf_out).unwrap();
+
+        for count in [2u32, 4, 8] {
+            let mut sbox = SandboxBuilder::from_bytes(elf.clone())
+                .scratch_size(4 << 20)
+                .num_vcpus(count)
+                .unwrap()
+                .build_mshv_smp(Duration::from_secs(5))
+                .unwrap();
+
+            let boot_stats = sbox.mshv_smp_exit_stats().unwrap();
+            assert_eq!(
+                boot_stats.send_ipi_exits, 0,
+                "MSHV hypercall TLB flush must require 0 PORT_SEND_IPI exits"
+            );
+
+            let (scratch_base, user_limit) = sbox.user_scratch_gpa_bounds();
+            let user_scratch = sbox.user_scratch_handle();
+            let wake = sbox.smp_wake_handle();
+            assert_eq!(user_scratch.gpa_bounds(), Some((scratch_base, user_limit)));
+
+            let (magic, seen_n) = user_scratch
+                .with_user_scratch(0x22_000, 32, |mem, off| {
+                    Ok((mem.read::<u32>(off)?, mem.read::<u32>(off + 4)?))
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!((magic, seen_n), (0x4853_5247, count));
+
+            let done = Arc::new(AtomicBool::new(false));
+            let done_bg = done.clone();
+            let us_bg = user_scratch.clone();
+            let wk_bg = wake.clone();
+            let bg = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut woke = false;
+                while !done_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                    let _ = us_bg
+                        .with_user_scratch(0x22_000, 32, |mem, off| {
+                            mem.store_atomic::<AtomicU32>(off + 8, 1, Ordering::SeqCst)?;
+                            Ok(())
+                        })
+                        .unwrap();
+                    if wk_bg.signal_pv_irq(0, 0xf4).unwrap() {
+                        woke = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(woke);
+            });
+
+            let ret: u32 = sbox.call("step", 7u32).unwrap();
+            done.store(true, Ordering::Release);
+            bg.join().unwrap();
+            assert_eq!(ret, 0x4d53_4856);
+
+            let post_stats = sbox.mshv_smp_exit_stats().unwrap();
+            assert_eq!(post_stats.send_ipi_exits, 0);
+
+            let ack = user_scratch
+                .with_user_scratch(0x22_000, 32, |mem, off| {
+                    Ok(mem.load_atomic::<AtomicU32>(off + 12, Ordering::Acquire)?)
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(ack, 0x5afe_0000 + count);
+
+            drop(sbox);
+            assert_eq!(user_scratch.gpa_bounds(), None);
         }
     }
 }

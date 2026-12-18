@@ -1441,3 +1441,546 @@ def step_work(raw):
         exit_stats.dormant_ap_epochs,
     );
 }
+
+#[test]
+#[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+fn paused_steal_time_sched_yield_and_user_scratch_across_move() {
+    use std::process::Command;
+    use std::sync::atomic::AtomicU32;
+
+    use crate::sandbox::snapshot::paused::{MSR_KVM_STEAL_TIME, PAUSED_MACHINE_FORMAT_VERSION};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut buf = Vec::new();
+    {
+        let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+        let res = FunctionCallResult::new(Ok(smallvec![Value::UInt(0x57ea_1001)]));
+        let pending = PendingMessage::new_result(res, 1, &mut mux).unwrap();
+        let msg = pending.encode(&mut buf).unwrap();
+        std::fs::write(
+            dir.path().join("reply_steal.bin"),
+            msg.chunks().flatten().copied().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        drop(msg);
+        pending.settle(Ok(())).unwrap();
+    }
+
+    let asm = r#"
+.section .note.hyperlight-features,"a",@note
+.balign 4
+.long 11, 16, 2
+.asciz "Hyperlight"
+.balign 4
+.quad 5
+.long 8, 0
+
+.text
+.global _start, ap_entry, _hyperlight_ap_resume, dispatch, bsp_halt_init, bsp_halt_call
+_start:
+    lea bsp_stack_top(%rip), %rsp
+    lea bsp_tables(%rip), %rdi
+    call setup_tables
+    call c_bsp_boot
+    ud2
+
+dispatch:
+    lea bsp_tables(%rip), %rdi
+    call setup_tables
+    call c_bsp_call
+    ud2
+
+bsp_halt_init:
+    mov %rsi, %rsp
+    mov %edi, %eax
+    outl %eax, $108
+    ud2
+
+bsp_halt_call:
+    xor %eax, %eax
+    outl %eax, $108
+    ud2
+
+ap_entry:
+    mov %rdi, %r12
+    lea ap_tables(%rip), %rdi
+    imul $4352, %r12, %rax
+    add %rax, %rdi
+    call setup_tables
+    mov %r12, %rdi
+    call c_ap_boot
+    ud2
+
+_hyperlight_ap_resume:
+    mov %cr3, %rax
+    mov %rax, %cr3
+    call c_ap_check_steal_msr
+    sti
+    nop
+    cli
+    xor %eax, %eax
+    outl %eax, $112
+    jmp _hyperlight_ap_resume
+
+setup_tables:
+    movabs $0x00af9b000000ffff, %rax
+    mov %rax, 8(%rdi)
+    movabs $0x00cf93000000ffff, %rax
+    mov %rax, 16(%rdi)
+    lea 64(%rdi), %rax
+    movw $103, 24(%rdi)
+    mov %ax, 26(%rdi)
+    shr $16, %rax
+    mov %al, 28(%rdi)
+    movb $0x89, 29(%rdi)
+    mov %ah, 31(%rdi)
+    shr $16, %rax
+    mov %eax, 32(%rdi)
+    movw $104, 166(%rdi)
+    sub $16, %rsp
+    movw $39, (%rsp)
+    mov %rdi, 2(%rsp)
+    lgdt (%rsp)
+    mov $16, %eax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %ss
+    mov $24, %eax
+    ltr %ax
+    lea 256(%rdi), %rdi
+    lea on_f1(%rip), %rax
+    mov %ax, 0xf10(%rdi)
+    movw $8, 0xf12(%rdi)
+    movb $0x8e, 0xf15(%rdi)
+    shr $16, %rax
+    mov %ax, 0xf16(%rdi)
+    shr $16, %rax
+    mov %eax, 0xf18(%rdi)
+
+    lea on_f4(%rip), %rax
+    mov %ax, 0xf40(%rdi)
+    movw $8, 0xf42(%rdi)
+    movb $0x8e, 0xf45(%rdi)
+    shr $16, %rax
+    mov %ax, 0xf46(%rdi)
+    shr $16, %rax
+    mov %eax, 0xf48(%rdi)
+
+    movw $4095, (%rsp)
+    mov %rdi, 2(%rsp)
+    lidt (%rsp)
+    add $16, %rsp
+    pushq $8
+    lea 1f(%rip), %rax
+    push %rax
+    lretq
+1:
+    ret
+
+on_f1:
+    lock incl ap_wake_irqs(%rip)
+    push %rax
+    mov $0xfee000b0, %eax
+    movl $0, (%rax)
+    pop %rax
+    iretq
+
+on_f4:
+    lock incl bsp_f4_irqs(%rip)
+    push %rax
+    mov $0xfee000b0, %eax
+    movl $0, (%rax)
+    pop %rax
+    iretq
+
+.section .rodata
+.global reply_steal, reply_steal_len
+reply_steal: .incbin "reply_steal.bin"
+reply_steal_end:
+.balign 4
+reply_steal_len: .long reply_steal_end - reply_steal
+
+.data
+.global ap_wake_irqs, bsp_f4_irqs
+.balign 4
+ap_wake_irqs: .long 0
+bsp_f4_irqs: .long 0
+
+.bss
+.balign 16
+.global stacks, bsp_stack_top
+stacks: .skip 8 * 4096
+.skip 8192
+bsp_stack_top:
+.balign 64
+bsp_tables: .skip 4352
+ap_tables: .skip 8 * 4352
+"#;
+
+    let c_src = r#"
+#include <stdint.h>
+
+#define META_TOP_END UINT64_C(0xfffffffffffff000)
+#define SCRATCH_OFFSET UINT64_C(0xffffffeffffff000)
+#define STEAL_OFF_BSP UINT64_C(0x20000)
+#define STEAL_OFF_AP1 UINT64_C(0x20040)
+#define RING_OFF      UINT64_C(0x22000)
+#define MSR_KVM_STEAL_TIME 0x4b564d03u
+#define KVM_HC_SCHED_YIELD 11u
+
+extern const unsigned char reply_steal[];
+extern const uint32_t reply_steal_len;
+extern volatile uint32_t ap_wake_irqs;
+extern volatile uint32_t bsp_f4_irqs;
+extern void ap_entry(void);
+extern void _hyperlight_ap_resume(void);
+extern void dispatch(void);
+extern void bsp_halt_init(uint64_t entry, uint64_t sp) __attribute__((noreturn));
+extern void bsp_halt_call(void) __attribute__((noreturn));
+extern unsigned char stacks[];
+extern unsigned char bsp_stack_top[];
+
+struct desc { uint64_t addr; uint32_t len; uint16_t id, flags; };
+
+static volatile uint32_t ap_booted;
+static volatile uint32_t ap_resume_checks;
+static volatile uint32_t pv_features;
+static volatile uint32_t call_idx;
+static volatile uint32_t h2g_slot;
+static volatile uint32_t g2h_slot;
+static volatile uint32_t g2h_phase = 0x80;
+static uint64_t percpu_slots[8];
+
+static inline void outl_port(uint16_t port, uint32_t val) {
+    __asm__ volatile ("outl %0, %1" :: "a"(val), "Nd"(port) : "memory");
+}
+static inline void wrmsr64(uint32_t msr, uint64_t val) {
+    uint32_t lo = (uint32_t)val, hi = (uint32_t)(val >> 32);
+    __asm__ volatile ("wrmsr" :: "c"(msr), "a"(lo), "d"(hi) : "memory");
+}
+static inline uint64_t rdmsr64(uint32_t msr) {
+    uint32_t lo, hi;
+    __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
+static inline void cpuid_leaf(uint32_t leaf, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
+    uint32_t idx = 0;
+    __asm__ volatile ("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(idx));
+}
+static inline void kvm_sched_yield(uint64_t apic_id) {
+    uint64_t nr = KVM_HC_SCHED_YIELD;
+    __asm__ volatile ("vmcall" : "+a"(nr) : "b"(apic_id) : "rcx", "memory");
+    if (nr != 0)
+        __builtin_trap();
+}
+
+static uint64_t meta(unsigned off) {
+    return *(const uint64_t *)(META_TOP_END - off);
+}
+static uint64_t scratch_base_gpa(void) {
+    return UINT64_C(0x1000000000) - meta(0x08);
+}
+static uint64_t align_up(uint64_t n, unsigned a) {
+    return (n + a - 1) & -(uint64_t)a;
+}
+static uint64_t arena(void) { return meta(0x38) + SCRATCH_OFFSET; }
+static uint64_t ring_stride(unsigned off) { return align_up(16 * meta(off) + 8, 16); }
+static uint64_t start_offset(void) {
+    return align_up(meta(0x70) * ring_stride(0x40) + ring_stride(0x58), 64);
+}
+static uintptr_t start_block(unsigned id) {
+    return arena() + start_offset() + 64 * id;
+}
+static volatile uint64_t *ipi_ctl_ptr(unsigned id) {
+    return (volatile uint64_t *)(start_block(0) + 64 * meta(0x70) + 64 * (uint64_t)id);
+}
+
+void c_ap_check_steal_msr(void) {
+    uint64_t expected = (scratch_base_gpa() + STEAL_OFF_AP1) | 1;
+    if (rdmsr64(MSR_KVM_STEAL_TIME) != expected)
+        __builtin_trap();
+    __atomic_add_fetch(&ap_resume_checks, 1, __ATOMIC_ACQ_REL);
+}
+
+void c_ap_boot(uint64_t id) {
+    (void)id;
+    uint64_t ap_gpa = scratch_base_gpa() + STEAL_OFF_AP1;
+    wrmsr64(MSR_KVM_STEAL_TIME, ap_gpa | 1);
+    if (rdmsr64(MSR_KVM_STEAL_TIME) != (ap_gpa | 1))
+        __builtin_trap();
+    __atomic_store_n(&ap_booted, 1, __ATOMIC_RELEASE);
+    ipi_ctl_ptr(1)[2] = 0;
+    outl_port(112, 0);
+    __builtin_trap();
+}
+
+void c_bsp_boot(void) {
+    uint32_t a, b, c, d;
+    cpuid_leaf(0x40000000u, &a, &b, &c, &d);
+    /* "KVMKVMKVM\0\0\0" */
+    if (b != 0x4b4d564bu || c != 0x564b4d56u || d != 0x0000004du)
+        __builtin_trap();
+    cpuid_leaf(0x40000001u, &a, &b, &c, &d);
+    /* KVM_FEATURE_STEAL_TIME (bit 5) must be set; KVM_FEATURE_PV_UNHALT (bit 7) masked out! */
+    if ((a & (1u << 5)) == 0 || (a & (1u << 7)) != 0)
+        __builtin_trap();
+    __atomic_store_n(&pv_features, a, __ATOMIC_RELEASE);
+
+    uint64_t bsp_gpa = scratch_base_gpa() + STEAL_OFF_BSP;
+    wrmsr64(MSR_KVM_STEAL_TIME, bsp_gpa | 1);
+    if (rdmsr64(MSR_KVM_STEAL_TIME) != (bsp_gpa | 1))
+        __builtin_trap();
+
+    /* Initialize synthetic HostSockRing slot in user scratch. */
+    volatile uint32_t *ring_hdr =
+        (volatile uint32_t *)(scratch_base_gpa() + RING_OFF + SCRATCH_OFFSET);
+    ring_hdr[0] = 0x48535247u; /* "HSRG" */
+    ring_hdr[1] = 1u;
+
+    volatile uint64_t *blk = (volatile uint64_t *)start_block(1);
+    blk[0] = (uint64_t)(uintptr_t)ap_entry;
+    blk[1] = (uint64_t)(uintptr_t)_hyperlight_ap_resume;
+    blk[2] = (uint64_t)(uintptr_t)(stacks + 4096);
+    blk[3] = (uint64_t)(uintptr_t)&percpu_slots[1];
+    blk[4] = 0;
+    outl_port(110, 1);
+
+    while (!__atomic_load_n(&ap_booted, __ATOMIC_ACQUIRE))
+        __asm__ volatile ("pause" ::: "memory");
+
+    if (a & (1u << 13))
+        kvm_sched_yield(1);
+
+    uint64_t ring = arena() + ring_stride(0x40);
+    volatile struct desc *q = (volatile struct desc *)ring;
+    uint64_t pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096) + meta(0x48) * 4096;
+    unsigned cap = (unsigned)meta(0x58);
+    if (cap > 8) cap = 8;
+    for (unsigned i = 0; i < cap; ++i) {
+        q[i].addr = pool + i * meta(0x68);
+        q[i].len = meta(0x68);
+        q[i].id = i;
+        __atomic_store_n(&q[i].flags, 0x82, __ATOMIC_RELEASE);
+    }
+    *(volatile uint64_t *)align_up(ring + 16 * meta(0x58) + 8, 8) = 1;
+    bsp_halt_init((uint64_t)(uintptr_t)dispatch, (uint64_t)(uintptr_t)bsp_stack_top);
+}
+
+void c_bsp_call(void) {
+    unsigned idx = call_idx++;
+    /* Verify BSP MSR_KVM_STEAL_TIME survives across calls and PausedMachine moves! */
+    uint64_t expected_bsp = (scratch_base_gpa() + STEAL_OFF_BSP) | 1;
+    if (rdmsr64(MSR_KVM_STEAL_TIME) != expected_bsp)
+        __builtin_trap();
+
+    /* Wake AP 1 so AP 1 also verifies its MSR_KVM_STEAL_TIME on warm resume! */
+    uint32_t prev_checks = __atomic_load_n(&ap_resume_checks, __ATOMIC_ACQUIRE);
+    outl_port(111, (0xf1u << 16) | 1u);
+    unsigned spins = 0;
+    while (__atomic_load_n(&ap_resume_checks, __ATOMIC_ACQUIRE) == prev_checks) {
+        __asm__ volatile ("pause" ::: "memory");
+        if ((++spins & 63u) == 0 && (__atomic_load_n(&pv_features, __ATOMIC_RELAXED) & (1u << 13)))
+            kvm_sched_yield(1);
+    }
+
+    unsigned slot = h2g_slot;
+    uint64_t ring = arena() + ring_stride(0x40);
+    volatile struct desc *h2g = (volatile struct desc *)ring;
+    uint64_t pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096);
+    const volatile unsigned char *in =
+        (const volatile unsigned char *)(pool + meta(0x48) * 4096 + slot * meta(0x68));
+    uint32_t cid = *(const volatile uint32_t *)(in + 4);
+    uint16_t old_flags = __atomic_load_n(&h2g[slot].flags, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&h2g[slot].flags, (old_flags & 0x8000) ? 0x8080 : 0x0000, __ATOMIC_RELEASE);
+    unsigned cap = (unsigned)meta(0x58);
+    if (cap > 8) cap = 8;
+    h2g_slot = (slot + 1) % cap;
+
+    /* Wait for host background thread to write ring_hdr[2] == idx + 1 and wake BSP via 0xf4. */
+    volatile uint32_t *ring_hdr =
+        (volatile uint32_t *)(scratch_base_gpa() + RING_OFF + SCRATCH_OFFSET);
+    ipi_ctl_ptr(0)[2] = 0;
+    __asm__ volatile ("cli" ::: "memory");
+    while (__atomic_load_n(&ring_hdr[2], __ATOMIC_ACQUIRE) < idx + 1) {
+        outl_port(112, 0);
+        __asm__ volatile ("sti; nop; cli" ::: "memory");
+    }
+    __atomic_store_n(&ring_hdr[3], 0xac00u + idx + 1, __ATOMIC_RELEASE);
+
+    unsigned g_cap = (unsigned)meta(0x40);
+    unsigned r_slot = g2h_slot;
+    volatile struct desc *g2h = (volatile struct desc *)arena() + r_slot;
+    volatile unsigned char *out = (volatile unsigned char *)pool;
+    for (unsigned j = 0; j < reply_steal_len; ++j)
+        out[j] = reply_steal[j];
+    *(volatile uint32_t *)(out + 4) = cid;
+    g2h->addr = pool;
+    g2h->len = reply_steal_len;
+    g2h->id = r_slot;
+    __atomic_store_n(&g2h->flags, (uint16_t)g2h_phase, __ATOMIC_RELEASE);
+    if (r_slot + 1 == g_cap) {
+        g2h_slot = 0;
+        g2h_phase ^= 0x8080;
+    } else {
+        g2h_slot = r_slot + 1;
+    }
+    bsp_halt_call();
+}
+"#;
+
+    std::fs::write(dir.path().join("boot.S"), asm).unwrap();
+    std::fs::write(dir.path().join("guest.c"), c_src).unwrap();
+    let elf_out = dir.path().join("steal_move.elf");
+    let st = Command::new("cc")
+        .current_dir(dir.path())
+        .args([
+            "-O2",
+            "-ffreestanding",
+            "-fno-pie",
+            "-fno-stack-protector",
+            "-mno-red-zone",
+            "-nostdlib",
+            "-static",
+            "-no-pie",
+            "-Wl,--build-id=none",
+            "-o",
+        ])
+        .arg(&elf_out)
+        .arg("boot.S")
+        .arg("guest.c")
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "cc failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let elf = std::fs::read(&elf_out).unwrap();
+
+    let timeout = Duration::from_secs(5);
+    let make_funcs = || {
+        let mut f = HostFunctions::empty();
+        let tsc_hz = host_tsc_hz();
+        f.register_concurrent_host_function("GetTscHz", move || Ok(tsc_hz))
+            .unwrap();
+        f
+    };
+
+    let mut sb = SandboxBuilder::from_bytes(elf)
+        .num_vcpus(2)
+        .unwrap()
+        .scratch_size(4 << 20)
+        .host_functions(make_funcs())
+        .build_kvm_smp(timeout)
+        .unwrap();
+
+    let (scratch_base, user_limit) = sb.user_scratch_gpa_bounds();
+    assert!(user_limit > 0x30_000);
+    let user_scratch = sb.user_scratch_handle();
+    let wake = sb.smp_wake_handle();
+    assert_eq!(user_scratch.gpa_bounds(), Some((scratch_base, user_limit)));
+
+    // Stopped-epoch read of KVM steal-time structs populated by kernel `record_steal_time`:
+    // `struct kvm_steal_time` (`asm/kvm_para.h`) has `u64 steal` at 0 and `u32 version` at 8.
+    let (ver0, ver1, magic) = user_scratch
+        .with_user_scratch(0x20_000, 0x2100, |mem, off| {
+            let v0 = mem.load_atomic::<AtomicU32>(off + 8, Ordering::Acquire)?;
+            let v1 = mem.load_atomic::<AtomicU32>(off + 0x40 + 8, Ordering::Acquire)?;
+            let m = mem.read::<u32>(off + 0x2000)?;
+            Ok((v0, v1, m))
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        ver0 >= 2 && ver0.is_multiple_of(2),
+        "BSP steal_time.version={ver0}"
+    );
+    assert!(
+        ver1 >= 2 && ver1.is_multiple_of(2),
+        "AP1 steal_time.version={ver1}"
+    );
+    assert_eq!(magic, 0x4853_5247);
+
+    let drive_call = |sbox: &mut Sandbox, seq: u32| {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = done.clone();
+        let us_bg = user_scratch.clone();
+        let wk_bg = wake.clone();
+        let bg = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut woke = false;
+            while !done_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                let _ = us_bg
+                    .with_user_scratch(0x22_000, 32, |mem, off| {
+                        mem.store_atomic::<AtomicU32>(off + 8, seq, Ordering::SeqCst)?;
+                        Ok(())
+                    })
+                    .unwrap();
+                if wk_bg.signal_pv_irq(0, 0xf4).unwrap() {
+                    woke = true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(woke, "never observed active KVM SMP epoch on call {seq}");
+        });
+        let ret: u32 = sbox.call("step", 7u32).unwrap();
+        done.store(true, Ordering::Release);
+        bg.join().unwrap();
+        assert_eq!(ret, 0x57ea_1001);
+        let ack = user_scratch
+            .with_user_scratch(0x22_000, 32, |mem, off| {
+                Ok(mem.load_atomic::<AtomicU32>(off + 12, Ordering::Acquire)?)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack, 0xac00 + seq);
+    };
+
+    drive_call(&mut sb, 1);
+
+    // Pause -> inspect PausedMachine v2 + 11-MSR manifest -> resume -> in-place live move!
+    let paused = sb.pause_kvm_smp().unwrap();
+    assert_eq!(user_scratch.gpa_bounds(), None);
+    assert!(
+        user_scratch
+            .with_user_scratch(0x22_000, 16, |_, _| Ok(()))
+            .unwrap()
+            .is_none()
+    );
+    {
+        let inner = paused.inner_ref().unwrap();
+        assert_eq!(inner.config.format_version, PAUSED_MACHINE_FORMAT_VERSION);
+        assert_eq!(inner.config.vcpus[0].msrs.len(), 11);
+        let bsp_st = inner.config.vcpus[0]
+            .msrs
+            .iter()
+            .find(|e| e.index == MSR_KVM_STEAL_TIME)
+            .unwrap()
+            .data;
+        let ap1_st = inner.config.vcpus[1]
+            .msrs
+            .iter()
+            .find(|e| e.index == MSR_KVM_STEAL_TIME)
+            .unwrap()
+            .data;
+        assert_eq!(bsp_st, (scratch_base + 0x20_000) | 1);
+        assert_eq!(ap1_st, (scratch_base + 0x20_040) | 1);
+    }
+
+    sb.resume_paused_kvm_smp(paused).unwrap();
+    assert_eq!(user_scratch.generation(), 1);
+    sb.move_kvm_smp().unwrap();
+    assert_eq!(user_scratch.generation(), 2);
+
+    // Call 2 on the moved VM using the pre-move UserScratchHandle & SmpWakeHandle!
+    drive_call(&mut sb, 2);
+
+    drop(sb);
+    assert_eq!(user_scratch.gpa_bounds(), None);
+    assert!(
+        user_scratch
+            .with_user_scratch(0x22_000, 16, |_, _| Ok(()))
+            .unwrap()
+            .is_none()
+    );
+}
