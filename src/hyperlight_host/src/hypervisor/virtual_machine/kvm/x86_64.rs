@@ -378,6 +378,12 @@ impl KvmVm {
                     entry.eax &= !0xff;
                     entry.eax |= hyperlight_common::layout::SCRATCH_TOP_GPA.ilog2() + 1;
                 }
+                // Preserve `KVM_FEATURE_STEAL_TIME` (bit 5) and `KVM_FEATURE_PV_SCHED_YIELD`
+                // (bit 13) from `get_supported_cpuid`, while masking `KVM_FEATURE_PV_UNHALT`
+                // (bit 7) since SMP vCPUs park via `ParkVcpu` rather than `HLT`.
+                0x4000_0001 => {
+                    entry.eax &= !(1 << 7);
+                }
                 _ => {}
             }
         }

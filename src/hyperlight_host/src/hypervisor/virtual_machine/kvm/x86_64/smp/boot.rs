@@ -2759,7 +2759,7 @@ impl SmpSandbox {
                 regs_and_sregs2.push((super::regs_to_paused(&regs), raw));
             }
 
-            // Step 5: `XCRS`, `max(4096, xsave2_len)` `XSAVE2`, `DEBUGREGS`, 10-MSR manifest + `0x3B == 0`,
+            // Step 5: `XCRS`, `max(4096, xsave2_len)` `XSAVE2`, `DEBUGREGS`, 11-MSR manifest + `0x3B == 0`,
             // recorded `CPUID2`, and per-vCPU `KVM_GET_TSC_KHZ` + `KVM_VCPU_TSC_OFFSET`.
             let mut query_indices = Vec::with_capacity(STOPPED_MOVE_MSR_MANIFEST.len() + 2);
             query_indices.extend_from_slice(&STOPPED_MOVE_MSR_MANIFEST);
@@ -3048,7 +3048,7 @@ impl SmpSandbox {
         }
 
         // Step 3: Per-vCPU `SREGS2`, `XCRS`, `max(4096, xsave2_len)` `XSAVE`,
-        // 10-MSR manifest (excluding `0x3B`), `DEBUGREGS`, then `REGS`.
+        // 11-MSR manifest (excluding `0x3B`), `DEBUGREGS`, then `REGS`.
         for (id, (fd, vcpu_cfg)) in fds.iter().zip(&inner.config.vcpus).enumerate() {
             // SAFETY: `kvm_sregs2` is a 320-byte plain C struct, and `validate_with_image` checked `sregs2_bytes.len() == 320`.
             let sregs2: kvm_sregs2 = unsafe {

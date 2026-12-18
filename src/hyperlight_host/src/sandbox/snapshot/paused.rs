@@ -34,7 +34,7 @@ pub(crate) const MT_PAUSED_MACHINE_SCRATCH_V1: &str =
     "application/vnd.hyperlight.paused-machine.scratch.v1";
 
 /// Schema version for [`PausedMachineConfig`].
-pub const PAUSED_MACHINE_FORMAT_VERSION: u32 = 1;
+pub const PAUSED_MACHINE_FORMAT_VERSION: u32 = 2;
 
 /// Architectural `RFLAGS.TF` single-step flag forbidden across scalar `OUT` completion.
 #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
@@ -84,20 +84,26 @@ pub(crate) const CAP_EXCEPTION_PAYLOAD: u32 = 164;
 pub(crate) const CAP_SREGS2: u32 = 200;
 pub(crate) const CAP_XSAVE2: u32 = 208;
 
-/// Exact 10-MSR versioned install manifest (`0x3B` `MSR_IA32_TSC_ADJUST` is queried and
+/// KVM paravirtualized steal-time MSR (`0x4B56_4D05`), allowed `READ | WRITE` on
+/// KVM SMP and captured/validated across 1-to-1 `PausedMachine` moves.
+#[cfg_attr(not(any(test, target_arch = "x86_64")), allow(dead_code))]
+pub(crate) const MSR_KVM_STEAL_TIME: u32 = 0x4b56_4d05;
+
+/// Exact 11-MSR versioned install manifest (`0x3B` `MSR_IA32_TSC_ADJUST` is queried and
 /// asserted zero on capture, then excluded from destination `KVM_SET_MSRS`).
 #[cfg(any(test, target_arch = "x86_64"))]
-pub(crate) const STOPPED_MOVE_MSR_MANIFEST: [u32; 10] = [
-    0xc000_0103, // MSR_TSC_AUX
-    0xc000_0081, // MSR_STAR
-    0xc000_0082, // MSR_LSTAR
-    0xc000_0084, // MSR_SFMASK
-    0xc000_0083, // MSR_CSTAR
-    0x0000_0174, // MSR_SYSENTER_CS
-    0x0000_0175, // MSR_SYSENTER_ESP
-    0x0000_0176, // MSR_SYSENTER_EIP
-    0xc000_0102, // MSR_KERNEL_GS_BASE
-    0x0000_0277, // MSR_PAT
+pub(crate) const STOPPED_MOVE_MSR_MANIFEST: [u32; 11] = [
+    0xc000_0103,        // MSR_TSC_AUX
+    0xc000_0081,        // MSR_STAR
+    0xc000_0082,        // MSR_LSTAR
+    0xc000_0084,        // MSR_SFMASK
+    0xc000_0083,        // MSR_CSTAR
+    0x0000_0174,        // MSR_SYSENTER_CS
+    0x0000_0175,        // MSR_SYSENTER_ESP
+    0x0000_0176,        // MSR_SYSENTER_EIP
+    0xc000_0102,        // MSR_KERNEL_GS_BASE
+    0x0000_0277,        // MSR_PAT
+    MSR_KVM_STEAL_TIME, // MSR_KVM_STEAL_TIME
 ];
 
 /// `MSR_IA32_TSC_ADJUST` (`0x3B`), asserted zero on source and readback, excluded from `SET_MSRS`.
@@ -1645,7 +1651,7 @@ impl PausedMachineConfig {
                 ));
             }
 
-            // Step 5: XCRS, dynamic XSAVE2, DEBUGREGS, exact 10-MSR manifest, and `0x3B == 0`.
+            // Step 5: XCRS, dynamic XSAVE2, DEBUGREGS, exact 11-MSR manifest, and `0x3B == 0`.
             if vcpu.xcrs_flags != 0
                 || vcpu.debug_regs.flags != 0
                 || vcpu.xsave_words.len() != expected_xsave_words
@@ -1671,6 +1677,37 @@ impl PausedMachineConfig {
                     return Err(invalid(
                         "MSR manifest mismatch or forbidden MSR_IA32_TSC_ADJUST present",
                     ));
+                }
+                let steal_time = vcpu
+                    .msrs
+                    .iter()
+                    .find(|e| e.index == MSR_KVM_STEAL_TIME)
+                    .map_or(0, |e| e.data);
+                if steal_time != 0 {
+                    let scratch_base =
+                        hyperlight_common::layout::scratch_base_gpa(self.scratch_size);
+                    let scratch_user_end =
+                        scratch_base + expected_layout.arena_scratch_offset() as u64;
+                    let gpa = steal_time & !0x3f;
+                    let Some(end_incl) = gpa.checked_add(63) else {
+                        return Err(invalid("MSR_KVM_STEAL_TIME GPA overflows"));
+                    };
+                    let overlaps_xapic =
+                        gpa < XAPIC_BASE_GPA + PAGE_SIZE as u64 && end_incl >= XAPIC_BASE_GPA;
+                    let in_user_scratch = gpa >= scratch_base && end_incl < scratch_user_end;
+                    let in_writable_image =
+                        contains(gpa, true, false) && contains(end_incl, true, false);
+                    if (steal_time & 1) == 0
+                        || (steal_time & 0x3e) != 0
+                        || gpa == 0
+                        || gpa >= (1u64 << 47)
+                        || overlaps_xapic
+                        || (!in_user_scratch && !in_writable_image)
+                    {
+                        return Err(invalid(
+                            "MSR_KVM_STEAL_TIME must be 0 or enabled at a 64B-aligned writable guest RAM GPA",
+                        ));
+                    }
                 }
             }
             khz_vec.push(vcpu.tsc_khz);
@@ -2272,6 +2309,57 @@ mod tests {
                 .validate_with_image(&layout, elf_sha256, true, None, seg_contains)
                 .is_err()
         );
+
+        // `[V6-3c]`: Format version v2 + `MSR_KVM_STEAL_TIME` (`0x4b56_4d05`) validation.
+        assert_eq!(PAUSED_MACHINE_FORMAT_VERSION, 2);
+        let mut old_ver = base_cfg.clone();
+        old_ver.format_version = 1;
+        assert!(
+            old_ver
+                .validate_with_image(&layout, elf_sha256, true, None, seg_contains)
+                .is_err()
+        );
+
+        let scratch_base = hyperlight_common::layout::scratch_base_gpa(layout.get_scratch_size());
+        let arena_gpa = scratch_base + layout.arena_scratch_offset() as u64;
+        let steal_idx = STOPPED_MOVE_MSR_MANIFEST
+            .iter()
+            .position(|&m| m == MSR_KVM_STEAL_TIME)
+            .unwrap();
+
+        let mut steal_scratch_ok = base_cfg.clone();
+        steal_scratch_ok.vcpus[0].msrs[steal_idx].data = (scratch_base + 0x1000) | 1;
+        steal_scratch_ok.vcpus[1].msrs[steal_idx].data = (scratch_base + 0x1040) | 1;
+        steal_scratch_ok
+            .validate_with_image(&layout, elf_sha256, true, None, seg_contains)
+            .unwrap();
+
+        let mut steal_bss_ok = base_cfg.clone();
+        steal_bss_ok.vcpus[0].msrs[steal_idx].data = 0x8100 | 1;
+        steal_bss_ok
+            .validate_with_image(&layout, elf_sha256, true, None, seg_contains)
+            .unwrap();
+
+        for bad_steal in [
+            scratch_base + 0x1000,       // nonzero without enable bit 0
+            (scratch_base + 0x1020) | 1, // not 64-byte-aligned
+            (scratch_base + 0x1002) | 1, // reserved bit in [5:1]
+            arena_gpa | 1,               // overlaps TransportArena
+            (arena_gpa - 32) | 1,        // straddles into TransportArena
+            0x4100 | 1,                  // read-only .text
+            0x5100 | 1,                  // read-only .rodata
+            XAPIC_BASE_GPA | 1,          // xAPIC MMIO page
+            (1u64 << 47) | 1,            // outside 47-bit guest address space
+        ] {
+            let mut bad_cfg = base_cfg.clone();
+            bad_cfg.vcpus[0].msrs[steal_idx].data = bad_steal;
+            assert!(
+                bad_cfg
+                    .validate_with_image(&layout, elf_sha256, true, None, seg_contains)
+                    .is_err(),
+                "expected MSR_KVM_STEAL_TIME={bad_steal:#x} to be rejected"
+            );
+        }
 
         let mut orphan_payload = pending_exn.clone();
         orphan_payload.vcpus[1].events.exception_pending = 0;

@@ -162,6 +162,20 @@ impl Drop for Registered<'_> {
     }
 }
 
+pub(super) fn mshv_smp_synthetic_features() -> u64 {
+    let mut bf = mshv_bindings::hv_partition_synthetic_processor_features__bindgen_ty_1::default();
+    bf.set_hypervisor_present(1);
+    bf.set_hv1(1);
+    bf.set_access_hypercall_regs(1);
+    bf.set_tb_flush_hypercalls(1);
+    bf.set_notify_long_spin_wait(1);
+    let features = hv_partition_synthetic_processor_features {
+        __bindgen_anon_1: bf,
+    };
+    // SAFETY: `features` is an 8-byte plain integer/bitfield union initialized above.
+    unsafe { features.as_uint64[0] }
+}
+
 struct Partition {
     // Field order governs `Drop`: `vm` closes the partition file descriptor
     // before `image`, `initrd`, and `scratch` unmap pinned host memory.
@@ -258,9 +272,7 @@ impl Partition {
         let vm = mshv
             .create_vm_with_args(&pr)
             .map_err(|e| new_error!("create MSHV SMP partition: {e}"))?;
-        let features = hv_partition_synthetic_processor_features::default();
-        // SAFETY: `features` is zero-initialized plain integer bitfields.
-        let features_u64 = unsafe { features.as_uint64[0] };
+        let features_u64 = mshv_smp_synthetic_features();
         vm.set_partition_property(
             hv_partition_property_code_HV_PARTITION_PROPERTY_SYNTHETIC_PROC_FEATURES,
             features_u64,
@@ -455,11 +467,24 @@ mod tests {
     use hyperlight_common::transport::PendingMessage;
     use sha2::{Digest, Sha256};
 
-    use super::SealedMshvSmpInitrd;
+    use super::{SealedMshvSmpInitrd, mshv_smp_synthetic_features};
     use crate::SandboxBuilder;
     use crate::mem::layout::{
         KVM_SMP_HIGH_INITRD_GPA, KVM_SMP_HIGH_INITRD_LIMIT, KVM_SMP_INITRD_GPA,
     };
+
+    #[test]
+    fn synthetic_features_enable_hypercall_tlb_flush_and_spin_wait_only() {
+        let bits = mshv_smp_synthetic_features();
+        let expected = (1u64 << 0)  // hypervisor_present
+            | (1u64 << 1)           // hv1
+            | (1u64 << 7)           // access_hypercall_regs
+            | (1u64 << 25)          // tb_flush_hypercalls
+            | (1u64 << 27); // notify_long_spin_wait
+        assert_eq!(bits, expected);
+        // SynIC (bit 4) and synthetic timers (bit 5) remain disabled.
+        assert_eq!(bits & ((1 << 4) | (1 << 5)), 0);
+    }
 
     fn mshv_smp_fixture(extra: &[(&str, &str)], args: &[String]) -> Vec<u8> {
         let dir = tempfile::tempdir().unwrap();

@@ -17,10 +17,12 @@ use mshv_bindings::{
     DebugRegisters, FloatingPointUnit, hv_message_type_HVMSG_X64_EXCEPTION_INTERCEPT,
 };
 use mshv_bindings::{
-    HV_X64_REGISTER_CLASS_IP, StandardRegisters, hv_message_type_HVMSG_GPA_INTERCEPT,
-    hv_message_type_HVMSG_UNMAPPED_GPA, hv_message_type_HVMSG_X64_HALT,
-    hv_message_type_HVMSG_X64_IO_PORT_INTERCEPT, hv_register_assoc,
-    hv_register_name_HV_X64_REGISTER_RIP, hv_register_value,
+    HV_STATUS_INVALID_HYPERCALL_CODE, HV_X64_REGISTER_CLASS_GENERAL, HV_X64_REGISTER_CLASS_IP,
+    StandardRegisters, hv_message_type_HVMSG_GPA_INTERCEPT,
+    hv_message_type_HVMSG_HYPERCALL_INTERCEPT, hv_message_type_HVMSG_UNMAPPED_GPA,
+    hv_message_type_HVMSG_X64_HALT, hv_message_type_HVMSG_X64_IO_PORT_INTERCEPT, hv_register_assoc,
+    hv_register_name_HV_X64_REGISTER_RAX, hv_register_name_HV_X64_REGISTER_RIP, hv_register_value,
+    set_gp_regs_field_ptr,
 };
 use mshv_ioctls::{Mshv, VcpuFd, VmFd};
 
@@ -360,6 +362,40 @@ fn advance_rip_for_out(fd: &VcpuFd, rip: u64, instruction_length: u64) -> Result
     }
 }
 
+fn reject_unexpected_hypercall(fd: &VcpuFd, rip: u64, instruction_length: u64) -> Result<()> {
+    let next_rip = rip.wrapping_add(instruction_length);
+    let status = u64::from(HV_STATUS_INVALID_HYPERCALL_CODE);
+    if let Some(page) = fd
+        .get_vp_reg_page()
+        .filter(|p| unsafe { (*p.0).isvalid != 0 })
+    {
+        let vp_reg_page = page.0;
+        set_gp_regs_field_ptr!(vp_reg_page, rax, status);
+        // SAFETY: `isvalid != 0` guarantees `vp_reg_page` points to this VP's mapped
+        // register page, mutated exclusively on the owning worker thread.
+        unsafe {
+            (*vp_reg_page).__bindgen_anon_1.__bindgen_anon_1.rip = next_rip;
+            (*vp_reg_page).dirty |=
+                (1 << HV_X64_REGISTER_CLASS_GENERAL) | (1 << HV_X64_REGISTER_CLASS_IP);
+        }
+        Ok(())
+    } else {
+        fd.set_reg(&[
+            hv_register_assoc {
+                name: hv_register_name_HV_X64_REGISTER_RAX,
+                value: hv_register_value { reg64: status },
+                ..Default::default()
+            },
+            hv_register_assoc {
+                name: hv_register_name_HV_X64_REGISTER_RIP,
+                value: hv_register_value { reg64: next_rip },
+                ..Default::default()
+            },
+        ])
+        .map_err(|e| new_error!("write MSHV hypercall status/RIP: {e}"))
+    }
+}
+
 impl EpochContext {
     #[allow(clippy::too_many_arguments)]
     #[expect(
@@ -644,6 +680,14 @@ impl EpochContext {
                             VcpuStopReason::Unknown
                         };
                         Ok(Action::Debug(reason))
+                    }
+                    hv_message_type_HVMSG_HYPERCALL_INTERCEPT => {
+                        let hc_msg = msg
+                            .to_hypercall_intercept_info()
+                            .map_err(|e| new_error!("decode MSHV hypercall intercept: {e}"))?;
+                        let insn_len = u64::from(hc_msg.header.instruction_length());
+                        reject_unexpected_hypercall(fd, hc_msg.header.rip, insn_len)?;
+                        Ok(Action::Continue)
                     }
                     hv_message_type_HVMSG_X64_HALT => {
                         Err(new_error!("unexpected HLT instruction on MSHV SMP vCPU {id}"))

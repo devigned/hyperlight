@@ -609,12 +609,21 @@ impl Partition {
         }
         vm.set_msr_filter(
             kvm_ioctls::MsrFilterDefaultAction::DENY,
-            &[kvm_ioctls::MsrFilterRange {
-                flags: kvm_ioctls::MsrFilterRangeFlags::READ,
-                base: crate::hypervisor::regs::MSR_TSC_AUX,
-                msr_count: 1,
-                bitmap: &[1],
-            }],
+            &[
+                kvm_ioctls::MsrFilterRange {
+                    flags: kvm_ioctls::MsrFilterRangeFlags::READ,
+                    base: crate::hypervisor::regs::MSR_TSC_AUX,
+                    msr_count: 1,
+                    bitmap: &[1],
+                },
+                kvm_ioctls::MsrFilterRange {
+                    flags: kvm_ioctls::MsrFilterRangeFlags::READ
+                        | kvm_ioctls::MsrFilterRangeFlags::WRITE,
+                    base: crate::sandbox::snapshot::paused::MSR_KVM_STEAL_TIME,
+                    msr_count: 1,
+                    bitmap: &[1],
+                },
+            ],
         )
         .map_err(|e| new_error!("configure SMP MSR filter: {e}"))?;
         vm.set_tss_address(0xfffb_d000)
