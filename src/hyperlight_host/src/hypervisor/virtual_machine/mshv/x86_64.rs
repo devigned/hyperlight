@@ -19,6 +19,7 @@ use mshv_bindings::{
     hv_message_type_HVMSG_X64_HALT, hv_message_type_HVMSG_X64_IO_PORT_INTERCEPT,
     hv_partition_property_code_HV_PARTITION_PROPERTY_SYNTHETIC_PROC_FEATURES,
     hv_partition_synthetic_processor_features, hv_register_assoc,
+    hv_register_name_HV_X64_REGISTER_HYPERCALL,
     hv_register_name_HV_X64_REGISTER_MSR_MTRR_PHYS_BASE0,
     hv_register_name_HV_X64_REGISTER_MSR_MTRR_PHYS_MASK0, hv_register_name_HV_X64_REGISTER_RIP,
     hv_register_name_HV_X64_REGISTER_U_XSS, hv_register_value, mshv_create_partition_v2,
@@ -70,8 +71,9 @@ pub(crate) fn is_hypervisor_present() -> bool {
     }
 }
 
-/// Maps an MSR index to the Hyper-V register used for host reset.
-fn msr_to_hv_register_name(index: u32) -> Result<u32, &'static str> {
+/// Maps an MSR index to the Hyper-V register used for host reset and stopped-machine capture.
+pub(crate) fn msr_to_hv_register_name(index: u32) -> Result<u32, &'static str> {
+    const HV_X64_MSR_HYPERCALL_INDEX: u32 = 0x4000_0001;
     const HV_X64_REGISTER_BNDCFGS: u32 = 0x0008_007C;
     const HV_X64_REGISTER_MCOUNT: u32 = 0x0008_007E;
     const HV_X64_REGISTER_A_COUNT: u32 = 0x0008_007F;
@@ -120,6 +122,9 @@ fn msr_to_hv_register_name(index: u32) -> Result<u32, &'static str> {
     if index == MSR_VIRT_SPEC_CTRL {
         return Ok(HV_X64_REGISTER_VIRT_SPEC_CTRL);
     }
+    if index == HV_X64_MSR_HYPERCALL_INDEX {
+        return Ok(hv_register_name_HV_X64_REGISTER_HYPERCALL);
+    }
     mshv_msr_to_hv_reg_name(index)
 }
 
@@ -145,6 +150,12 @@ mod msr_mapping_tests {
         assert_eq!(msr_to_hv_register_name(MSR_XFD), Ok(0x0008_0099));
         assert_eq!(msr_to_hv_register_name(MSR_XFD_ERR), Ok(0x0008_009A));
         assert_eq!(msr_to_hv_register_name(MSR_VIRT_SPEC_CTRL), Ok(0x0008_0086));
+        assert_eq!(
+            msr_to_hv_register_name(0x4000_0001),
+            Ok(hv_register_name_HV_X64_REGISTER_HYPERCALL)
+        );
+        assert!(msr_to_hv_register_name(0x4000_0000).is_ok());
+        assert!(msr_to_hv_register_name(0x4000_0021).is_ok());
     }
 }
 

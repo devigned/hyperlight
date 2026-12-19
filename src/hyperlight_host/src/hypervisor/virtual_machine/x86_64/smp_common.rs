@@ -26,11 +26,11 @@ pub(crate) const FORBIDDEN_PIO_PORT: u16 = 0x7e;
 /// Validated x86-64 SMP ELF image staged in host memory together with its
 /// canonical 4-level Stage-1 page tables.
 pub(crate) struct ParsedX86SmpElf {
-    #[cfg_attr(not(kvm), allow(dead_code))]
+    #[cfg_attr(not(any(kvm, mshv3)), allow(dead_code))]
     pub(crate) elf_sha256: [u8; 32],
-    #[cfg_attr(not(kvm), allow(dead_code))]
+    #[cfg_attr(not(any(kvm, mshv3)), allow(dead_code))]
     pub(crate) guest_features: u64,
-    #[cfg_attr(not(kvm), allow(dead_code))]
+    #[cfg_attr(not(any(kvm, mshv3)), allow(dead_code))]
     pub(crate) stopped_move_capable: bool,
     pub(crate) staged: ExclusiveSharedMemory,
     pub(crate) staged_len: usize,

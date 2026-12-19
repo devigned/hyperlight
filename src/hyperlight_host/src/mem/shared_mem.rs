@@ -1583,14 +1583,24 @@ impl ScratchRuns {
 }
 
 /// Read authority over a stopped partition. Existing windows keep their reservation.
-#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    all(kvm, target_arch = "x86_64"),
+    all(mshv3, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64")
+))]
 pub(crate) struct FrozenScratch {
     owner: HostSharedMemory,
     window: Arc<HostWindow>,
     retired: bool,
 }
 
-#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    all(kvm, target_arch = "x86_64"),
+    all(mshv3, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64")
+))]
 impl FrozenScratch {
     #[cfg(test)]
     pub(crate) fn copy_to_slice(&self, dst: &mut [u8], offset: usize) -> Result<()> {
@@ -1624,7 +1634,12 @@ impl FrozenScratch {
     }
 }
 
-#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    all(kvm, target_arch = "x86_64"),
+    all(mshv3, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64")
+))]
 impl Drop for FrozenScratch {
     fn drop(&mut self) {
         if !self.retired {
@@ -1657,7 +1672,13 @@ impl Drop for ScratchLeaseToken {
 }
 
 impl HostSharedMemory {
-    #[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+    #[cfg(any(
+        test,
+        all(kvm, target_arch = "x86_64"),
+        all(mshv3, target_arch = "x86_64"),
+        all(hvf, target_arch = "aarch64")
+    ))]
+    #[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
     pub(crate) fn freeze_partition(&self, control: &Self) -> Result<FrozenScratch> {
         let window = control
             .window
@@ -2755,7 +2776,8 @@ impl PrivateFileView {
     /// # Safety
     ///
     /// The caller must hold exclusive ownership of this view with no vCPU running.
-    #[cfg(all(kvm, target_arch = "x86_64"))]
+    #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
+    #[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
     pub(crate) unsafe fn write_at(&mut self, offset: usize, src: &[u8]) -> Result<()> {
         bounds_check!(offset, src.len(), self.mem_size());
         // SAFETY: Bounds checked above. Caller guarantees no concurrent vCPU or host access.

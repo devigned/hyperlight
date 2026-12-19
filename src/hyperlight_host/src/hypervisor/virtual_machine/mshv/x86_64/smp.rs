@@ -33,6 +33,10 @@ use crate::hypervisor::virtual_machine::x86_64::smp_common::{
     cpl0_syscall_msrs, init_x86_smp_lapic_page,
 };
 use crate::mem::shared_mem::{HostSharedMemory, ReadonlySharedMemory, SharedMemory};
+use crate::sandbox::snapshot::paused::{
+    PausedCpuidEntry, PausedGprs, PausedMshvSegmentReg, PausedMshvSpecialRegs, PausedMshvTableReg,
+    PausedMshvVcpuEvents,
+};
 use crate::{Result, new_error};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -454,6 +458,404 @@ pub(super) fn boot_long_mode(
     let mshv_regs: StandardRegisters = regs.into();
     fd.set_regs(&mshv_regs)
         .map_err(|e| new_error!("set MSHV SMP GPRs for vCPU {id}: {e}"))
+}
+
+pub(super) fn regs_to_paused(regs: &StandardRegisters) -> PausedGprs {
+    PausedGprs {
+        rax: regs.rax,
+        rbx: regs.rbx,
+        rcx: regs.rcx,
+        rdx: regs.rdx,
+        rsi: regs.rsi,
+        rdi: regs.rdi,
+        rsp: regs.rsp,
+        rbp: regs.rbp,
+        r8: regs.r8,
+        r9: regs.r9,
+        r10: regs.r10,
+        r11: regs.r11,
+        r12: regs.r12,
+        r13: regs.r13,
+        r14: regs.r14,
+        r15: regs.r15,
+        rip: regs.rip,
+        rflags: regs.rflags,
+    }
+}
+
+pub(super) fn paused_to_regs(regs: &PausedGprs) -> StandardRegisters {
+    StandardRegisters {
+        rax: regs.rax,
+        rbx: regs.rbx,
+        rcx: regs.rcx,
+        rdx: regs.rdx,
+        rsi: regs.rsi,
+        rdi: regs.rdi,
+        rsp: regs.rsp,
+        rbp: regs.rbp,
+        r8: regs.r8,
+        r9: regs.r9,
+        r10: regs.r10,
+        r11: regs.r11,
+        r12: regs.r12,
+        r13: regs.r13,
+        r14: regs.r14,
+        r15: regs.r15,
+        rip: regs.rip,
+        rflags: regs.rflags,
+    }
+}
+
+fn seg_to_paused(seg: &mshv_bindings::SegmentRegister) -> PausedMshvSegmentReg {
+    PausedMshvSegmentReg {
+        base: seg.base,
+        limit: seg.limit,
+        selector: seg.selector,
+        type_: seg.type_,
+        present: seg.present,
+        dpl: seg.dpl,
+        db: seg.db,
+        s: seg.s,
+        l: seg.l,
+        g: seg.g,
+        avl: seg.avl,
+        unusable: seg.unusable,
+    }
+}
+
+fn paused_to_seg(seg: &PausedMshvSegmentReg) -> mshv_bindings::SegmentRegister {
+    mshv_bindings::SegmentRegister {
+        base: seg.base,
+        limit: seg.limit,
+        selector: seg.selector,
+        type_: seg.type_,
+        present: seg.present,
+        dpl: seg.dpl,
+        db: seg.db,
+        s: seg.s,
+        l: seg.l,
+        g: seg.g,
+        avl: seg.avl,
+        unusable: seg.unusable,
+        padding: 0,
+    }
+}
+
+pub(super) fn sregs_to_paused(sregs: &SpecialRegisters) -> PausedMshvSpecialRegs {
+    PausedMshvSpecialRegs {
+        cs: seg_to_paused(&sregs.cs),
+        ds: seg_to_paused(&sregs.ds),
+        es: seg_to_paused(&sregs.es),
+        fs: seg_to_paused(&sregs.fs),
+        gs: seg_to_paused(&sregs.gs),
+        ss: seg_to_paused(&sregs.ss),
+        tr: seg_to_paused(&sregs.tr),
+        ldt: seg_to_paused(&sregs.ldt),
+        gdt: PausedMshvTableReg {
+            base: sregs.gdt.base,
+            limit: sregs.gdt.limit,
+        },
+        idt: PausedMshvTableReg {
+            base: sregs.idt.base,
+            limit: sregs.idt.limit,
+        },
+        cr0: sregs.cr0,
+        cr2: sregs.cr2,
+        cr3: sregs.cr3,
+        cr4: sregs.cr4,
+        cr8: sregs.cr8,
+        efer: sregs.efer,
+        apic_base: sregs.apic_base,
+    }
+}
+
+pub(super) fn paused_to_sregs(sregs: &PausedMshvSpecialRegs) -> SpecialRegisters {
+    SpecialRegisters {
+        cs: paused_to_seg(&sregs.cs),
+        ds: paused_to_seg(&sregs.ds),
+        es: paused_to_seg(&sregs.es),
+        fs: paused_to_seg(&sregs.fs),
+        gs: paused_to_seg(&sregs.gs),
+        ss: paused_to_seg(&sregs.ss),
+        tr: paused_to_seg(&sregs.tr),
+        ldt: paused_to_seg(&sregs.ldt),
+        gdt: mshv_bindings::TableRegister {
+            base: sregs.gdt.base,
+            limit: sregs.gdt.limit,
+        },
+        idt: mshv_bindings::TableRegister {
+            base: sregs.idt.base,
+            limit: sregs.idt.limit,
+        },
+        cr0: sregs.cr0,
+        cr2: sregs.cr2,
+        cr3: sregs.cr3,
+        cr4: sregs.cr4,
+        cr8: sregs.cr8,
+        efer: sregs.efer,
+        apic_base: sregs.apic_base,
+        interrupt_bitmap: [0; 4],
+    }
+}
+
+pub(super) fn events_to_paused(ev: &mshv_bindings::VcpuEvents) -> PausedMshvVcpuEvents {
+    PausedMshvVcpuEvents {
+        pending_interruption: ev.pending_interruption,
+        interrupt_state: ev.interrupt_state,
+        internal_activity_state: ev.internal_activity_state,
+        pending_event0: ev.pending_event0,
+        pending_event1: ev.pending_event1,
+    }
+}
+
+pub(super) fn paused_to_events(ev: &PausedMshvVcpuEvents) -> mshv_bindings::VcpuEvents {
+    mshv_bindings::VcpuEvents {
+        pending_interruption: ev.pending_interruption,
+        interrupt_state: ev.interrupt_state,
+        internal_activity_state: ev.internal_activity_state,
+        pending_event0: ev.pending_event0,
+        pending_event1: ev.pending_event1,
+    }
+}
+
+pub(super) fn install_mshv_sregs_coherent(fd: &VcpuFd, sregs: &SpecialRegisters) -> Result<()> {
+    use mshv_bindings::{
+        hv_register_assoc, hv_register_name_HV_X64_REGISTER_APIC_BASE,
+        hv_register_name_HV_X64_REGISTER_CR0, hv_register_name_HV_X64_REGISTER_CR2,
+        hv_register_name_HV_X64_REGISTER_CR3, hv_register_name_HV_X64_REGISTER_CR4,
+        hv_register_name_HV_X64_REGISTER_CR8, hv_register_name_HV_X64_REGISTER_EFER,
+        hv_register_value,
+    };
+
+    fd.set_sregs(sregs)
+        .map_err(|e| new_error!("install MSHV SREGS: {e}"))?;
+    fd.set_reg(&[
+        hv_register_assoc {
+            name: hv_register_name_HV_X64_REGISTER_CR0,
+            value: hv_register_value { reg64: sregs.cr0 },
+            ..Default::default()
+        },
+        hv_register_assoc {
+            name: hv_register_name_HV_X64_REGISTER_CR2,
+            value: hv_register_value { reg64: sregs.cr2 },
+            ..Default::default()
+        },
+        hv_register_assoc {
+            name: hv_register_name_HV_X64_REGISTER_CR3,
+            value: hv_register_value { reg64: sregs.cr3 },
+            ..Default::default()
+        },
+        hv_register_assoc {
+            name: hv_register_name_HV_X64_REGISTER_CR4,
+            value: hv_register_value { reg64: sregs.cr4 },
+            ..Default::default()
+        },
+        hv_register_assoc {
+            name: hv_register_name_HV_X64_REGISTER_CR8,
+            value: hv_register_value { reg64: sregs.cr8 },
+            ..Default::default()
+        },
+        hv_register_assoc {
+            name: hv_register_name_HV_X64_REGISTER_EFER,
+            value: hv_register_value { reg64: sregs.efer },
+            ..Default::default()
+        },
+        hv_register_assoc {
+            name: hv_register_name_HV_X64_REGISTER_APIC_BASE,
+            value: hv_register_value {
+                reg64: sregs.apic_base,
+            },
+            ..Default::default()
+        },
+    ])
+    .map_err(|e| new_error!("install MSHV architectural CR/EFER/APIC_BASE regs: {e}"))?;
+    if let Some(page) = fd.get_vp_reg_page() {
+        // SAFETY: Syncs cached control registers on `vp_reg_page` so `fd.get_sregs()`
+        // returns installed values even if captured again before the next `MSHV_RUN_VP`.
+        unsafe {
+            (*page.0).cr0 = sregs.cr0;
+            (*page.0).cr3 = sregs.cr3;
+            (*page.0).cr4 = sregs.cr4;
+            (*page.0).cr8 = sregs.cr8;
+            (*page.0).efer = sregs.efer;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn verify_fresh_vp_reg_page_clean(fd: &VcpuFd) -> Result<()> {
+    if let Some(page) = fd.get_vp_reg_page() {
+        // SAFETY: `page.0` points to this VP's mapped register page.
+        // Note `/dev/mshv` sets `isvalid = 1, dirty = 0` immediately on `create_vcpu`.
+        let dirty = unsafe { (*page.0).dirty };
+        if dirty != 0 {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "fresh MSHV VP register page has unexpected dirty bits before install",
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn verify_installed_vp_reg_page_coherent(fd: &VcpuFd) -> Result<()> {
+    use mshv_bindings::{
+        HV_X64_REGISTER_CLASS_FLAGS, HV_X64_REGISTER_CLASS_GENERAL, HV_X64_REGISTER_CLASS_IP,
+        HV_X64_REGISTER_CLASS_SEGMENT,
+    };
+
+    const ALLOWED_DIRTY: u32 = (1u32 << HV_X64_REGISTER_CLASS_GENERAL)
+        | (1u32 << HV_X64_REGISTER_CLASS_IP)
+        | (1u32 << HV_X64_REGISTER_CLASS_FLAGS)
+        | (1u32 << HV_X64_REGISTER_CLASS_SEGMENT);
+
+    if let Some(page) = fd.get_vp_reg_page() {
+        // SAFETY: `page.0` points to this VP's mapped register page.
+        let (isvalid, dirty) = unsafe { ((*page.0).isvalid, (*page.0).dirty) };
+        if (isvalid == 0 && dirty != 0) || (dirty & !ALLOWED_DIRTY) != 0 {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "staged MSHV VP register page has incoherent isvalid or dirty bits",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Probe `HV_X64_REGISTER_TSC_ADJUST` (`0x0008_0096`), returning `Ok(None)` when the
+/// Hyper-V partition does not expose `CPUID.7.0:EBX.TSC_ADJUST` (`HV_STATUS_INVALID_PARAMETER`).
+pub(super) fn probe_mshv_tsc_adjust(fd: &VcpuFd) -> Result<Option<u64>> {
+    use mshv_bindings::{
+        HV_STATUS_INVALID_PARAMETER, hv_register_assoc, hv_register_name_HV_X64_REGISTER_TSC_ADJUST,
+    };
+
+    let mut assoc = [hv_register_assoc {
+        name: hv_register_name_HV_X64_REGISTER_TSC_ADJUST,
+        ..Default::default()
+    }];
+    match fd.get_reg(&mut assoc) {
+        // SAFETY: `get_reg` populated `reg64`.
+        Ok(()) => Ok(Some(unsafe { assoc[0].value.reg64 })),
+        Err(mshv_ioctls::MshvError::Hypercall { status_raw, .. })
+            if u32::from(status_raw) == HV_STATUS_INVALID_PARAMETER =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(new_error!("read MSHV TSC_ADJUST: {err}")),
+    }
+}
+
+fn fallback_measured_host_tsc_khz() -> u32 {
+    static KHZ: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *KHZ.get_or_init(|| {
+        if let Ok(text) = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/tsc_freq_khz")
+            && let Ok(v) = text.trim().parse::<u32>()
+            && v != 0
+        {
+            return v;
+        }
+        // SAFETY: `_rdtsc` reads the unprivileged x86-64 time-stamp counter.
+        let c0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let t0 = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        // SAFETY: `_rdtsc` reads the unprivileged x86-64 time-stamp counter.
+        let c1 = unsafe { core::arch::x86_64::_rdtsc() };
+        let ns = t0.elapsed().as_nanos().max(1);
+        ((u128::from(c1.wrapping_sub(c0)) * 1_000_000) / ns) as u32
+    })
+}
+
+/// Query effective CPUID calibration leaves on `fd` and resolve `(cpuid, tsc_khz, exact_khz, has_tsc_deadline)`.
+pub(super) fn query_mshv_cpuid_and_tsc_khz(
+    vm: &VmFd,
+    fd: &VcpuFd,
+    xcr0: u64,
+) -> Result<(Vec<PausedCpuidEntry>, u32, bool, bool)> {
+    use mshv_bindings::hv_partition_property_code_HV_PARTITION_PROPERTY_PROCESSOR_CLOCK_FREQUENCY;
+
+    let xfem = xcr0.max(1);
+    let query = |function: u32| -> Result<PausedCpuidEntry> {
+        let vals = fd
+            .get_cpuid_values(function, 0, xfem, 0)
+            .map_err(|e| new_error!("query MSHV CPUID {function:#x}: {e}"))?;
+        Ok(PausedCpuidEntry {
+            function,
+            index: 0,
+            flags: 0,
+            eax: vals[0],
+            ebx: vals[1],
+            ecx: vals[2],
+            edx: vals[3],
+        })
+    };
+
+    let mut cpuid = Vec::with_capacity(8);
+    let leaf0 = query(0)?;
+    let max_basic = leaf0.eax;
+    cpuid.push(leaf0);
+
+    let mut has_tsc_deadline = false;
+    if max_basic >= 1 {
+        let leaf1 = query(1)?;
+        has_tsc_deadline = (leaf1.ecx & (1 << 24)) != 0;
+        cpuid.push(leaf1);
+    }
+    let mut cpuid_15_khz = None;
+    if max_basic >= 0x15 {
+        let leaf15 = query(0x15)?;
+        if leaf15.eax != 0 && leaf15.ebx != 0 && leaf15.ecx != 0 {
+            let hz = (u64::from(leaf15.ecx) * u64::from(leaf15.ebx)) / u64::from(leaf15.eax);
+            if let Ok(khz) = u32::try_from(hz / 1000)
+                && khz != 0
+            {
+                cpuid_15_khz = Some(khz);
+            }
+        }
+        cpuid.push(leaf15);
+    }
+    if max_basic >= 0x16 {
+        cpuid.push(query(0x16)?);
+    }
+
+    let hv0 = query(0x4000_0000)?;
+    let max_hv = hv0.eax;
+    cpuid.push(hv0);
+    for leaf in [0x4000_0003u32, 0x4000_0004] {
+        if max_hv >= leaf {
+            cpuid.push(query(leaf)?);
+        }
+    }
+    let mut hv_tsc_khz = None;
+    if max_hv >= 0x4000_0010 {
+        let leaf_tsc = query(0x4000_0010)?;
+        if leaf_tsc.eax != 0 {
+            hv_tsc_khz = Some(leaf_tsc.eax);
+        }
+        cpuid.push(leaf_tsc);
+    }
+
+    if let Some(khz) = hv_tsc_khz.or(cpuid_15_khz) {
+        return Ok((cpuid, khz, true, has_tsc_deadline));
+    }
+    if let Ok(prop) = vm.get_partition_property(
+        hv_partition_property_code_HV_PARTITION_PROPERTY_PROCESSOR_CLOCK_FREQUENCY,
+    ) && prop != 0
+    {
+        let khz_u64 = if prop >= 100_000_000 {
+            prop / 1000
+        } else {
+            prop
+        };
+        if let Ok(khz) = u32::try_from(khz_u64)
+            && khz != 0
+        {
+            return Ok((cpuid, khz, true, has_tsc_deadline));
+        }
+    }
+    Ok((
+        cpuid,
+        fallback_measured_host_tsc_khz(),
+        false,
+        has_tsc_deadline,
+    ))
 }
 
 #[cfg(all(test, not(loom)))]

@@ -237,7 +237,13 @@ pub(crate) struct SmpVirtqState {
     pub(crate) g2h: Vec<hyperlight_common::virtq::VirtqConsumerState>,
 }
 
-#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    all(kvm, target_arch = "x86_64"),
+    all(mshv3, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64")
+))]
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 fn smp_pool_bounds(
     layout: &SandboxMemoryLayout,
     pool_gpa: u64,
@@ -254,7 +260,13 @@ fn smp_pool_bounds(
     Ok((start, end))
 }
 
-#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    all(kvm, target_arch = "x86_64"),
+    all(mshv3, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64")
+))]
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 fn h2g_pool_validator(
     layout: &SandboxMemoryLayout,
 ) -> Result<impl Fn(u16, hyperlight_common::virtq::BufferElement) -> bool> {
@@ -275,7 +287,13 @@ fn h2g_pool_validator(
     })
 }
 
-#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    all(kvm, target_arch = "x86_64"),
+    all(mshv3, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64")
+))]
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 fn g2h_pool_validator(
     layout: &SandboxMemoryLayout,
     id: usize,
@@ -297,7 +315,13 @@ fn g2h_pool_validator(
 
 /// Export stopped SMP consumer state across `H2G` and `G2H[0..N]`, rejecting
 /// detached chains and out-of-pool descriptor buffers.
-#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    all(kvm, target_arch = "x86_64"),
+    all(mshv3, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64")
+))]
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) fn export_smp_queues<'a>(
     layout: &SandboxMemoryLayout,
     h2g: &H2gConsumer,
@@ -320,7 +344,13 @@ pub(crate) fn export_smp_queues<'a>(
 
 /// Import stopped SMP consumer state onto fresh destination queues backed by
 /// an equal-sized copied scratch mapping.
-#[cfg(any(test, all(kvm, target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    all(kvm, target_arch = "x86_64"),
+    all(mshv3, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64")
+))]
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) fn import_smp_queues<'a>(
     layout: &SandboxMemoryLayout,
     state: &SmpVirtqState,
