@@ -614,10 +614,10 @@ fn call_pair(sb: &mut Sandbox, cmd: u64) -> (u64, u64) {
     )
 }
 
-/// `[V7-6]` #1 & #2 + `[V7-7]` #3: Test `2, 4, 8`-vCPU `pause_smp -> restore_paused_smp`
-/// while the revoked source `Sandbox` stays in scope (proving `CPUS_CREATED` slot release
-/// on 8-core Macs!), `live_dest.resume_paused_smp` (`MAX_CPUS` deadlock safety!),
-/// `move_smp`, `SealedSmpInitrd`, `UserScratchHandle`, `HostCow` + mixed `4 KiB`/`16 KiB`
+/// Test `2, 4, 8`-vCPU `pause_smp -> restore_paused_smp` while the revoked source
+/// `Sandbox` stays in scope (proving `CPUS_CREATED` slot release on 8-core Macs),
+/// `live_dest.resume_paused_smp` (`MAX_CPUS` deadlock safety), `move_smp`,
+/// `SealedSmpInitrd`, `UserScratchHandle`, `HostCow` + mixed `4 KiB`/`16 KiB`
 /// `stage2_spans` RO verification, and parked-AP `TPIDR_EL1` (`percpu_base`) preservation.
 #[test]
 fn hvf_paused_2_4_8_vcpu_cold_restore_resume_move_and_max_cpus_safety() {
@@ -716,10 +716,9 @@ fn hvf_paused_2_4_8_vcpu_cold_restore_resume_move_and_max_cpus_safety() {
         assert_eq!(sum3, expected_per_call * 3);
         assert_eq!(cow3, 0x1122_3344_5566_7788 ^ 3);
 
-        // `[V7-6]` #1: `resume_paused_smp` onto a LIVE `count`-vCPU sandbox:
-        // capture `paused2`, boot a fresh live `dest2`, then call `dest2.resume_paused_smp(paused2)`
-        // (proving preflight runs before dropping `dest2.machine` and `dest2.machine` drops
-        // BEFORE `reserve_cpus(count)`!).
+        // `resume_paused_smp` onto a live `count`-vCPU sandbox: capture `paused2`, boot a
+        // fresh live `dest2`, then call `dest2.resume_paused_smp(paused2)` (proving preflight
+        // runs before dropping `dest2.machine` and `dest2.machine` drops before `reserve_cpus`).
         let paused2 = dest.pause_smp().unwrap();
         drop(dest);
         let echoes_dst2 = Arc::new(AtomicUsize::new(0));
@@ -737,10 +736,10 @@ fn hvf_paused_2_4_8_vcpu_cold_restore_resume_move_and_max_cpus_safety() {
     }
 }
 
-/// `[V7-4]` & `[V7-7]`: `CNTVCT_EL0` monotonic continuity across pause sleep and simulated
-/// host uptime warp, banked `SP_EL0 != SP_EL1` preservation across `RunningOrInterrupted`
-/// cuts, pending PV-IRQ (`0xf1`) delivery across `RetiredParkUnclaimed` cold restore,
-/// preflight refusal preserving live `Sandbox` state, and `InterruptHandle` kill quarantine.
+/// `CNTVCT_EL0` monotonic continuity across pause sleep and simulated host uptime warp,
+/// banked `SP_EL0 != SP_EL1` preservation across `RunningOrInterrupted` cuts, pending
+/// PV-IRQ (`0xf1`) delivery across `RetiredParkUnclaimed` cold restore, preflight refusal
+/// preserving live `Sandbox` state, and `InterruptHandle` kill quarantine.
 #[test]
 fn hvf_paused_cntvct_reanchor_banked_sp_pv_irq_and_interrupt_handle() {
     let elf = compile_hvf_paused_guest(false, true);
@@ -844,7 +843,7 @@ fn hvf_paused_cntvct_reanchor_banked_sp_pv_irq_and_interrupt_handle() {
     ));
     assert!(sb.status().is_ready());
 
-    // `[V7-4]`: `CNTVCT_EL0` monotonic continuity across 50 ms pause sleep + cold restore + move.
+    // `CNTVCT_EL0` monotonic continuity across 50 ms pause sleep + cold restore + move.
     let (c1_bsp, c1_ap1) = call_pair(&mut sb, CMD_READ_CNTVCT);
     let paused_cnt = sb.pause_smp().unwrap();
     drop(sb);
@@ -875,7 +874,7 @@ fn hvf_paused_cntvct_reanchor_banked_sp_pv_irq_and_interrupt_handle() {
         "re-anchored CNTVCT_EL0 must exclude host pause duration: delta_ms={delta_ms}"
     );
 
-    // `[V7-7]`: Banked `SP_EL0 != SP_EL1` preservation across `RunningOrInterrupted` AP cut + `move_smp`.
+    // Banked `SP_EL0 != SP_EL1` preservation across `RunningOrInterrupted` AP cut + `move_smp`.
     assert_eq!(call_pair(&mut sb, CMD_AP1_SPIN_BANKED_SP).0, 1);
     let paused_spin = sb.pause_smp().unwrap();
     assert_eq!(

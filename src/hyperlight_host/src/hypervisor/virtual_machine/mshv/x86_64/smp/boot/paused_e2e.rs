@@ -258,7 +258,7 @@ fn lapic_isr_any(lapic_regs: &[u8]) -> bool {
     })
 }
 
-/// `[V7-3]` #4: Prove that an edge-triggered `request_virtual_interrupt(0xf3)` sent to a
+/// Prove that an edge-triggered `request_virtual_interrupt(0xf3)` sent to a
 /// parked AP (without AP 1 entering `MSHV_RUN_VP` before epoch end) is captured in
 /// `lapic_bytes` `IRR` / `VcpuEvents` + `wakes` and delivered on cold restore into a
 /// brand-new MSHV partition with zero destination `signal_msis`.
@@ -364,9 +364,9 @@ fn mshv_paused_retired_park_unclaimed_irr_f3_and_wake_latch_cold_restore() {
     assert_eq!(dest_echoes.load(Ordering::SeqCst), 2);
 }
 
-/// `[V7-1]` & `[V7-2]`: Stripped `RunningOrInterrupted` continuation, `TSC` monotonic
-/// continuity across pause sleep, `InterruptHandle` persistence/kill quarantine, and
-/// cross-backend mismatch rejection leaving the live MSHV `Sandbox` `Ready`.
+/// Stripped `RunningOrInterrupted` continuation, `TSC` monotonic continuity across pause
+/// sleep, `InterruptHandle` persistence/kill quarantine, and cross-backend mismatch
+/// rejection leaving the live MSHV `Sandbox` `Ready`.
 #[test]
 #[ignore = "requires Linux x86-64 /dev/mshv and a native ELF assembler"]
 fn mshv_paused_running_ap_tsc_continuity_interrupt_handle_and_backend_guard() {
@@ -493,7 +493,7 @@ fn mshv_paused_running_ap_tsc_continuity_interrupt_handle_and_backend_guard() {
         (1, 1)
     );
 
-    // `[V7-2]`: Monotonic guest `TSC` across `pause_smp` + 50 ms host sleep + cold `restore_paused_smp`.
+    // Monotonic guest `TSC` across `pause_smp` + 50 ms host sleep + cold `restore_paused_smp`.
     let (t1_bsp, t1_ap) = call_sandbox_pair(&mut sb, CMD_READ_TSC, 0);
     let paused_tsc = sb.pause_smp().unwrap();
     drop(sb);
@@ -563,11 +563,12 @@ fn mshv_paused_running_ap_tsc_continuity_interrupt_handle_and_backend_guard() {
     assert!(kill_sb.status().is_unrecoverable());
 }
 
-/// `[V7-3]` #1 + `2, 4, 8`-vCPU scale: Configure `HV_X64_MSR_GUEST_OS_ID` (`0x4000_0000`) +
-/// `HV_X64_MSR_HYPERCALL` (`0x4000_0001`) at an `R+X` user-scratch GPA, invoke fast
-/// `HvCallNotifyLongSpinWait` (`0x10008`), capture `PausedMachine` v3 with `SealedSmpInitrd`,
-/// cold-restore into a fresh MSHV partition + `move_smp`, and invoke `HvCallNotifyLongSpinWait`
-/// across all `2, 4, 8` vCPUs without rewriting the synthetic MSRs.
+/// Configure `HV_X64_MSR_GUEST_OS_ID` (`0x4000_0000`) + `HV_X64_MSR_HYPERCALL` (`0x4000_0001`)
+/// at an `R+X` user-scratch GPA, enable `XCR0 = 0x7` (`xsetbv` when AVX/XSAVE are present),
+/// invoke fast `HvCallNotifyLongSpinWait` (`0x10008`), capture `PausedMachine` v3 with
+/// `SealedSmpInitrd`, cold-restore into a fresh MSHV partition, run a BSP-only call followed
+/// by a dormant-AP double move (`pause_smp -> resume_paused_smp -> move_smp`), and verify
+/// `XCR0 = 0x7` + AVX + `HvCallNotifyLongSpinWait` across all `2, 4, 8` vCPUs.
 #[test]
 #[ignore = "requires Linux x86-64 /dev/mshv and a native ELF assembler"]
 fn mshv_paused_hypercall_page_and_sealed_initrd_across_2_4_8_vcpus() {
@@ -581,9 +582,9 @@ fn mshv_paused_hypercall_page_and_sealed_initrd_across_2_4_8_vcpus() {
         let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
         let call = FunctionCall::new(
             "step".into(),
-            smallvec![Value::UInt(0)],
+            smallvec![Value::VecBytes(vec![0u8; 8])],
             FunctionCallType::Guest,
-            &[ValueType::ULong],
+            &[ValueType::VecBytes],
         );
         let pending = PendingMessage::new_call(call, 1, &mut mux).unwrap();
         let msg = pending.encode(&mut buf).unwrap();
@@ -738,6 +739,7 @@ static inline void wrmsr64(uint32_t msr, uint64_t val) {
 }
 
 static volatile uint64_t hc_gva_saved;
+static volatile uint64_t expected_xcr0 = 1;
 static volatile uint64_t ap_booted;
 static volatile uint64_t ap_hypercall_sum;
 static volatile uint32_t ap_epoch_target;
@@ -750,6 +752,46 @@ static unsigned h2g_cons_wrap = 1, h2g_prod_wrap = 1, g2h_wrap0 = 1;
 static uint16_t avail_bits(unsigned wrap) { return wrap ? 0x0080u : 0x8000u; }
 static int is_used(uint16_t f, unsigned wrap) { return wrap ? ((f & 0x8080u) == 0x8080u) : ((f & 0x8080u) == 0u); }
 static void adv(unsigned *i, unsigned *w, unsigned sz) { if (++(*i) == sz) { *i = 0; *w ^= 1u; } }
+
+static uint64_t read_xcr0(void) {
+    uint32_t lo, hi;
+    __asm__ volatile ("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static void enable_xcr0_if_avx(int is_bsp) {
+    uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
+    __asm__ volatile ("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+    if ((ecx & ((1u << 26) | (1u << 28))) == ((1u << 26) | (1u << 28))) {
+        eax = 0xd;
+        ecx = 0;
+        __asm__ volatile ("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx));
+        if ((eax & 0x7u) == 0x7u) {
+            uint64_t cr4;
+            __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+            cr4 |= (UINT64_C(1) << 18);
+            __asm__ volatile ("mov %0, %%cr4" :: "r"(cr4) : "memory");
+            __asm__ volatile ("xsetbv" :: "a"(7u), "d"(0u), "c"(0u) : "memory");
+            /* VEX 256-bit `vxorps %ymm0, %ymm0, %ymm0`. */
+            __asm__ volatile (".byte 0xc5, 0xfc, 0x57, 0xc0" ::: "xmm0", "memory");
+            if (read_xcr0() != 7u) __builtin_trap();
+            if (is_bsp) {
+                __atomic_store_n(&expected_xcr0, 7u, __ATOMIC_SEQ_CST);
+            }
+        }
+    }
+}
+
+static void verify_xcr0_preserved(void) {
+    uint64_t want = __atomic_load_n(&expected_xcr0, __ATOMIC_SEQ_CST);
+    if (want == 7u) {
+        uint64_t cr4;
+        __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+        if ((cr4 & (UINT64_C(1) << 18)) == 0) __builtin_trap();
+        if (read_xcr0() != 7u) __builtin_trap();
+        __asm__ volatile (".byte 0xc5, 0xfc, 0x57, 0xc0" ::: "xmm0", "memory");
+    }
+}
 
 static void make_scratch_rx(uint64_t gpa, uint64_t gva) {
     uint64_t cr3;
@@ -793,6 +835,7 @@ static void post_h2g(unsigned slot) {
 }
 
 void c_ap_boot(uint64_t id) {
+    enable_xcr0_if_avx(0);
     if (hv_spin_wait(1) != 0) __builtin_trap();
     __atomic_add_fetch(&ap_booted, 1, __ATOMIC_SEQ_CST);
     uint64_t ctl = arena() + start_offset() + (meta(0x70) << 6) + (id << 6);
@@ -803,6 +846,7 @@ void c_ap_boot(uint64_t id) {
 
 void c_ap_resume(uint64_t id, uint64_t arg) {
     if (*(volatile uint64_t *)arg != (0x7700u + id)) __builtin_trap();
+    verify_xcr0_preserved();
     uint64_t aux;
     __asm__ volatile ("rdtscp" : : : "eax", "edx", "ecx");
     __asm__ volatile ("rdpid %0" : "=r"(aux));
@@ -818,6 +862,7 @@ void c_ap_resume(uint64_t id, uint64_t arg) {
 
 void c_boot(void) {
     unsigned n = (unsigned)meta(0x70);
+    enable_xcr0_if_avx(1);
     uint64_t *alloc = (uint64_t *)(META_TOP_END - 0x10);
     uint64_t hc_gpa = *alloc;
     *alloc += 4096;
@@ -829,7 +874,7 @@ void c_boot(void) {
     wrmsr64(HV_X64_MSR_HYPERCALL, hc_gpa | 1u);
     if (hv_spin_wait(1) != 0) __builtin_trap();
 
-    for (unsigned i = 0; i < 4; i++) post_h2g(i);
+    for (unsigned i = 0; i < 6; i++) post_h2g(i);
     *(volatile uint64_t *)align_up(arena() + ring_stride(0x40) + 16 * meta(0x58) + 8, 8) = 1;
 
     for (unsigned id = 1; id < n; id++) {
@@ -856,25 +901,33 @@ void c_call(void) {
     volatile struct desc *h2g = (volatile struct desc *)(arena() + ring_stride(0x40));
     while (!is_used(__atomic_load_n(&h2g[h2g_cons_idx].flags, __ATOMIC_ACQUIRE), h2g_cons_wrap))
         __asm__ volatile ("pause" ::: "memory");
+    uint32_t req_len = h2g[h2g_cons_idx].len;
     uint16_t slot = h2g[h2g_cons_idx].id;
     uint64_t h2g_pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096) + meta(0x48) * 4096;
-    uint32_t cid = *(volatile uint32_t *)(h2g_pool + (uint64_t)slot * meta(0x68) + 4);
+    uint64_t req_addr = h2g_pool + (uint64_t)slot * meta(0x68);
+    uint32_t cid = *(volatile uint32_t *)(req_addr + 4);
+    uint64_t mode = *(volatile uint64_t *)(req_addr + req_len - 8);
     adv(&h2g_cons_idx, &h2g_cons_wrap, h2g_q);
     post_h2g(slot);
 
-    /* Verify initrd bytes at 0x100000000 and hypercall page WITHOUT rewriting MSRs! */
+    /* Verify hypercall page and XCR0 WITHOUT rewriting MSRs or XSETBV! */
+    verify_xcr0_preserved();
     if (hv_spin_wait(3) != 0) __builtin_trap();
 
-    __atomic_store_n(&ap_done_mask, 0, __ATOMIC_SEQ_CST);
-    uint32_t want_mask = 0;
-    for (unsigned id = 1; id < n; id++) {
-        want_mask |= (1u << id);
-        outl_port(111, (0xf3u << 16) | id);
+    uint64_t total;
+    if (mode == 1) {
+        total = __atomic_load_n(&expected_xcr0, __ATOMIC_SEQ_CST);
+    } else {
+        __atomic_store_n(&ap_done_mask, 0, __ATOMIC_SEQ_CST);
+        uint32_t want_mask = 0;
+        for (unsigned id = 1; id < n; id++) {
+            want_mask |= (1u << id);
+            outl_port(111, (0xf3u << 16) | id);
+        }
+        while (__atomic_load_n(&ap_done_mask, __ATOMIC_SEQ_CST) != want_mask)
+            __asm__ volatile ("pause" ::: "memory");
+        total = __atomic_load_n(&ap_hypercall_sum, __ATOMIC_SEQ_CST);
     }
-    while (__atomic_load_n(&ap_done_mask, __ATOMIC_SEQ_CST) != want_mask)
-        __asm__ volatile ("pause" ::: "memory");
-
-    uint64_t total = __atomic_load_n(&ap_hypercall_sum, __ATOMIC_SEQ_CST);
     unsigned g2h_q = (unsigned)meta(0x40);
     volatile struct desc *g2h = (volatile struct desc *)arena();
     uint64_t pool = arena() + align_up(start_offset() + 128 * meta(0x70), 4096);
@@ -947,7 +1000,7 @@ void c_call(void) {
             .unwrap();
 
         // CPL0 syscall guest without `FEATURE_SMP_STOPPED_MOVE` must be refused until approved,
-        // leaving `src` `Ready` (`[V7-11]` / `verify_cpl0_policy`).
+        // leaving `src` `Ready` (`verify_cpl0_policy`).
         assert!(matches!(
             src.pause_smp(),
             Err(HyperlightError::InvalidPausedMachine { .. })
@@ -970,12 +1023,21 @@ void c_call(void) {
             .unwrap()
             .unwrap();
 
-        let call_u64 = |sb: &mut Sandbox| -> u64 {
-            let bytes: Vec<u8> = sb.call("step", 0u32).unwrap();
+        let call_u64 = |sb: &mut Sandbox, mode: u64| -> u64 {
+            let bytes: Vec<u8> = sb.call("step", mode.to_le_bytes().to_vec()).unwrap();
             u64::from_le_bytes(bytes.as_slice().try_into().unwrap())
         };
+        let want_xcr0 = call_u64(&mut src, 1);
+        let host_has_avx_xsave = {
+            let c1 = core::arch::x86_64::__cpuid(1);
+            let cd = core::arch::x86_64::__cpuid_count(0xd, 0);
+            (c1.ecx & ((1 << 26) | (1 << 28))) == ((1 << 26) | (1 << 28)) && (cd.eax & 0x7) == 0x7
+        };
+        if host_has_avx_xsave {
+            assert_eq!(want_xcr0, 0x7, "MSHV guest must enable AVX XCR0 = 0x7");
+        }
         let expected_per_call: u64 = (1..u64::from(count)).map(|id| id * 10 + 1).sum();
-        let r1 = call_u64(&mut src);
+        let r1 = call_u64(&mut src, 0);
         assert_eq!(r1, expected_per_call);
 
         let paused = src.pause_smp().unwrap();
@@ -1000,6 +1062,10 @@ void c_call(void) {
                 "HV_X64_MSR_HYPERCALL GPA {hc_gpa:#x} must lie inside user_scratch"
             );
             assert_eq!(vcpus.len(), count as usize);
+            assert!(
+                vcpus.iter().all(|vp| vp.xcrs == want_xcr0),
+                "all captured MSHV VPs must report XCR0 = {want_xcr0:#x}"
+            );
         }
 
         let mut dst = SandboxBuilder::from_bytes(elf.clone())
@@ -1025,15 +1091,29 @@ void c_call(void) {
             .unwrap();
         assert_eq!(preserved, 0xcafe_0000 + u64::from(count));
 
-        let call_dst_u64 = |sb: &mut Sandbox| -> u64 {
-            let bytes: Vec<u8> = sb.call("step", 0u32).unwrap();
-            u64::from_le_bytes(bytes.as_slice().try_into().unwrap())
-        };
-        let r2 = call_dst_u64(&mut dst);
+        // Run a BSP-only call so APs `1..count` remain dormant (`0` `MSHV_RUN_VP` entries),
+        // then capture + resume + `move_smp()` to verify `(*vp_reg_page).xfem` never
+        // downgrades dormant APs' `XCR0 = 0x7` back to `1`.
+        assert_eq!(call_u64(&mut dst, 1), want_xcr0);
+        let paused_dormant = dst.pause_smp().unwrap();
+        {
+            let inner = paused_dormant.inner_ref().unwrap();
+            let PausedBackendState::MshvX86_64 { vcpus, .. } = &inner.config.backend else {
+                panic!("expected MshvX86_64");
+            };
+            assert!(
+                vcpus.iter().all(|vp| vp.xcrs == want_xcr0),
+                "dormant MSHV APs must retain XCR0 = {want_xcr0:#x} across re-capture"
+            );
+        }
+        dst.resume_paused_smp(paused_dormant).unwrap();
+        dst.move_smp().unwrap();
+
+        let r2 = call_u64(&mut dst, 0);
         assert_eq!(r2, expected_per_call * 2);
 
         dst.move_smp().unwrap();
-        let r3 = call_dst_u64(&mut dst);
+        let r3 = call_u64(&mut dst, 0);
         assert_eq!(r3, expected_per_call * 3);
     }
 }

@@ -983,10 +983,10 @@ impl HvfCpu {
             .is_success()
             .map_err(map_hv)?;
 
-        // `[V7-4]`: Install `dst_vtimer_offset` strictly before `CNTV_CVAL_EL0` and `CNTV_CTL_EL0`.
+        // Install `dst_vtimer_offset` strictly before `CNTV_CVAL_EL0` and `CNTV_CTL_EL0`.
         self.set_vtimer_offset(dst_vtimer_offset).map_err(map_hv)?;
 
-        // `[V7-7]`: Install PAC keys before `SCTLR_EL1`, and banked `SP_EL0` / `SP_EL1`
+        // Install PAC keys before `SCTLR_EL1`, and banked `SP_EL0` / `SP_EL1`
         // strictly before GPRs so neither stack pointer is clobbered.
         if let Some(keys) = &vcpu.pac_keys {
             for (reg, val) in [

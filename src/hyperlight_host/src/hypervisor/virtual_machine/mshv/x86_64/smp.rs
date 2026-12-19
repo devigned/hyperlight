@@ -391,7 +391,7 @@ pub(super) fn boot_long_mode(
     fd.set_sregs(&mshv_sregs)
         .map_err(|e| new_error!("set MSHV SMP sregs for vCPU {id}: {e}"))?;
 
-    fd.set_xcrs(&Xcrs { xcr0: 1 })
+    install_mshv_xcrs_coherent(fd, 1)
         .map_err(|e| new_error!("set MSHV SMP XCR0 for vCPU {id}: {e}"))?;
 
     let mut xsave = XSave::default();
@@ -678,6 +678,19 @@ pub(super) fn install_mshv_sregs_coherent(fd: &VcpuFd, sregs: &SpecialRegisters)
             (*page.0).cr4 = sregs.cr4;
             (*page.0).cr8 = sregs.cr8;
             (*page.0).efer = sregs.efer;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn install_mshv_xcrs_coherent(fd: &VcpuFd, xcr0: u64) -> Result<()> {
+    fd.set_xcrs(&Xcrs { xcr0 })
+        .map_err(|e| new_error!("install MSHV XCRS: {e}"))?;
+    if let Some(page) = fd.get_vp_reg_page() {
+        // SAFETY: Mirrors installed `XCR0` (`XFEM`) onto `vp_reg_page` so `fd.get_xcrs()`
+        // returns `xcr0` even if read back or re-captured before the next `MSHV_RUN_VP`.
+        unsafe {
+            (*page.0).xfem = xcr0;
         }
     }
     Ok(())

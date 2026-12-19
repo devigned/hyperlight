@@ -15,7 +15,7 @@ use hyperlight_common::outb::{OutBAction, VmAction};
 use mshv_bindings::{
     DebugRegisters, HV_STATUS_INVALID_HYPERCALL_CODE, HV_X64_REGISTER_CLASS_FLAGS,
     HV_X64_REGISTER_CLASS_GENERAL, HV_X64_REGISTER_CLASS_IP, LapicState, StandardRegisters, XSave,
-    Xcrs, get_gp_regs_field_ptr, hv_message_type_HVMSG_GPA_INTERCEPT,
+    get_gp_regs_field_ptr, hv_message_type_HVMSG_GPA_INTERCEPT,
     hv_message_type_HVMSG_HYPERCALL_INTERCEPT, hv_message_type_HVMSG_UNMAPPED_GPA,
     hv_message_type_HVMSG_X64_HALT, hv_message_type_HVMSG_X64_IO_PORT_INTERCEPT,
     hv_partition_property_code_HV_PARTITION_PROPERTY_REFERENCE_TIME, hv_register_assoc,
@@ -2523,12 +2523,12 @@ impl SmpSandbox {
             );
         }
 
-        // `[V7-1]`: Fresh destination VcpuFds must have `isvalid == 0 && dirty == 0` before install.
+        // Fresh destination VcpuFds must have `dirty == 0` before install.
         for fd in &fds {
             super::verify_fresh_vp_reg_page_clean(fd)?;
         }
 
-        // `[V7-3]`: Install partition-wide Hyper-V synthetic MSRs once on VP 0
+        // Install partition-wide Hyper-V synthetic MSRs once on VP 0
         // (`GUEST_OS_ID` strictly before `HYPERCALL`, and `REFERENCE_TSC` after memslots).
         if *guest_os_id_msr != 0 || *hypercall_msr != 0 || *reference_tsc_msr != 0 {
             let mut part_assocs = Vec::with_capacity(3);
@@ -2562,7 +2562,7 @@ impl SmpSandbox {
                 .map_err(|e| new_error!("install MSHV partition-wide synthetic MSRs: {e}"))?;
         }
 
-        // `[V7-2]`: Restore `HV_X64_REGISTER_TSC` anchored to a single host `rdtsc` sample.
+        // Restore `HV_X64_REGISTER_TSC` anchored to a single host `rdtsc` sample.
         // SAFETY: `_rdtsc` has no preconditions.
         let anchor_install = unsafe { core::arch::x86_64::_rdtsc() };
         for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
@@ -2620,10 +2620,8 @@ impl SmpSandbox {
         for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
             super::install_mshv_sregs_coherent(fd, &super::paused_to_sregs(&vcpu_cfg.sregs))
                 .map_err(|e| new_error!("install MSHV SREGS on VP {id}: {e}"))?;
-            fd.set_xcrs(&Xcrs {
-                xcr0: vcpu_cfg.xcrs,
-            })
-            .map_err(|e| new_error!("install MSHV XCRS on VP {id}: {e}"))?;
+            super::install_mshv_xcrs_coherent(fd, vcpu_cfg.xcrs)
+                .map_err(|e| new_error!("install MSHV XCRS on VP {id}: {e}"))?;
             let mut xsave = XSave::default();
             xsave.buffer.copy_from_slice(&vcpu_cfg.xsave_bytes);
             fd.set_xsave(&xsave)
@@ -2669,8 +2667,7 @@ impl SmpSandbox {
                 .map_err(|e| new_error!("install MSHV VcpuEvents on VP {id}: {e}"))?;
         }
 
-        // `[V7-1]`, `[V7-2]`, `[V7-3]`: Assert `vp_reg_page` coherence after install
-        // and perform semantic readback across all VPs.
+        // Assert `vp_reg_page` coherence after install and perform semantic readback across all VPs.
         for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
             super::verify_installed_vp_reg_page_coherent(fd)?;
             let ev = fd
@@ -2720,6 +2717,10 @@ impl SmpSandbox {
                     ..Default::default()
                 },
                 hv_register_assoc {
+                    name: mshv_bindings::hv_register_name_HV_X64_REGISTER_XFEM,
+                    ..Default::default()
+                },
+                hv_register_assoc {
                     name: hv_register_name_HV_REGISTER_GUEST_OS_ID,
                     ..Default::default()
                 },
@@ -2733,24 +2734,26 @@ impl SmpSandbox {
                 },
             ];
             fd.get_reg(&mut tsc_check)
-                .map_err(|e| new_error!("readback MSHV TSC/synthetic MSRs on VP {id}: {e}"))?;
-            // SAFETY: `get_reg` populated all 4 scalar `reg64` entries.
-            let (got_tsc, got_os_id, got_hc, got_ref_tsc) = unsafe {
+                .map_err(|e| new_error!("readback MSHV TSC/XFEM/synthetic MSRs on VP {id}: {e}"))?;
+            // SAFETY: `get_reg` populated all 5 scalar `reg64` entries.
+            let (got_tsc, got_xfem, got_os_id, got_hc, got_ref_tsc) = unsafe {
                 (
                     tsc_check[0].value.reg64,
                     tsc_check[1].value.reg64,
                     tsc_check[2].value.reg64,
                     tsc_check[3].value.reg64,
+                    tsc_check[4].value.reg64,
                 )
             };
             if got_adj != 0
                 || got_tsc < vcpu_cfg.guest_tsc_at_cut
+                || got_xfem != vcpu_cfg.xcrs
                 || got_os_id != *guest_os_id_msr
                 || got_hc != *hypercall_msr
                 || got_ref_tsc != *reference_tsc_msr
             {
                 return Err(invalid(
-                    "staged MSHV TSC, TSC_ADJUST, or synthetic Hyper-V MSR readback mismatch",
+                    "staged MSHV TSC, TSC_ADJUST, XFEM, or synthetic Hyper-V MSR readback mismatch",
                 ));
             }
         }

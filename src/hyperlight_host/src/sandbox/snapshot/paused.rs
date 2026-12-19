@@ -2191,9 +2191,6 @@ impl PausedMachineConfig {
                         ]
                         .into_iter()
                         .all(is_canonical_48)
-                        || s.ds.limit == 0 && s.es.limit == 0 && s.cs.selector == 0
-                        || s.gdt.limit == 0
-                        || s.idt.limit == 0
                     {
                         return Err(invalid(
                             "invalid MSHV special registers, paging, long-mode, APIC_BASE or 64-bit CS state",
@@ -2202,13 +2199,18 @@ impl PausedMachineConfig {
                     let _ = (
                         s.cr2,
                         s.cr4,
+                        s.cs.selector,
                         s.cs.type_,
                         s.cs.db,
                         s.cs.s,
                         s.cs.g,
                         s.cs.avl,
+                        s.ds.limit,
+                        s.es.limit,
                         s.tr.limit,
                         s.ldt.limit,
+                        s.gdt.limit,
+                        s.idt.limit,
                         ev.interrupt_state,
                         ev.pending_event1,
                         vcpu.guest_tsc_at_cut,
@@ -3843,6 +3845,23 @@ mod tests {
         mshv_cfg
             .validate_with_image(&layout, elf_sha256, true, None, seg_contains_x86)
             .unwrap();
+        // Freestanding 64-bit `boot_long_mode` defaults (`gdt.limit = 0, idt.limit = 0, cs.selector = 0`) also validate.
+        {
+            let mut freestanding = mshv_cfg.clone();
+            if let PausedBackendState::MshvX86_64 { vcpus, .. } = &mut freestanding.backend {
+                for vp in vcpus {
+                    vp.sregs.cs.selector = 0;
+                    vp.sregs.ds.limit = 0;
+                    vp.sregs.es.limit = 0;
+                    vp.sregs.gdt = PausedMshvTableReg::default();
+                    vp.sregs.idt = PausedMshvTableReg::default();
+                    vp.xcrs = 0x7;
+                }
+            }
+            freestanding
+                .validate_with_image(&layout, elf_sha256, true, None, seg_contains_x86)
+                .unwrap();
+        }
         let mshv_json = serde_json::to_string(&mshv_cfg).unwrap();
         assert!(mshv_json.contains("\"kind\":\"mshv_x86_64\""));
         assert_eq!(

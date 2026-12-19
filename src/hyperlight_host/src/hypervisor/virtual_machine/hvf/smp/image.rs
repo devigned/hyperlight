@@ -788,7 +788,7 @@ impl Image {
         let source = self.template.as_slice();
         live_image.validate_with_len(source.len())?;
 
-        // `[V7-7]`: Verify every 4 KiB read-only segment and inter-segment gap against
+        // Verify every 4 KiB read-only segment and inter-segment gap against
         // `self.template` so `.text`/`.rodata` inside mixed 16 KiB spans cannot be altered.
         let mut cursor = 0usize;
         for (range, perms) in &self.segments {
@@ -869,7 +869,7 @@ impl Image {
                         },
                     )?;
                     let addr = view.base_addr();
-                    // `[V7-7]`: Invalidate I-cache after writing paused bytes into executable spans.
+                    // Invalidate I-cache after writing paused bytes into executable spans.
                     flush_icache_if_executable(addr, r.len(), perms.executable);
                     views.push(view);
                     addr

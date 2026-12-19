@@ -275,7 +275,7 @@ struct BspJob {
     ctx: Arc<EpochContext>,
     worker: Worker<'static, ()>,
     start_blocks: Option<HostSharedMemory>,
-    entry_regs: Option<(CommonRegisters, u64)>,
+    entry_regs: Option<(CommonRegisters, Option<u64>)>,
 }
 
 enum BspOwnerState {
@@ -336,7 +336,7 @@ impl BspOwner {
         ctx: Arc<EpochContext>,
         worker: Worker<'static, ()>,
         start_blocks: Option<HostSharedMemory>,
-        entry_regs: Option<(CommonRegisters, u64)>,
+        entry_regs: Option<(CommonRegisters, Option<u64>)>,
     ) -> Result<(VcpuSlot, ApRunOutcome<CommonRegisters>)> {
         {
             let mut state = self.shared.state.lock();
@@ -496,8 +496,10 @@ fn bsp_owner_loop(shared: Arc<BspOwnerShared>, mut cpu: HvfCpu) {
         #[cfg(not(loom))]
         let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if let Some((regs, sp_el0)) = entry_regs {
-                cpu.hv_vcpu_set_sys_reg(bindings::hv_sys_reg_t::HV_SYS_REG_SP_EL0, sp_el0)
-                    .map_err(|e| new_error!("set BSP SP_EL0: {e}"))?;
+                if let Some(sp0) = sp_el0 {
+                    cpu.hv_vcpu_set_sys_reg(bindings::hv_sys_reg_t::HV_SYS_REG_SP_EL0, sp0)
+                        .map_err(|e| new_error!("set BSP SP_EL0: {e}"))?;
+                }
                 cpu.hv_vcpu_set_sys_reg(bindings::hv_sys_reg_t::HV_SYS_REG_SP_EL1, regs.sp)
                     .map_err(|e| new_error!("set BSP SP_EL1: {e}"))?;
                 cpu.hv_vcpu_set_sys_reg(bindings::hv_sys_reg_t::HV_SYS_REG_TPIDRRO_EL0, 0)
@@ -520,8 +522,10 @@ fn bsp_owner_loop(shared: Arc<BspOwnerShared>, mut cpu: HvfCpu) {
         #[cfg(loom)]
         let outcome = ApRunOutcome::Completed((|| {
             if let Some((regs, sp_el0)) = entry_regs {
-                cpu.hv_vcpu_set_sys_reg(bindings::hv_sys_reg_t::HV_SYS_REG_SP_EL0, sp_el0)
-                    .map_err(|e| new_error!("set BSP SP_EL0: {e}"))?;
+                if let Some(sp0) = sp_el0 {
+                    cpu.hv_vcpu_set_sys_reg(bindings::hv_sys_reg_t::HV_SYS_REG_SP_EL0, sp0)
+                        .map_err(|e| new_error!("set BSP SP_EL0: {e}"))?;
+                }
                 cpu.hv_vcpu_set_sys_reg(bindings::hv_sys_reg_t::HV_SYS_REG_SP_EL1, regs.sp)
                     .map_err(|e| new_error!("set BSP SP_EL1: {e}"))?;
                 cpu.hv_vcpu_set_sys_reg(bindings::hv_sys_reg_t::HV_SYS_REG_TPIDRRO_EL0, 0)
@@ -1742,7 +1746,7 @@ impl Machine {
                 regs.x[0] = rand::random();
                 regs.x[1] = hyperlight_common::vmem::PAGE_SIZE as u64;
                 regs.x[2] = u64::from(hyperlight_common::log_level::GuestLogFilter::Off);
-                Some((regs, regs.sp))
+                Some((regs, Some(regs.sp)))
             }
             Some((dispatch_pc, dispatch_sp)) => {
                 let regs = CommonRegisters {
@@ -1751,7 +1755,7 @@ impl Machine {
                     pstate: PSTATE_EL1H_MASKED,
                     ..Default::default()
                 };
-                Some((regs, dispatch_sp))
+                Some((regs, None))
             }
         };
 
@@ -2236,7 +2240,7 @@ impl SmpSandbox {
             };
             interrupt.begin_staging(op_id, src_epoch_weak, src_kicks_weak)?;
 
-            // `[V7-6]`: Run all fallible preflight checks and memory staging BEFORE
+            // Run all fallible preflight checks and memory staging before
             // dropping any existing `this.machine` so preflight refusals leave `this` intact.
             let prep = this.prepare_paused_memory(&inner)?;
 
@@ -2245,7 +2249,7 @@ impl SmpSandbox {
                 prev.as_ref().map(|(e, _)| e.as_ref()),
                 prev.as_ref().map(|(_, k)| k.as_ref() as &dyn EpochKicker),
             )?;
-            // `[V7-6]`: Drop any existing `Machine` (`CpuReservation(N)`) BEFORE calling
+            // Drop any existing `Machine` (`CpuReservation(N)`) before calling
             // `Partition::new` (`reserve_cpus(N)`) so 8-vCPU resume on 8-core Macs never deadlocks.
             let _ = this.take_machine();
 
@@ -2783,7 +2787,7 @@ impl SmpSandbox {
         let root_pt_gpa = self.image.layout.get_pt_base_gpa();
         let (bsp_owner, _, _) = BspOwner::new(root_pt_gpa)?;
 
-        // `[V7-4]`: Sample `host_cnt_now = mach_absolute_time()` once and install
+        // Sample `host_cnt_now = mach_absolute_time()` once and install
         // `dst_vtimer_offset` across BSP and all AP owner threads.
         let dst_vtimer_offset = host_mach_absolute_time().wrapping_sub(prep.cntvct_at_cut);
         let expected_ids = prep.expected_ids;
