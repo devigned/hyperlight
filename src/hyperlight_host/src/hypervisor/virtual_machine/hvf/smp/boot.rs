@@ -1926,6 +1926,10 @@ impl Machine {
 pub(crate) struct SmpSandbox {
     initrd: Option<Initrd>,
     registry: Arc<FunctionRegistry>,
+    #[allow(dead_code)]
+    approved_stopped_move_profile: Option<crate::sandbox::snapshot::StoppedMoveGuestProfile>,
+    #[allow(dead_code)]
+    external_resources_clean: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
     pub(super) wait_for_park: bool,
     #[cfg(crashdump)]
@@ -1943,6 +1947,46 @@ pub(crate) struct SmpSandbox {
 impl SmpSandbox {
     pub(crate) fn registry(&self) -> &Arc<FunctionRegistry> {
         &self.registry
+    }
+
+    pub(crate) fn set_approved_stopped_move_profile(
+        &mut self,
+        profile: Option<crate::sandbox::snapshot::StoppedMoveGuestProfile>,
+    ) {
+        self.approved_stopped_move_profile = profile;
+    }
+
+    pub(crate) fn set_external_resources_clean_guard(
+        &mut self,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
+        self.external_resources_clean = guard;
+    }
+
+    pub(crate) fn pause_to_token(&mut self) -> Result<crate::sandbox::snapshot::PausedMachine> {
+        Err(crate::HyperlightError::NotSupported {
+            reason: "HVF stopped-machine live move is not yet wired",
+        })
+    }
+
+    pub(crate) fn resume_from_token(
+        &mut self,
+        paused: crate::sandbox::snapshot::PausedMachine,
+    ) -> Result<()> {
+        if paused.backend_kind() != Some(crate::sandbox::snapshot::PausedBackendKind::HvfAarch64) {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "paused machine backend does not match destination HVF hypervisor",
+            });
+        }
+        Err(crate::HyperlightError::NotSupported {
+            reason: "HVF stopped-machine live move is not yet wired",
+        })
+    }
+
+    pub(crate) fn live_move(&mut self) -> Result<()> {
+        Err(crate::HyperlightError::NotSupported {
+            reason: "HVF stopped-machine live move is not yet wired",
+        })
     }
 
     pub(crate) fn new(
@@ -1993,6 +2037,8 @@ impl SmpSandbox {
         Ok(Self {
             initrd,
             registry: Arc::new(registry),
+            approved_stopped_move_profile: None,
+            external_resources_clean: None,
             #[cfg(test)]
             wait_for_park: false,
             #[cfg(crashdump)]
@@ -2246,6 +2292,8 @@ impl SmpSandbox {
         Self {
             initrd: self.initrd.clone(),
             registry: self.registry.clone(),
+            approved_stopped_move_profile: self.approved_stopped_move_profile,
+            external_resources_clean: self.external_resources_clean.clone(),
             wait_for_park: self.wait_for_park,
             #[cfg(crashdump)]
             guest_core_dump: self.guest_core_dump,

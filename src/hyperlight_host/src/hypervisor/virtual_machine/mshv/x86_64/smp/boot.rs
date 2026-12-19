@@ -1602,6 +1602,10 @@ impl Image {
 pub(crate) struct SmpSandbox {
     initrd: Option<Initrd>,
     registry: Arc<FunctionRegistry>,
+    #[allow(dead_code)]
+    approved_stopped_move_profile: Option<crate::sandbox::snapshot::StoppedMoveGuestProfile>,
+    #[allow(dead_code)]
+    external_resources_clean: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(crashdump)]
     last_crashdump: Option<RetainedCrashDump>,
     #[cfg(all(gdb, not(loom)))]
@@ -1661,6 +1665,8 @@ impl SmpSandbox {
         Ok(Self {
             initrd,
             registry: Arc::new(registry),
+            approved_stopped_move_profile: None,
+            external_resources_clean: None,
             #[cfg(crashdump)]
             last_crashdump: None,
             #[cfg(all(gdb, not(loom)))]
@@ -1676,6 +1682,46 @@ impl SmpSandbox {
 
     pub(crate) fn registry(&self) -> &Arc<FunctionRegistry> {
         &self.registry
+    }
+
+    pub(crate) fn set_approved_stopped_move_profile(
+        &mut self,
+        profile: Option<crate::sandbox::snapshot::StoppedMoveGuestProfile>,
+    ) {
+        self.approved_stopped_move_profile = profile;
+    }
+
+    pub(crate) fn set_external_resources_clean_guard(
+        &mut self,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
+        self.external_resources_clean = guard;
+    }
+
+    pub(crate) fn pause_to_token(&mut self) -> Result<crate::sandbox::snapshot::PausedMachine> {
+        Err(crate::HyperlightError::NotSupported {
+            reason: "MSHV stopped-machine live move is not yet wired",
+        })
+    }
+
+    pub(crate) fn resume_from_token(
+        &mut self,
+        paused: crate::sandbox::snapshot::PausedMachine,
+    ) -> Result<()> {
+        if paused.backend_kind() != Some(crate::sandbox::snapshot::PausedBackendKind::MshvX86_64) {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "paused machine backend does not match destination MSHV hypervisor",
+            });
+        }
+        Err(crate::HyperlightError::NotSupported {
+            reason: "MSHV stopped-machine live move is not yet wired",
+        })
+    }
+
+    pub(crate) fn live_move(&mut self) -> Result<()> {
+        Err(crate::HyperlightError::NotSupported {
+            reason: "MSHV stopped-machine live move is not yet wired",
+        })
     }
 
     pub(crate) fn interrupt_handle(&self) -> Arc<dyn InterruptHandle> {

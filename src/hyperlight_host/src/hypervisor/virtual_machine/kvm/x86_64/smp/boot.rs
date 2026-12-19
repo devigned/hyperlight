@@ -38,10 +38,10 @@ use crate::sandbox::host_funcs::FunctionRegistry;
 use crate::sandbox::snapshot::paused::{
     ContinuationTag, FORBIDDEN_PIO_PORT, FrozenContinuation, KvmSmpExitStats,
     MSR_IA32_TSC_ADJUST_INDEX, MT_PAUSED_MACHINE_CONFIG_V1, MT_PAUSED_MACHINE_IMAGE_V1,
-    MT_PAUSED_MACHINE_SCRATCH_V1, PAUSED_MACHINE_FORMAT_VERSION, POISON_GPRS, PausedCpuidEntry,
-    PausedDebugRegs, PausedMachine, PausedMachineConfig, PausedMachineInner, PausedMsrEntry,
-    PausedVcpuEvents, PausedVcpuState, PausedXcr, STOPPED_MOVE_MSR_MANIFEST,
-    StoppedMoveGuestProfile, verify_no_open_external_resources,
+    MT_PAUSED_MACHINE_SCRATCH_V1, PAUSED_MACHINE_FORMAT_VERSION, POISON_GPRS, PausedBackendKind,
+    PausedBackendState, PausedCpuidEntry, PausedDebugRegs, PausedMachine, PausedMachineConfig,
+    PausedMachineInner, PausedMsrEntry, PausedVcpuEvents, PausedVcpuState, PausedXcr,
+    STOPPED_MOVE_MSR_MANIFEST, StoppedMoveGuestProfile, verify_no_open_external_resources,
 };
 use crate::{Result, new_error};
 
@@ -2428,6 +2428,18 @@ impl SmpSandbox {
         self.machine.is_some()
     }
 
+    fn restore_stopped_wake_slot_if_ready<T>(&self, res: &Result<T>) {
+        if res.is_err()
+            && !matches!(res, Err(crate::HyperlightError::ExecutionCanceledByHost()))
+            && let Some(m) = self.machine.as_ref()
+        {
+            let bounds = self.user_scratch_gpa_bounds();
+            self.interrupt
+                .wake_slot()
+                .set_stopped(m.user_scratch.clone(), bounds, false);
+        }
+    }
+
     /// Capture a linear 1-to-1 [`PausedMachine`] and revoke the source partition.
     pub(crate) fn pause_to_token(&mut self) -> Result<PausedMachine> {
         if self.machine.is_none() {
@@ -2435,7 +2447,7 @@ impl SmpSandbox {
         }
         let interrupt = self.interrupt.clone();
         interrupt.wake_slot().revoke(false);
-        interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
+        let res = interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
             let (src_epoch, src_kicks) = {
                 let m = this
                     .machine
@@ -2455,15 +2467,22 @@ impl SmpSandbox {
             this.take_machine();
             interrupt.check_not_cancelled(op_id)?;
             Ok(paused)
-        })
+        });
+        self.restore_stopped_wake_slot_if_ready(&res);
+        res
     }
 
     /// Consume a linear [`PausedMachine`] and install its destination VM under this
     /// sandbox's persistent [`InterruptHandle`], preserving `snapshot_generation`.
     pub(crate) fn resume_from_token(&mut self, paused: PausedMachine) -> Result<()> {
+        if paused.backend_kind() != Some(PausedBackendKind::KvmX86_64) {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "paused machine backend does not match destination KVM hypervisor",
+            });
+        }
         let interrupt = self.interrupt.clone();
         interrupt.wake_slot().revoke(false);
-        interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
+        let res = interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
             let inner = paused.consume()?;
             let prev = this
                 .machine
@@ -2485,7 +2504,9 @@ impl SmpSandbox {
             interrupt.begin_staging(op_id, src_epoch_weak, src_kicks_weak)?;
             let candidate = this.stage_paused_inner(&inner)?;
             this.install_staged_machine(&interrupt, op_id, prev.as_ref(), candidate)
-        })
+        });
+        self.restore_stopped_wake_slot_if_ready(&res);
+        res
     }
 
     /// Atomically move the stopped partition to an independent KVM VM instance
@@ -2496,7 +2517,7 @@ impl SmpSandbox {
         }
         let interrupt = self.interrupt.clone();
         interrupt.wake_slot().revoke(false);
-        interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
+        let res = interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
             let prev = {
                 let m = this
                     .machine
@@ -2513,7 +2534,9 @@ impl SmpSandbox {
             let inner = this.capture_stopped_inner()?;
             let candidate = this.stage_paused_inner(&inner)?;
             this.install_staged_machine(&interrupt, op_id, Some(&prev), candidate)
-        })
+        });
+        self.restore_stopped_wake_slot_if_ready(&res);
+        res
     }
 
     fn install_staged_machine(
@@ -2886,7 +2909,6 @@ impl SmpSandbox {
             image_sha256: image.compute_sha256(),
             scratch_sha256: scratch.compute_sha256(),
             initrd_gpa_and_sha256: self.initrd.as_ref().map(Initrd::gpa_and_sha256),
-            cpl0_syscall_entry: self.image.cpl0_syscall_entry,
             scratch_size: layout.get_scratch_size(),
             transport: [
                 layout.get_g2h_queue_size(),
@@ -2900,10 +2922,13 @@ impl SmpSandbox {
             wakes,
             next_cid,
             dispatch,
-            has_get_tsc_hz,
-            profile,
             virtq,
-            vcpus,
+            backend: PausedBackendState::KvmX86_64 {
+                cpl0_syscall_entry: self.image.cpl0_syscall_entry,
+                has_get_tsc_hz,
+                profile,
+                vcpus,
+            },
         };
         if let Err(err) = config.validate_with_image(
             layout,
@@ -2939,6 +2964,11 @@ impl SmpSandbox {
                 reason: "stopped-machine live move requires x86-64 KVM split-irqchip with enable_apicv=N",
             });
         }
+        let PausedBackendState::KvmX86_64 { profile, vcpus, .. } = &inner.config.backend else {
+            return Err(invalid(
+                "paused machine backend does not match destination KVM hypervisor",
+            ));
+        };
         crate::sandbox::snapshot::validate_host_functions(&inner.host_functions, &self.registry)?;
         verify_no_open_external_resources(
             &self.registry,
@@ -2982,9 +3012,9 @@ impl SmpSandbox {
             start_blocks,
             gpa,
             &self.cfg,
-            Some(inner.config.profile.disabled_quirks2),
+            Some(profile.disabled_quirks2),
         )?;
-        if !partition.apicv_disabled || partition.xsave2_len != inner.config.profile.xsave2_len {
+        if !partition.apicv_disabled || partition.xsave2_len != profile.xsave2_len {
             return Err(invalid(
                 "destination VM XSAVE2 length or APICv profile mismatch",
             ));
@@ -2996,7 +3026,7 @@ impl SmpSandbox {
             .image
             .attach_paused(partition, &inner.image, self.initrd.as_ref())?;
         let mut fds = Vec::with_capacity(count);
-        for (id, vcpu_cfg) in inner.config.vcpus.iter().enumerate() {
+        for (id, vcpu_cfg) in vcpus.iter().enumerate() {
             let mut fd = partition.create_vcpu(id as u8)?;
             {
                 let run = fd.get_kvm_run();
@@ -3021,9 +3051,7 @@ impl SmpSandbox {
             fd.set_cpuid2(&cpuid)
                 .map_err(|e| new_error!("install recorded CPUID2 on vCPU {id}: {e}"))?;
             let post_cpuid_xsave2 = partition.vm.check_extension_raw(KVM_CAP_XSAVE2.into());
-            if post_cpuid_xsave2 <= 0
-                || post_cpuid_xsave2 as usize != inner.config.profile.xsave2_len
-            {
+            if post_cpuid_xsave2 <= 0 || post_cpuid_xsave2 as usize != profile.xsave2_len {
                 return Err(invalid(
                     "destination XSAVE2 size changed after KVM_SET_CPUID2",
                 ));
@@ -3049,7 +3077,7 @@ impl SmpSandbox {
 
         // Step 3: Per-vCPU `SREGS2`, `XCRS`, `max(4096, xsave2_len)` `XSAVE`,
         // 11-MSR manifest (excluding `0x3B`), `DEBUGREGS`, then `REGS`.
-        for (id, (fd, vcpu_cfg)) in fds.iter().zip(&inner.config.vcpus).enumerate() {
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
             // SAFETY: `kvm_sregs2` is a 320-byte plain C struct, and `validate_with_image` checked `sregs2_bytes.len() == 320`.
             let sregs2: kvm_sregs2 = unsafe {
                 let mut zeroed: kvm_sregs2 = std::mem::MaybeUninit::zeroed().assume_init();
@@ -3079,7 +3107,7 @@ impl SmpSandbox {
             }
             fd.set_xcrs(&xcrs)
                 .map_err(|e| new_error!("install XCRS on vCPU {id}: {e}"))?;
-            super::set_xsave_dynamic(fd, inner.config.profile.xsave2_len, &vcpu_cfg.xsave_words)?;
+            super::set_xsave_dynamic(fd, profile.xsave2_len, &vcpu_cfg.xsave_words)?;
 
             let msr_entries: Vec<kvm_msr_entry> = vcpu_cfg
                 .msrs
@@ -3121,7 +3149,7 @@ impl SmpSandbox {
         }
 
         // Step 4: `KVM_SET_LAPIC` on all vCPUs after `SREGS2`, with zero `signal_msi`.
-        for (id, (fd, vcpu_cfg)) in fds.iter().zip(&inner.config.vcpus).enumerate() {
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
             let mut lapic = kvm_lapic_state::default();
             for (dst, &src) in lapic.regs.iter_mut().zip(&vcpu_cfg.lapic_bytes) {
                 *dst = src as i8;
@@ -3131,7 +3159,7 @@ impl SmpSandbox {
         }
 
         // Step 5: `KVM_SET_MP_STATE(RUNNABLE)` then `KVM_SET_VCPU_EVENTS` last.
-        for (id, (fd, vcpu_cfg)) in fds.iter().zip(&inner.config.vcpus).enumerate() {
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
             fd.set_mp_state(kvm_mp_state {
                 mp_state: KVM_MP_STATE_RUNNABLE,
             })
@@ -3169,7 +3197,7 @@ impl SmpSandbox {
         let mut query_indices = Vec::with_capacity(STOPPED_MOVE_MSR_MANIFEST.len() + 1);
         query_indices.extend_from_slice(&STOPPED_MOVE_MSR_MANIFEST);
         query_indices.push(MSR_IA32_TSC_ADJUST_INDEX);
-        for (id, (fd, vcpu_cfg)) in fds.iter().zip(&inner.config.vcpus).enumerate() {
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
             if fd
                 .get_mp_state()
                 .map_err(|e| new_error!("readback MP_STATE vCPU {id}: {e}"))?
@@ -3314,7 +3342,7 @@ impl SmpSandbox {
                     return Err(invalid("staged vCPU XCRS readback mismatch"));
                 }
             }
-            let xsave_readback = super::get_xsave2(fd, inner.config.profile.xsave2_len)?;
+            let xsave_readback = super::get_xsave2(fd, profile.xsave2_len)?;
             if xsave_readback != vcpu_cfg.xsave_words {
                 return Err(invalid("staged vCPU XSAVE2 readback mismatch"));
             }
@@ -3371,7 +3399,7 @@ impl SmpSandbox {
             .into_iter()
             .zip(queues)
             .zip(ipi_controls)
-            .zip(inner.continuations.iter().zip(&inner.config.vcpus))
+            .zip(inner.continuations.iter().zip(vcpus))
             .enumerate()
         {
             let ap = if id == 0 {

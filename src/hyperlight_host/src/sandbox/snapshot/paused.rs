@@ -34,65 +34,112 @@ pub(crate) const MT_PAUSED_MACHINE_SCRATCH_V1: &str =
     "application/vnd.hyperlight.paused-machine.scratch.v1";
 
 /// Schema version for [`PausedMachineConfig`].
-pub const PAUSED_MACHINE_FORMAT_VERSION: u32 = 2;
+pub const PAUSED_MACHINE_FORMAT_VERSION: u32 = 3;
 
 /// Architectural `RFLAGS.TF` single-step flag forbidden across scalar `OUT` completion.
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        test,
+        all(kvm, target_arch = "x86_64"),
+        all(mshv3, target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
 pub(crate) const X86_EFLAGS_TF: u64 = 1 << 8;
-/// Architectural `RFLAGS.RF` cleared when `kvm_skip_emulated_instruction` advances `RIP`.
+/// Architectural `RFLAGS.RF` cleared when retiring an emulated scalar `OUT` instruction.
 pub(crate) const X86_EFLAGS_RF: u64 = 1 << 16;
 /// `RFLAGS` bits forbidden on `ParkVcpu(112)` retirement (`TF | IF | DF | NT | VM | AC`).
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const PARK_FORBIDDEN_RFLAGS: u64 = 0x0006_4700;
 /// `DR7` bits forbidden on `ParkVcpu(112)` retirement (`L0..L3 | G0..G3 | GD`).
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const PARK_FORBIDDEN_DR7: u64 = 0x20ff;
 /// Forbidden KVM debug/fast-PIO port excluded from scalar `OUT` completion.
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const FORBIDDEN_PIO_PORT: u16 = 0x7e;
 /// `KVM_VCPUEVENT_VALID_PAYLOAD` bit (`1 << 4`) proving `KVM_CAP_EXCEPTION_PAYLOAD` (`164`).
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const VCPUEVENT_VALID_PAYLOAD: u32 = 16;
 /// Required `CR0.PG | CR0.PE` bits for 64-bit paged guest execution.
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const X86_CR0_PE_PG: u64 = 0x8000_0001;
 /// Required `EFER.LMA | EFER.LME` bits for 64-bit long mode.
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const X86_EFER_LME_LMA: u64 = 0x0000_0500;
+/// Required `EL1h` (`SPSel = 1`) with `D | A | I | F` masked on AArch64 warm AP entry.
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+pub(crate) const HVF_PSTATE_EL1H_MASKED: u64 = 0x3c5;
+/// Forbidden `MDSCR_EL1` debug-enable bits (`SS | KDE | MDE`) at stopped HVF cuts.
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+pub(crate) const HVF_MDSCR_FORBIDDEN: u64 = (1 << 0) | (1 << 13) | (1 << 15);
+/// `SPSR_EL1` / `CPSR` software single-step bit (`SS`, bit `21`), forbidden at stopped HVF cuts.
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+pub(crate) const HVF_CPSR_SS: u64 = 1 << 21;
+/// `SCTLR_EL1` pointer-authentication key-enable mask (`EnDB | EnDA | EnIB | EnIA`).
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+pub(crate) const SCTLR_EL1_PAC_EN_MASK: u64 = (1 << 13) | (1 << 27) | (1 << 30) | (1 << 31);
 
 /// Target-independent `kvm_sregs2` byte size and field offsets (`const`-checked on `x86_64` KVM).
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_BYTES_LEN: usize = 320;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_CS_BASE_OFF: usize = 0;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_CS_PRESENT_OFF: usize = 15;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_CS_DPL_OFF: usize = 16;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_CS_L_OFF: usize = 19;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_FS_BASE_OFF: usize = 72;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_GS_BASE_OFF: usize = 96;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_TR_OFF: usize = 144;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_GDT_OFF: usize = 192;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_IDT_OFF: usize = 208;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_CR0_OFF: usize = 224;
 #[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) const SREGS2_CR2_OFF: usize = 232;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_CR3_OFF: usize = 240;
 #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_CR4_OFF: usize = 248;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_CR8_OFF: usize = 256;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_EFER_OFF: usize = 264;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const SREGS2_APIC_BASE_OFF: usize = 272;
 
 /// UAPI capability IDs recorded in stopped-machine metadata.
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const CAP_SYNC_REGS: u32 = 74;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const CAP_SIGNAL_MSI: u32 = 77;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const CAP_SPLIT_IRQCHIP: u32 = 121;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const CAP_IMMEDIATE_EXIT: u32 = 136;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const CAP_EXCEPTION_PAYLOAD: u32 = 164;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const CAP_SREGS2: u32 = 200;
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const CAP_XSAVE2: u32 = 208;
 
 /// KVM paravirtualized steal-time MSR (`0x4B56_4D03` in `asm/kvm_para.h`; note
 /// `0x4B56_4D05` is `MSR_KVM_POLL_CONTROL`), allowed `READ | WRITE` on KVM SMP and
 /// captured/validated across 1-to-1 `PausedMachine` moves.
-#[cfg_attr(not(any(test, target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const MSR_KVM_STEAL_TIME: u32 = 0x4b56_4d03;
 
-/// Exact 11-MSR versioned install manifest (`0x3B` `MSR_IA32_TSC_ADJUST` is queried and
+/// Exact 11-MSR versioned KVM install manifest (`0x3B` `MSR_IA32_TSC_ADJUST` is queried and
 /// asserted zero on capture, then excluded from destination `KVM_SET_MSRS`).
-#[cfg(any(test, target_arch = "x86_64"))]
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 pub(crate) const STOPPED_MOVE_MSR_MANIFEST: [u32; 11] = [
     0xc000_0103,        // MSR_TSC_AUX
     0xc000_0081,        // MSR_STAR
@@ -105,6 +152,22 @@ pub(crate) const STOPPED_MOVE_MSR_MANIFEST: [u32; 11] = [
     0xc000_0102,        // MSR_KERNEL_GS_BASE
     0x0000_0277,        // MSR_PAT
     MSR_KVM_STEAL_TIME, // MSR_KVM_STEAL_TIME
+];
+
+/// Exact 10-MSR versioned per-VP MSHV install manifest (`0x3B` and `0x6E0` are asserted zero,
+/// and partition-wide `0x4000_0000`, `0x4000_0001`, and `0x4000_0021` are stored on the backend).
+#[cfg_attr(not(any(test, all(mshv3, target_arch = "x86_64"))), allow(dead_code))]
+pub(crate) const MSHV_STOPPED_MOVE_MSR_MANIFEST: [u32; 10] = [
+    0xc000_0103, // MSR_TSC_AUX
+    0xc000_0081, // MSR_STAR
+    0xc000_0082, // MSR_LSTAR
+    0xc000_0084, // MSR_SFMASK
+    0xc000_0083, // MSR_CSTAR
+    0x0000_0174, // MSR_SYSENTER_CS
+    0x0000_0175, // MSR_SYSENTER_ESP
+    0x0000_0176, // MSR_SYSENTER_EIP
+    0xc000_0102, // MSR_KERNEL_GS_BASE
+    0x0000_0277, // MSR_PAT
 ];
 
 /// `MSR_IA32_TSC_ADJUST` (`0x3B`), asserted zero on source and readback, excluded from `SET_MSRS`.
@@ -227,6 +290,7 @@ pub(crate) enum ContinuationTag {
     },
 }
 
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
 impl ContinuationTag {
     /// Return `(resume_rip, resume_rsp, argument)` for AP continuations, or `None` for BSP halt.
     pub(crate) const fn ap_resume_tuple(self) -> Option<(u64, u64, u64)> {
@@ -1220,10 +1284,21 @@ pub(crate) struct PausedXcr {
     pub value: u64,
 }
 
-/// Per-vCPU 5-step architectural and host-continuation state.
+/// Target hypervisor and CPU architecture of a [`PausedMachine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PausedBackendKind {
+    /// Linux x86-64 KVM split-irqchip SMP.
+    KvmX86_64,
+    /// Linux x86-64 Microsoft Hypervisor (`MSHV`) SMP.
+    MshvX86_64,
+    /// macOS Apple Silicon `Hypervisor.framework` (`HVF`) SMP.
+    HvfAarch64,
+}
+
+/// Per-vCPU 5-step KVM architectural and host-continuation state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PausedVcpuState {
+pub(crate) struct PausedKvmVcpuState {
     pub id: u32,
     pub mp_state: u32,
     pub continuation: ContinuationTag,
@@ -1237,7 +1312,7 @@ pub(crate) struct PausedVcpuState {
     /// `u32`-aligned `XSAVE2` words sized to `max(4096, xsave2_len) / 4`.
     pub xsave_words: Vec<u32>,
     pub debug_regs: PausedDebugRegs,
-    /// Exact 10-MSR install manifest (`0x3B` excluded).
+    /// Exact 11-MSR install manifest (`0x3B` excluded).
     pub msrs: Vec<PausedMsrEntry>,
     /// Captured `MSR_IA32_TSC_ADJUST` (`0x3B`), required zero.
     pub tsc_adjust: u64,
@@ -1246,7 +1321,11 @@ pub(crate) struct PausedVcpuState {
     pub tsc_offset: u64,
 }
 
-impl PausedVcpuState {
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+pub(crate) type PausedVcpuState = PausedKvmVcpuState;
+
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+impl PausedKvmVcpuState {
     #[inline]
     pub(crate) fn sregs2_u64(&self, off: usize) -> u64 {
         let mut raw = [0u8; 8];
@@ -1302,10 +1381,10 @@ impl PausedVcpuState {
     }
 }
 
-/// Capability and VM-profile record captured at VM creation.
+/// KVM capability and VM-profile record captured at VM creation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PausedCapabilityProfile {
+pub(crate) struct PausedKvmCapabilityProfile {
     pub signal_msi_cap: u32,
     pub sync_regs_cap: u32,
     pub split_irqchip_cap: u32,
@@ -1317,6 +1396,213 @@ pub(crate) struct PausedCapabilityProfile {
     pub xsave2_len: usize,
     pub disabled_quirks2: u64,
     pub apicv_disabled: bool,
+}
+
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+pub(crate) type PausedCapabilityProfile = PausedKvmCapabilityProfile;
+
+/// Recorded x86-64 segment descriptor for `PausedMshvSpecialRegs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PausedMshvSegmentReg {
+    pub base: u64,
+    pub limit: u32,
+    pub selector: u16,
+    pub type_: u8,
+    pub present: u8,
+    pub dpl: u8,
+    pub db: u8,
+    pub s: u8,
+    pub l: u8,
+    pub g: u8,
+    pub avl: u8,
+    pub unusable: u8,
+}
+
+/// Recorded x86-64 descriptor-table register (`GDTR` / `IDTR`) for `PausedMshvSpecialRegs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PausedMshvTableReg {
+    pub base: u64,
+    pub limit: u16,
+}
+
+/// Recorded MSHV special registers (`CS..SS`, `TR`, `LDTR`, `GDTR`, `IDTR`, `CR0..CR8`, `EFER`, `APIC_BASE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PausedMshvSpecialRegs {
+    pub cs: PausedMshvSegmentReg,
+    pub ds: PausedMshvSegmentReg,
+    pub es: PausedMshvSegmentReg,
+    pub fs: PausedMshvSegmentReg,
+    pub gs: PausedMshvSegmentReg,
+    pub ss: PausedMshvSegmentReg,
+    pub tr: PausedMshvSegmentReg,
+    pub ldt: PausedMshvSegmentReg,
+    pub gdt: PausedMshvTableReg,
+    pub idt: PausedMshvTableReg,
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub cr8: u64,
+    pub efer: u64,
+    pub apic_base: u64,
+}
+
+/// Recorded 5-register MSHV `VcpuEvents` state (`PENDING_INTERRUPTION`, `INTERRUPT_STATE`,
+/// `INTERNAL_ACTIVITY_STATE`, `PENDING_EVENT0`, `PENDING_EVENT1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PausedMshvVcpuEvents {
+    pub pending_interruption: u64,
+    pub interrupt_state: u64,
+    pub internal_activity_state: u64,
+    pub pending_event0: [u8; 16],
+    pub pending_event1: [u8; 16],
+}
+
+/// Per-VP architectural, LAPIC, `XSave`, MSR, and TSC state for x86-64 MSHV.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PausedMshvVcpuState {
+    pub id: u32,
+    pub online: bool,
+    pub continuation: ContinuationTag,
+    pub guest_tsc_at_cut: u64,
+    pub regs: PausedGprs,
+    pub sregs: PausedMshvSpecialRegs,
+    pub debug_regs: PausedDebugRegs,
+    pub xcrs: u64,
+    pub xsave_bytes: Vec<u8>,
+    pub lapic_bytes: Vec<u8>,
+    pub events: PausedMshvVcpuEvents,
+    pub msrs: Vec<PausedMsrEntry>,
+    pub tsc_adjust: u64,
+    pub tsc_deadline: u64,
+    pub cpuid: Vec<PausedCpuidEntry>,
+}
+
+/// Recorded ARMv8.3 pointer-authentication key registers (`AP{IA,IB,DA,DB,GA}KEY{LO,HI}_EL1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PausedHvfPacKeys {
+    pub apia_lo: u64,
+    pub apia_hi: u64,
+    pub apib_lo: u64,
+    pub apib_hi: u64,
+    pub apda_lo: u64,
+    pub apda_hi: u64,
+    pub apdb_lo: u64,
+    pub apdb_hi: u64,
+    pub apga_lo: u64,
+    pub apga_hi: u64,
+}
+
+/// Recorded AArch64 EL1/EL0 system registers for macOS HVF.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PausedHvfSysRegs {
+    pub ttbr0_el1: u64,
+    pub ttbr1_el1: u64,
+    pub tcr_el1: u64,
+    pub mair_el1: u64,
+    pub amair_el1: u64,
+    pub sctlr_el1: u64,
+    pub cpacr_el1: u64,
+    pub vbar_el1: u64,
+    pub contextidr_el1: u64,
+    pub sp_el0: u64,
+    pub sp_el1: u64,
+    pub tpidr_el0: u64,
+    pub tpidr_el1: u64,
+    pub tpidrro_el0: u64,
+    pub elr_el1: u64,
+    pub spsr_el1: u64,
+    pub esr_el1: u64,
+    pub far_el1: u64,
+    pub par_el1: u64,
+    pub afsr0_el1: u64,
+    pub afsr1_el1: u64,
+    pub mdscr_el1: u64,
+    pub cntkctl_el1: u64,
+    pub cntv_ctl_el0: u64,
+    pub cntv_cval_el0: u64,
+}
+
+/// Per-vCPU AArch64 GPR, SIMD/FP, system-register, and continuation state for macOS HVF.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PausedHvfVcpuState {
+    pub id: u32,
+    pub online: bool,
+    pub continuation: ContinuationTag,
+    pub ap_percpu_base: Option<u64>,
+    pub x: [u64; 31],
+    pub pc: u64,
+    pub cpsr: u64,
+    pub simd_q: [[u64; 2]; 32],
+    pub fpsr: u32,
+    pub fpcr: u32,
+    pub sys_regs: PausedHvfSysRegs,
+    pub pac_keys: Option<PausedHvfPacKeys>,
+    pub vtimer_masked: bool,
+    pub fiq_pending: bool,
+    pub serror_pending: bool,
+}
+
+/// Hypervisor- and architecture-tagged CPU/partition state inside [`PausedMachineConfig`] v3.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum PausedBackendState {
+    KvmX86_64 {
+        cpl0_syscall_entry: Option<u64>,
+        has_get_tsc_hz: bool,
+        profile: PausedKvmCapabilityProfile,
+        vcpus: Vec<PausedKvmVcpuState>,
+    },
+    MshvX86_64 {
+        cpl0_syscall_entry: Option<u64>,
+        has_get_tsc_hz: bool,
+        tsc_khz: u32,
+        xcomp_bv: [u8; 8],
+        guest_os_id_msr: u64,
+        hypercall_msr: u64,
+        reference_tsc_msr: u64,
+        partition_ref_time_100ns: u64,
+        vcpus: Vec<PausedMshvVcpuState>,
+    },
+    HvfAarch64 {
+        cntfrq_hz: u64,
+        cntvct_at_cut: u64,
+        midr_el1: u64,
+        id_aa64pfr0_el1: u64,
+        id_aa64pfr1_el1: u64,
+        id_aa64isar0_el1: u64,
+        id_aa64isar1_el1: u64,
+        id_aa64mmfr0_el1: u64,
+        id_aa64mmfr1_el1: u64,
+        id_aa64mmfr2_el1: u64,
+        vcpus: Vec<PausedHvfVcpuState>,
+    },
+}
+
+impl PausedBackendState {
+    pub(crate) const fn kind(&self) -> PausedBackendKind {
+        match self {
+            Self::KvmX86_64 { .. } => PausedBackendKind::KvmX86_64,
+            Self::MshvX86_64 { .. } => PausedBackendKind::MshvX86_64,
+            Self::HvfAarch64 { .. } => PausedBackendKind::HvfAarch64,
+        }
+    }
+
+    pub(crate) fn vcpu_len(&self) -> usize {
+        match self {
+            Self::KvmX86_64 { vcpus, .. } => vcpus.len(),
+            Self::MshvX86_64 { vcpus, .. } => vcpus.len(),
+            Self::HvfAarch64 { vcpus, .. } => vcpus.len(),
+        }
+    }
 }
 
 /// Versioned stopped-machine configuration validated before staging.
@@ -1332,22 +1618,57 @@ pub(crate) struct PausedMachineConfig {
     pub image_sha256: [u8; 32],
     pub scratch_sha256: [u8; 32],
     pub initrd_gpa_and_sha256: Option<(u64, [u8; 32])>,
-    pub cpl0_syscall_entry: Option<u64>,
     pub scratch_size: usize,
     pub transport: [usize; 6],
     pub num_vcpus: u32,
     pub wakes: u8,
     pub next_cid: u32,
     pub dispatch: (u64, u64),
-    pub has_get_tsc_hz: bool,
-    pub profile: PausedCapabilityProfile,
     pub virtq: SmpVirtqState,
-    pub vcpus: Vec<PausedVcpuState>,
+    pub backend: PausedBackendState,
+}
+
+#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+fn validate_x86_lapic_page(lapic_bytes: &[u8], idx: usize) -> Result<()> {
+    let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
+    if lapic_bytes.len() != 1024 {
+        return Err(invalid("LAPIC register page must be 1024 bytes"));
+    }
+    let lapic_u32 = |off: usize| -> u32 {
+        let mut raw = [0u8; 4];
+        if let Some(src) = lapic_bytes.get(off..off + 4) {
+            raw.copy_from_slice(src);
+        }
+        u32::from_le_bytes(raw)
+    };
+    let apic_id = lapic_u32(0x20);
+    let spiv = lapic_u32(0xf0);
+    let lvtt = lapic_u32(0x320);
+    let tmict = lapic_u32(0x380);
+    let tmcct = lapic_u32(0x390);
+    if apic_id != (idx as u32) << 24 || spiv & 0x100 == 0 {
+        return Err(invalid(
+            "LAPIC ID changed or SPIV software-enable bit clear",
+        ));
+    }
+    if tmict != 0 || tmcct != 0 || lvtt & (1 << 16) == 0 || ((lvtt >> 17) & 0x3) != 0 {
+        return Err(invalid("armed or non-oneshot LAPIC timer is unsupported"));
+    }
+    Ok(())
 }
 
 impl PausedMachineConfig {
+    #[cfg(test)]
+    pub(crate) fn kvm_vcpus(&self) -> &[PausedKvmVcpuState] {
+        match &self.backend {
+            PausedBackendState::KvmX86_64 { vcpus, .. } => vcpus,
+            _ => panic!("expected KvmX86_64 backend"),
+        }
+    }
+
     /// Validate TSC calibration proof (`CPUID.15H`, `CPUID.0x40000010`, or `GetTscHz`),
     /// checking leaf-0 / leaf-`0x4000_0000` maximums and rejecting an uncalibrated fallback.
+    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     pub(crate) fn verify_tsc_calibration(
         cpuid: &[PausedCpuidEntry],
         has_get_tsc_hz: bool,
@@ -1400,7 +1721,7 @@ impl PausedMachineConfig {
         Ok(())
     }
 
-    /// Validate full 5-step architectural, LAPIC, TSC, capability, and continuation invariants.
+    /// Validate full architectural, interrupt-controller, clock, capability, and continuation invariants.
     #[cfg(test)]
     pub(crate) fn validate(
         &self,
@@ -1409,16 +1730,22 @@ impl PausedMachineConfig {
         guest_stopped_move_feature: bool,
         approved_profile: Option<StoppedMoveGuestProfile>,
     ) -> Result<()> {
+        let va_limit = match &self.backend {
+            PausedBackendState::HvfAarch64 { .. } => 1u64 << 48,
+            PausedBackendState::KvmX86_64 { .. } | PausedBackendState::MshvX86_64 { .. } => {
+                1u64 << 47
+            }
+        };
         self.validate_with_image(
             expected_layout,
             expected_elf,
             guest_stopped_move_feature,
             approved_profile,
-            |va, _, _| va != 0 && va < (1 << 47),
+            |va, _, _| va != 0 && va < va_limit,
         )
     }
 
-    /// Validate full 5-step invariants plus ELF segment bounds (`contains(va, writable, executable)`).
+    /// Validate full architectural invariants plus ELF segment bounds (`contains(va, writable, executable)`).
     #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
     pub(crate) fn validate_with_image(
         &self,
@@ -1436,24 +1763,16 @@ impl PausedMachineConfig {
         {
             return Err(invalid("unsupported paused-machine media type or version"));
         }
-        if !self.profile.apicv_disabled {
+
+        // Check KVM APICv prerequisite early so non-APICv-off profiles report typed `NotSupported`.
+        if let PausedBackendState::KvmX86_64 { profile, .. } = &self.backend
+            && !profile.apicv_disabled
+        {
             return Err(HyperlightError::NotSupported {
                 reason: "stopped-machine live move requires x86-64 KVM split-irqchip with enable_apicv=N",
             });
         }
-        if self.profile.signal_msi_cap != CAP_SIGNAL_MSI
-            || self.profile.sync_regs_cap != CAP_SYNC_REGS
-            || self.profile.split_irqchip_cap != CAP_SPLIT_IRQCHIP
-            || self.profile.split_irqchip_routes != 24
-            || self.profile.immediate_exit_cap != CAP_IMMEDIATE_EXIT
-            || self.profile.exception_payload_cap != CAP_EXCEPTION_PAYLOAD
-            || self.profile.sregs2_cap != CAP_SREGS2
-            || self.profile.xsave2_cap != CAP_XSAVE2
-            || self.profile.xsave2_len == 0
-            || !self.profile.xsave2_len.is_multiple_of(4)
-        {
-            return Err(invalid("incomplete or mismatched KVM capability profile"));
-        }
+
         let count = expected_layout.get_transport_arena().num_vcpus();
         let expected_transport = [
             expected_layout.get_g2h_queue_size(),
@@ -1466,7 +1785,7 @@ impl PausedMachineConfig {
         if self.guest_features & FEATURE_SMP == 0
             || !(2..=8).contains(&count)
             || self.num_vcpus as usize != count
-            || self.vcpus.len() != count
+            || self.backend.vcpu_len() != count
             || self.virtq.g2h.len() != count
             || self.elf_sha256 != expected_elf
             || self.scratch_size != expected_layout.get_scratch_size()
@@ -1480,17 +1799,19 @@ impl PausedMachineConfig {
                 "incompatible paused-machine layout, ELF, CID or wake mask",
             ));
         }
-        Self::verify_cpl0_policy(
-            self.cpl0_syscall_entry,
-            guest_stopped_move_feature,
-            self.elf_sha256,
-            approved_profile,
-        )?;
+
+        let (va_limit, insn_align) = match &self.backend {
+            PausedBackendState::HvfAarch64 { .. } => (1u64 << 48, 4u64),
+            PausedBackendState::KvmX86_64 { .. } | PausedBackendState::MshvX86_64 { .. } => {
+                (1u64 << 47, 1u64)
+            }
+        };
         if self.dispatch.0 == 0
-            || self.dispatch.0 >= (1 << 47)
+            || self.dispatch.0 >= va_limit
+            || !self.dispatch.0.is_multiple_of(insn_align)
             || !contains(self.dispatch.0, false, true)
             || self.dispatch.1 == 0
-            || self.dispatch.1 >= (1 << 47)
+            || self.dispatch.1 >= va_limit
             || !self.dispatch.1.is_multiple_of(16)
             || self
                 .dispatch
@@ -1503,218 +1824,587 @@ impl PausedMachineConfig {
 
         let check_ap_resume = |resume_rip: u64, resume_rsp: u64, argument: u64| -> Result<()> {
             if resume_rip == 0
-                || resume_rip >= (1 << 47)
+                || resume_rip >= va_limit
+                || !resume_rip.is_multiple_of(insn_align)
                 || !contains(resume_rip, false, true)
                 || resume_rsp == 0
-                || resume_rsp >= (1 << 47)
+                || resume_rsp >= va_limit
                 || !resume_rsp.is_multiple_of(16)
                 || resume_rsp
                     .checked_sub(1)
                     .is_none_or(|sp| !contains(sp, true, false))
-                || (argument != 0 && (argument >= (1 << 47) || !contains(argument, false, false)))
+                || (argument != 0 && (argument >= va_limit || !contains(argument, false, false)))
             {
                 return Err(invalid("invalid AP resume tuple or argument"));
             }
             Ok(())
         };
 
-        let expected_xsave_words = self.profile.xsave2_len.max(4096) / 4;
-        let mut khz_vec = Vec::with_capacity(count);
-        for (idx, vcpu) in self.vcpus.iter().enumerate() {
-            if vcpu.id as usize != idx || vcpu.mp_state != 0 {
-                return Err(invalid("vCPU is not in KVM_MP_STATE_RUNNABLE"));
-            }
-            match (idx, vcpu.continuation) {
-                (
-                    0,
-                    ContinuationTag::CompletedBspHalt {
-                        dispatch_rip,
-                        dispatch_rsp,
-                    },
-                ) if (dispatch_rip, dispatch_rsp) == self.dispatch => {}
-                (0, _) => return Err(invalid("BSP must hold CompletedBspHalt continuation")),
-                (_, ContinuationTag::RetiredParkUnclaimed { .. }) => {
-                    let (rip, rsp, arg) = vcpu
-                        .continuation
-                        .ap_resume_tuple()
-                        .ok_or_else(|| invalid("missing AP resume tuple"))?;
-                    check_ap_resume(rip, rsp, arg)?;
-                    verify_park_hygiene(vcpu.regs.rflags, vcpu.debug_regs.dr7)?;
-                }
-                (_, ContinuationTag::ClaimedWakeInstalled { .. }) => {
-                    let (rip, rsp, arg) = vcpu
-                        .continuation
-                        .ap_resume_tuple()
-                        .ok_or_else(|| invalid("missing AP resume tuple"))?;
-                    check_ap_resume(rip, rsp, arg)?;
-                    if vcpu.regs.rip != rip
-                        || vcpu.regs.rsp != rsp
-                        || vcpu.regs.rdi != idx as u64
-                        || vcpu.regs.rsi != arg
-                        || vcpu.regs.rflags != 2
-                    {
-                        return Err(invalid("ClaimedWakeInstalled register tuple mismatch"));
-                    }
-                }
-                (_, ContinuationTag::RunningOrInterrupted { .. }) => {
-                    let (rip, rsp, arg) = vcpu
-                        .continuation
-                        .ap_resume_tuple()
-                        .ok_or_else(|| invalid("missing AP resume tuple"))?;
-                    check_ap_resume(rip, rsp, arg)?;
-                }
-                (_, ContinuationTag::CompletedBspHalt { .. }) => {
-                    return Err(invalid("AP cannot hold CompletedBspHalt continuation"));
-                }
-            }
+        let is_canonical_48 = |va: u64| (((va as i64) << 16 >> 16) as u64) == va;
 
-            // Step 2: VCPU_EVENTS invariants (`KVM_CAP_EXCEPTION_PAYLOAD`, no SMI/SIPI/triple-fault).
-            let ev = &vcpu.events;
-            if ev.flags & VCPUEVENT_VALID_PAYLOAD == 0
-                || ev.smi_smm != 0
-                || ev.smi_pending != 0
-                || ev.smi_smm_inside_nmi != 0
-                || ev.smi_latched_init != 0
-                || ev.triple_fault_pending != 0
-                || ev.sipi_vector != 0
-                || ev.exception_injected > 1
-                || ev.exception_pending > 1
-                || (ev.exception_injected != 0 && ev.exception_pending != 0)
-                || ev.exception_has_error_code > 1
-                || ev.exception_has_payload > 1
-                || (ev.exception_has_payload != 0 && ev.exception_pending == 0)
-                || (ev.exception_has_payload == 0 && ev.exception_payload != 0)
-            {
-                return Err(invalid("unsupported or malformed VCPU_EVENTS state"));
-            }
-            if !matches!(
-                vcpu.continuation,
-                ContinuationTag::RunningOrInterrupted { .. }
-            ) && (ev.exception_pending != 0 || ev.exception_injected != 0)
-            {
-                return Err(invalid(
-                    "non-RunningOrInterrupted continuation has a pending or injected exception",
-                ));
-            }
-
-            // Step 3: 1024-B LAPIC invariants (`apic_enabled`, reset ID, masked one-shot LVTT, TMICT==TMCCT==0).
-            if vcpu.lapic_bytes.len() != 1024 {
-                return Err(invalid("LAPIC register page must be 1024 bytes"));
-            }
-            let lapic_u32 = |off: usize| -> u32 {
-                let mut raw = [0u8; 4];
-                if let Some(src) = vcpu.lapic_bytes.get(off..off + 4) {
-                    raw.copy_from_slice(src);
-                }
-                u32::from_le_bytes(raw)
-            };
-            let apic_id = lapic_u32(0x20);
-            let spiv = lapic_u32(0xf0);
-            let lvtt = lapic_u32(0x320);
-            let tmict = lapic_u32(0x380);
-            let tmcct = lapic_u32(0x390);
-            if apic_id != (idx as u32) << 24 || spiv & 0x100 == 0 {
-                return Err(invalid(
-                    "LAPIC ID changed or SPIV software-enable bit clear",
-                ));
-            }
-            if tmict != 0 || tmcct != 0 || lvtt & (1 << 16) == 0 || ((lvtt >> 17) & 0x3) != 0 {
-                return Err(invalid("armed or non-oneshot LAPIC timer is unsupported"));
-            }
-
-            // Step 4: SREGS2 invariants over the 320-byte UAPI layout.
-            let expected_apic_base = XAPIC_BASE_GPA | if idx == 0 { 0x900 } else { 0x800 };
-            if vcpu.sregs2_bytes.len() != SREGS2_BYTES_LEN {
-                return Err(invalid("invalid SREGS2 byte length"));
-            }
-            let is_canonical_48 = |va: u64| (((va as i64) << 16 >> 16) as u64) == va;
-            if vcpu.apic_base() != expected_apic_base
-                || (vcpu.cr0() & X86_CR0_PE_PG) != X86_CR0_PE_PG
-                || !vcpu.cr3().is_multiple_of(PAGE_SIZE as u64)
-                || vcpu.cr8() > 15
-                || (vcpu.efer() & X86_EFER_LME_LMA) != X86_EFER_LME_LMA
-                || vcpu.cs_base() != 0
-                || vcpu.cs_l() != 1
-                || vcpu.cs_dpl() != 0
-                || vcpu.cs_present() != 1
-                || ![
-                    vcpu.sregs2_u64(SREGS2_FS_BASE_OFF),
-                    vcpu.sregs2_u64(SREGS2_GS_BASE_OFF),
-                    vcpu.sregs2_u64(SREGS2_TR_OFF),
-                    vcpu.sregs2_u64(SREGS2_GDT_OFF),
-                    vcpu.sregs2_u64(SREGS2_IDT_OFF),
-                ]
-                .into_iter()
-                .all(is_canonical_48)
-            {
-                return Err(invalid(
-                    "invalid SREGS2 paging, long-mode, APIC_BASE, CR8, descriptor base or 64-bit CS state",
-                ));
-            }
-
-            // Step 5: XCRS, dynamic XSAVE2, DEBUGREGS, exact 11-MSR manifest, and `0x3B == 0`.
-            if vcpu.xcrs_flags != 0
-                || vcpu.debug_regs.flags != 0
-                || vcpu.xsave_words.len() != expected_xsave_words
-                || vcpu.tsc_adjust != 0
-            {
-                return Err(invalid(
-                    "invalid XCRS/DEBUGREGS flags, XSAVE2 size or nonzero TSC_ADJUST",
-                ));
-            }
-            #[cfg(any(test, target_arch = "x86_64"))]
-            {
-                if vcpu.msrs.len() != STOPPED_MOVE_MSR_MANIFEST.len()
-                    || vcpu
-                        .msrs
-                        .iter()
-                        .zip(STOPPED_MOVE_MSR_MANIFEST)
-                        .any(|(entry, expected)| entry.index != expected)
-                    || vcpu
-                        .msrs
-                        .iter()
-                        .any(|e| e.index == MSR_IA32_TSC_ADJUST_INDEX)
+        match &self.backend {
+            PausedBackendState::KvmX86_64 {
+                cpl0_syscall_entry,
+                has_get_tsc_hz,
+                profile,
+                vcpus,
+            } => {
+                if profile.signal_msi_cap != CAP_SIGNAL_MSI
+                    || profile.sync_regs_cap != CAP_SYNC_REGS
+                    || profile.split_irqchip_cap != CAP_SPLIT_IRQCHIP
+                    || profile.split_irqchip_routes != 24
+                    || profile.immediate_exit_cap != CAP_IMMEDIATE_EXIT
+                    || profile.exception_payload_cap != CAP_EXCEPTION_PAYLOAD
+                    || profile.sregs2_cap != CAP_SREGS2
+                    || profile.xsave2_cap != CAP_XSAVE2
+                    || profile.xsave2_len == 0
+                    || !profile.xsave2_len.is_multiple_of(4)
                 {
-                    return Err(invalid(
-                        "MSR manifest mismatch or forbidden MSR_IA32_TSC_ADJUST present",
-                    ));
+                    return Err(invalid("incomplete or mismatched KVM capability profile"));
                 }
-                let steal_time = vcpu
-                    .msrs
-                    .iter()
-                    .find(|e| e.index == MSR_KVM_STEAL_TIME)
-                    .map_or(0, |e| e.data);
-                if steal_time != 0 {
-                    let scratch_base =
-                        hyperlight_common::layout::scratch_base_gpa(self.scratch_size);
-                    let scratch_user_end =
-                        scratch_base + expected_layout.arena_scratch_offset() as u64;
-                    let gpa = steal_time & !0x3f;
-                    let Some(end_incl) = gpa.checked_add(63) else {
-                        return Err(invalid("MSR_KVM_STEAL_TIME GPA overflows"));
-                    };
-                    let overlaps_xapic =
-                        gpa < XAPIC_BASE_GPA + PAGE_SIZE as u64 && end_incl >= XAPIC_BASE_GPA;
-                    let in_user_scratch = gpa >= scratch_base && end_incl < scratch_user_end;
-                    let in_writable_image =
-                        contains(gpa, true, false) && contains(end_incl, true, false);
-                    if (steal_time & 1) == 0
-                        || (steal_time & 0x3e) != 0
-                        || gpa == 0
-                        || gpa >= (1u64 << 47)
-                        || overlaps_xapic
-                        || (!in_user_scratch && !in_writable_image)
+                Self::verify_cpl0_policy(
+                    *cpl0_syscall_entry,
+                    guest_stopped_move_feature,
+                    self.elf_sha256,
+                    approved_profile,
+                )?;
+                let expected_xsave_words = profile.xsave2_len.max(4096) / 4;
+                let mut khz_vec = Vec::with_capacity(count);
+                for (idx, vcpu) in vcpus.iter().enumerate() {
+                    if vcpu.id as usize != idx || vcpu.mp_state != 0 {
+                        return Err(invalid("vCPU is not in KVM_MP_STATE_RUNNABLE"));
+                    }
+                    match (idx, vcpu.continuation) {
+                        (
+                            0,
+                            ContinuationTag::CompletedBspHalt {
+                                dispatch_rip,
+                                dispatch_rsp,
+                            },
+                        ) if (dispatch_rip, dispatch_rsp) == self.dispatch => {}
+                        (0, _) => {
+                            return Err(invalid("BSP must hold CompletedBspHalt continuation"));
+                        }
+                        (_, ContinuationTag::RetiredParkUnclaimed { .. }) => {
+                            let (rip, rsp, arg) = vcpu
+                                .continuation
+                                .ap_resume_tuple()
+                                .ok_or_else(|| invalid("missing AP resume tuple"))?;
+                            check_ap_resume(rip, rsp, arg)?;
+                            verify_park_hygiene(vcpu.regs.rflags, vcpu.debug_regs.dr7)?;
+                        }
+                        (_, ContinuationTag::ClaimedWakeInstalled { .. }) => {
+                            let (rip, rsp, arg) = vcpu
+                                .continuation
+                                .ap_resume_tuple()
+                                .ok_or_else(|| invalid("missing AP resume tuple"))?;
+                            check_ap_resume(rip, rsp, arg)?;
+                            if vcpu.regs.rip != rip
+                                || vcpu.regs.rsp != rsp
+                                || vcpu.regs.rdi != idx as u64
+                                || vcpu.regs.rsi != arg
+                                || vcpu.regs.rflags != 2
+                            {
+                                return Err(invalid(
+                                    "ClaimedWakeInstalled register tuple mismatch",
+                                ));
+                            }
+                        }
+                        (_, ContinuationTag::RunningOrInterrupted { .. }) => {
+                            let (rip, rsp, arg) = vcpu
+                                .continuation
+                                .ap_resume_tuple()
+                                .ok_or_else(|| invalid("missing AP resume tuple"))?;
+                            check_ap_resume(rip, rsp, arg)?;
+                        }
+                        (_, ContinuationTag::CompletedBspHalt { .. }) => {
+                            return Err(invalid("AP cannot hold CompletedBspHalt continuation"));
+                        }
+                    }
+
+                    let ev = &vcpu.events;
+                    if ev.flags & VCPUEVENT_VALID_PAYLOAD == 0
+                        || ev.smi_smm != 0
+                        || ev.smi_pending != 0
+                        || ev.smi_smm_inside_nmi != 0
+                        || ev.smi_latched_init != 0
+                        || ev.triple_fault_pending != 0
+                        || ev.sipi_vector != 0
+                        || ev.exception_injected > 1
+                        || ev.exception_pending > 1
+                        || (ev.exception_injected != 0 && ev.exception_pending != 0)
+                        || ev.exception_has_error_code > 1
+                        || ev.exception_has_payload > 1
+                        || (ev.exception_has_payload != 0 && ev.exception_pending == 0)
+                        || (ev.exception_has_payload == 0 && ev.exception_payload != 0)
+                    {
+                        return Err(invalid("unsupported or malformed VCPU_EVENTS state"));
+                    }
+                    if !matches!(
+                        vcpu.continuation,
+                        ContinuationTag::RunningOrInterrupted { .. }
+                    ) && (ev.exception_pending != 0 || ev.exception_injected != 0)
                     {
                         return Err(invalid(
-                            "MSR_KVM_STEAL_TIME must be 0 or enabled at a 64B-aligned writable guest RAM GPA",
+                            "non-RunningOrInterrupted continuation has a pending or injected exception",
+                        ));
+                    }
+
+                    validate_x86_lapic_page(&vcpu.lapic_bytes, idx)?;
+
+                    let expected_apic_base = XAPIC_BASE_GPA | if idx == 0 { 0x900 } else { 0x800 };
+                    if vcpu.sregs2_bytes.len() != SREGS2_BYTES_LEN {
+                        return Err(invalid("invalid SREGS2 byte length"));
+                    }
+                    if vcpu.apic_base() != expected_apic_base
+                        || (vcpu.cr0() & X86_CR0_PE_PG) != X86_CR0_PE_PG
+                        || !vcpu.cr3().is_multiple_of(PAGE_SIZE as u64)
+                        || vcpu.cr8() > 15
+                        || (vcpu.efer() & X86_EFER_LME_LMA) != X86_EFER_LME_LMA
+                        || vcpu.cs_base() != 0
+                        || vcpu.cs_l() != 1
+                        || vcpu.cs_dpl() != 0
+                        || vcpu.cs_present() != 1
+                        || ![
+                            vcpu.sregs2_u64(SREGS2_FS_BASE_OFF),
+                            vcpu.sregs2_u64(SREGS2_GS_BASE_OFF),
+                            vcpu.sregs2_u64(SREGS2_TR_OFF),
+                            vcpu.sregs2_u64(SREGS2_GDT_OFF),
+                            vcpu.sregs2_u64(SREGS2_IDT_OFF),
+                        ]
+                        .into_iter()
+                        .all(is_canonical_48)
+                    {
+                        return Err(invalid(
+                            "invalid SREGS2 paging, long-mode, APIC_BASE, CR8, descriptor base or 64-bit CS state",
+                        ));
+                    }
+
+                    if vcpu.xcrs_flags != 0
+                        || vcpu.debug_regs.flags != 0
+                        || vcpu.xsave_words.len() != expected_xsave_words
+                        || vcpu.tsc_adjust != 0
+                    {
+                        return Err(invalid(
+                            "invalid XCRS/DEBUGREGS flags, XSAVE2 size or nonzero TSC_ADJUST",
+                        ));
+                    }
+                    if vcpu.msrs.len() != STOPPED_MOVE_MSR_MANIFEST.len()
+                        || vcpu
+                            .msrs
+                            .iter()
+                            .zip(STOPPED_MOVE_MSR_MANIFEST)
+                            .any(|(entry, expected)| entry.index != expected)
+                        || vcpu
+                            .msrs
+                            .iter()
+                            .any(|e| e.index == MSR_IA32_TSC_ADJUST_INDEX)
+                    {
+                        return Err(invalid(
+                            "MSR manifest mismatch or forbidden MSR_IA32_TSC_ADJUST present",
+                        ));
+                    }
+                    let steal_time = vcpu
+                        .msrs
+                        .iter()
+                        .find(|e| e.index == MSR_KVM_STEAL_TIME)
+                        .map_or(0, |e| e.data);
+                    if steal_time != 0 {
+                        let scratch_base =
+                            hyperlight_common::layout::scratch_base_gpa(self.scratch_size);
+                        let scratch_user_end =
+                            scratch_base + expected_layout.arena_scratch_offset() as u64;
+                        let gpa = steal_time & !0x3f;
+                        let Some(end_incl) = gpa.checked_add(63) else {
+                            return Err(invalid("MSR_KVM_STEAL_TIME GPA overflows"));
+                        };
+                        let overlaps_xapic =
+                            gpa < XAPIC_BASE_GPA + PAGE_SIZE as u64 && end_incl >= XAPIC_BASE_GPA;
+                        let in_user_scratch = gpa >= scratch_base && end_incl < scratch_user_end;
+                        let in_writable_image =
+                            contains(gpa, true, false) && contains(end_incl, true, false);
+                        if (steal_time & 1) == 0
+                            || (steal_time & 0x3e) != 0
+                            || gpa == 0
+                            || gpa >= (1u64 << 47)
+                            || overlaps_xapic
+                            || (!in_user_scratch && !in_writable_image)
+                        {
+                            return Err(invalid(
+                                "MSR_KVM_STEAL_TIME must be 0 or enabled at a 64B-aligned writable guest RAM GPA",
+                            ));
+                        }
+                    }
+                    khz_vec.push(vcpu.tsc_khz);
+                }
+
+                Self::verify_tsc_calibration(&vcpus[0].cpuid, *has_get_tsc_hz, &khz_vec)?;
+            }
+
+            PausedBackendState::MshvX86_64 {
+                cpl0_syscall_entry,
+                has_get_tsc_hz,
+                tsc_khz,
+                xcomp_bv,
+                guest_os_id_msr,
+                hypercall_msr,
+                reference_tsc_msr,
+                partition_ref_time_100ns: _,
+                vcpus,
+            } => {
+                Self::verify_cpl0_policy(
+                    *cpl0_syscall_entry,
+                    guest_stopped_move_feature,
+                    self.elf_sha256,
+                    approved_profile,
+                )?;
+                let scratch_base = hyperlight_common::layout::scratch_base_gpa(self.scratch_size);
+                let scratch_user_end = scratch_base + expected_layout.arena_scratch_offset() as u64;
+                if *hypercall_msr != 0 {
+                    let hc_gpa = *hypercall_msr & !0xfff;
+                    if (*hypercall_msr & 1) == 0
+                        || (*hypercall_msr & 0xffc) != 0
+                        || *guest_os_id_msr == 0
+                        || hc_gpa < scratch_base
+                        || hc_gpa
+                            .checked_add(PAGE_SIZE as u64)
+                            .is_none_or(|end| end > scratch_user_end)
+                    {
+                        return Err(invalid(
+                            "HV_X64_MSR_HYPERCALL must be 0 or enabled with nonzero GUEST_OS_ID inside user scratch",
                         ));
                     }
                 }
+                if *reference_tsc_msr != 0 {
+                    let ref_gpa = *reference_tsc_msr & !0xfff;
+                    let in_user_scratch = ref_gpa >= scratch_base
+                        && ref_gpa
+                            .checked_add(PAGE_SIZE as u64)
+                            .is_some_and(|end| end <= scratch_user_end);
+                    let in_writable_image = contains(ref_gpa, true, false)
+                        && ref_gpa
+                            .checked_add(PAGE_SIZE as u64 - 1)
+                            .is_some_and(|end_incl| contains(end_incl, true, false));
+                    if (*reference_tsc_msr & 1) == 0
+                        || (*reference_tsc_msr & 0xffe) != 0
+                        || ref_gpa == 0
+                        || ref_gpa >= (1u64 << 47)
+                        || (ref_gpa < XAPIC_BASE_GPA + PAGE_SIZE as u64
+                            && ref_gpa + PAGE_SIZE as u64 > XAPIC_BASE_GPA)
+                        || (!in_user_scratch && !in_writable_image)
+                    {
+                        return Err(invalid(
+                            "HV_X64_MSR_REFERENCE_TSC must be 0 or enabled at a 4 KiB writable guest RAM GPA",
+                        ));
+                    }
+                }
+
+                for (idx, vcpu) in vcpus.iter().enumerate() {
+                    if vcpu.id as usize != idx || !vcpu.online {
+                        return Err(invalid("MSHV vCPU id mismatch or offline vCPU"));
+                    }
+                    match (idx, vcpu.continuation) {
+                        (
+                            0,
+                            ContinuationTag::CompletedBspHalt {
+                                dispatch_rip,
+                                dispatch_rsp,
+                            },
+                        ) if (dispatch_rip, dispatch_rsp) == self.dispatch => {}
+                        (0, _) => {
+                            return Err(invalid("BSP must hold CompletedBspHalt continuation"));
+                        }
+                        (_, ContinuationTag::RetiredParkUnclaimed { .. }) => {
+                            let (rip, rsp, arg) = vcpu
+                                .continuation
+                                .ap_resume_tuple()
+                                .ok_or_else(|| invalid("missing AP resume tuple"))?;
+                            check_ap_resume(rip, rsp, arg)?;
+                            verify_park_hygiene(vcpu.regs.rflags, vcpu.debug_regs.dr7)?;
+                        }
+                        (_, ContinuationTag::ClaimedWakeInstalled { .. }) => {
+                            let (rip, rsp, arg) = vcpu
+                                .continuation
+                                .ap_resume_tuple()
+                                .ok_or_else(|| invalid("missing AP resume tuple"))?;
+                            check_ap_resume(rip, rsp, arg)?;
+                            if vcpu.regs.rip != rip
+                                || vcpu.regs.rsp != rsp
+                                || vcpu.regs.rdi != idx as u64
+                                || vcpu.regs.rsi != arg
+                                || vcpu.regs.rflags != 2
+                            {
+                                return Err(invalid(
+                                    "ClaimedWakeInstalled register tuple mismatch",
+                                ));
+                            }
+                        }
+                        (_, ContinuationTag::RunningOrInterrupted { .. }) => {
+                            let (rip, rsp, arg) = vcpu
+                                .continuation
+                                .ap_resume_tuple()
+                                .ok_or_else(|| invalid("missing AP resume tuple"))?;
+                            check_ap_resume(rip, rsp, arg)?;
+                        }
+                        (_, ContinuationTag::CompletedBspHalt { .. }) => {
+                            return Err(invalid("AP cannot hold CompletedBspHalt continuation"));
+                        }
+                    }
+
+                    let ev = &vcpu.events;
+                    if ev.internal_activity_state != 0 {
+                        return Err(invalid(
+                            "MSHV vCPU has non-runnable internal_activity_state",
+                        ));
+                    }
+                    let pending_exn = (ev.pending_interruption & 1) != 0
+                        && ((ev.pending_interruption >> 1) & 0x7) == 3;
+                    let pending_ev0_exn =
+                        (ev.pending_event0[0] & 1) != 0 && ((ev.pending_event0[0] >> 1) & 0x7) == 0;
+                    if !matches!(
+                        vcpu.continuation,
+                        ContinuationTag::RunningOrInterrupted { .. }
+                    ) && (pending_exn || pending_ev0_exn)
+                    {
+                        return Err(invalid(
+                            "non-RunningOrInterrupted MSHV continuation has a pending exception",
+                        ));
+                    }
+
+                    validate_x86_lapic_page(&vcpu.lapic_bytes, idx)?;
+
+                    let expected_apic_base = XAPIC_BASE_GPA | if idx == 0 { 0x900 } else { 0x800 };
+                    let s = &vcpu.sregs;
+                    if s.apic_base != expected_apic_base
+                        || (s.cr0 & X86_CR0_PE_PG) != X86_CR0_PE_PG
+                        || !s.cr3.is_multiple_of(PAGE_SIZE as u64)
+                        || s.cr8 > 15
+                        || (s.efer & X86_EFER_LME_LMA) != X86_EFER_LME_LMA
+                        || s.cs.base != 0
+                        || s.cs.l != 1
+                        || s.cs.dpl != 0
+                        || s.cs.present != 1
+                        || s.cs.unusable != 0
+                        || ![
+                            s.ds.base, s.es.base, s.fs.base, s.gs.base, s.ss.base, s.tr.base,
+                            s.ldt.base, s.gdt.base, s.idt.base,
+                        ]
+                        .into_iter()
+                        .all(is_canonical_48)
+                        || s.ds.limit == 0 && s.es.limit == 0 && s.cs.selector == 0
+                        || s.gdt.limit == 0
+                        || s.idt.limit == 0
+                    {
+                        return Err(invalid(
+                            "invalid MSHV special registers, paging, long-mode, APIC_BASE or 64-bit CS state",
+                        ));
+                    }
+                    let _ = (
+                        s.cr2,
+                        s.cr4,
+                        s.cs.type_,
+                        s.cs.db,
+                        s.cs.s,
+                        s.cs.g,
+                        s.cs.avl,
+                        s.tr.limit,
+                        s.ldt.limit,
+                        ev.interrupt_state,
+                        ev.pending_event1,
+                        vcpu.guest_tsc_at_cut,
+                    );
+
+                    if (vcpu.xcrs & 1) == 0
+                        || vcpu.debug_regs.flags != 0
+                        || vcpu.xsave_bytes.len() != 4096
+                        || vcpu.xsave_bytes[520..528] != xcomp_bv[..]
+                        || vcpu.tsc_adjust != 0
+                        || vcpu.tsc_deadline != 0
+                    {
+                        return Err(invalid(
+                            "invalid MSHV XCR0, DEBUGREGS, XSAVE xcomp_bv, TSC_ADJUST or TSC_DEADLINE",
+                        ));
+                    }
+                    if vcpu.msrs.len() != MSHV_STOPPED_MOVE_MSR_MANIFEST.len()
+                        || vcpu
+                            .msrs
+                            .iter()
+                            .zip(MSHV_STOPPED_MOVE_MSR_MANIFEST)
+                            .any(|(entry, expected)| entry.index != expected)
+                        || vcpu.msrs[0].data != u64::from(vcpu.id)
+                    {
+                        return Err(invalid(
+                            "MSHV 10-MSR manifest mismatch or MSR_TSC_AUX != vCPU id",
+                        ));
+                    }
+                }
+
+                let khz_vec = vec![*tsc_khz; count];
+                Self::verify_tsc_calibration(&vcpus[0].cpuid, *has_get_tsc_hz, &khz_vec)?;
             }
-            khz_vec.push(vcpu.tsc_khz);
+
+            PausedBackendState::HvfAarch64 {
+                cntfrq_hz,
+                cntvct_at_cut: _,
+                midr_el1: _,
+                id_aa64pfr0_el1: _,
+                id_aa64pfr1_el1: _,
+                id_aa64isar0_el1: _,
+                id_aa64isar1_el1: _,
+                id_aa64mmfr0_el1: _,
+                id_aa64mmfr1_el1: _,
+                id_aa64mmfr2_el1: _,
+                vcpus,
+            } => {
+                if *cntfrq_hz == 0 {
+                    return Err(invalid("HVF cntfrq_hz must be nonzero"));
+                }
+                for (idx, vcpu) in vcpus.iter().enumerate() {
+                    if vcpu.id as usize != idx || !vcpu.online {
+                        return Err(invalid("HVF vCPU id mismatch or offline vCPU"));
+                    }
+                    if vcpu.fiq_pending || vcpu.serror_pending {
+                        return Err(invalid("HVF vCPU has pending FIQ or SError"));
+                    }
+                    if (vcpu.cpsr & (1 << 4)) != 0
+                        || (vcpu.cpsr & HVF_CPSR_SS) != 0
+                        || vcpu.pc == 0
+                        || vcpu.pc >= va_limit
+                        || !vcpu.pc.is_multiple_of(4)
+                    {
+                        return Err(invalid("invalid HVF AArch64 PC or CPSR state"));
+                    }
+
+                    match (idx, vcpu.continuation, vcpu.ap_percpu_base) {
+                        (
+                            0,
+                            ContinuationTag::CompletedBspHalt {
+                                dispatch_rip,
+                                dispatch_rsp,
+                            },
+                            None,
+                        ) if (dispatch_rip, dispatch_rsp) == self.dispatch => {}
+                        (0, _, _) => {
+                            return Err(invalid(
+                                "HVF BSP must hold CompletedBspHalt without AP percpu_base",
+                            ));
+                        }
+                        (_, ContinuationTag::RetiredParkUnclaimed { .. }, Some(percpu_base)) => {
+                            let (pc, sp, arg) = vcpu
+                                .continuation
+                                .ap_resume_tuple()
+                                .ok_or_else(|| invalid("missing AP resume tuple"))?;
+                            check_ap_resume(pc, sp, arg)?;
+                            if percpu_base != 0
+                                && (percpu_base >= va_limit || !contains(percpu_base, true, false))
+                            {
+                                return Err(invalid("invalid HVF AP percpu_base"));
+                            }
+                            if (vcpu.cpsr & 0x1f) != 0x5 || (vcpu.cpsr & (1 << 7)) == 0 {
+                                return Err(invalid(
+                                    "HVF ParkVcpu(112) requires EL1h with PSTATE.I masked",
+                                ));
+                            }
+                        }
+                        (_, ContinuationTag::ClaimedWakeInstalled { .. }, Some(percpu_base)) => {
+                            let (pc, sp, arg) = vcpu
+                                .continuation
+                                .ap_resume_tuple()
+                                .ok_or_else(|| invalid("missing AP resume tuple"))?;
+                            check_ap_resume(pc, sp, arg)?;
+                            if percpu_base != 0
+                                && (percpu_base >= va_limit || !contains(percpu_base, true, false))
+                            {
+                                return Err(invalid("invalid HVF AP percpu_base"));
+                            }
+                            if vcpu.pc != pc
+                                || vcpu.x[0] != idx as u64
+                                || vcpu.x[1] != arg
+                                || vcpu.sys_regs.sp_el0 != sp
+                                || vcpu.sys_regs.sp_el1 != sp
+                                || vcpu.sys_regs.tpidr_el1 != percpu_base
+                                || vcpu.sys_regs.tpidrro_el0 != idx as u64
+                                || vcpu.cpsr != HVF_PSTATE_EL1H_MASKED
+                            {
+                                return Err(invalid(
+                                    "HVF ClaimedWakeInstalled register tuple mismatch",
+                                ));
+                            }
+                        }
+                        (_, ContinuationTag::RunningOrInterrupted { .. }, Some(percpu_base)) => {
+                            let (pc, sp, arg) = vcpu
+                                .continuation
+                                .ap_resume_tuple()
+                                .ok_or_else(|| invalid("missing AP resume tuple"))?;
+                            check_ap_resume(pc, sp, arg)?;
+                            if percpu_base != 0
+                                && (percpu_base >= va_limit || !contains(percpu_base, true, false))
+                            {
+                                return Err(invalid("invalid HVF AP percpu_base"));
+                            }
+                        }
+                        _ => {
+                            return Err(invalid(
+                                "invalid HVF AP continuation or missing ap_percpu_base",
+                            ));
+                        }
+                    }
+
+                    let sr = &vcpu.sys_regs;
+                    let ttbr0_pa = sr.ttbr0_el1 & 0x0000_ffff_ffff_f000;
+                    if (sr.sctlr_el1 & 1) == 0
+                        || (sr.mdscr_el1 & HVF_MDSCR_FORBIDDEN) != 0
+                        || ttbr0_pa == 0
+                        || (sr.ttbr0_el1 & 0xffe) != 0
+                        || sr.vbar_el1 == 0
+                        || sr.vbar_el1 >= va_limit
+                        || (sr.vbar_el1 & 0x7ff) != 0
+                        || ((sr.cntv_ctl_el0 & 0b11) == 0b01 && !vcpu.vtimer_masked)
+                        || ((sr.sctlr_el1 & SCTLR_EL1_PAC_EN_MASK) != 0 && vcpu.pac_keys.is_none())
+                    {
+                        return Err(invalid(
+                            "invalid HVF SCTLR_EL1, MDSCR_EL1, TTBR0_EL1, VBAR_EL1, timer or PAC key state",
+                        ));
+                    }
+                    if let Some(keys) = &vcpu.pac_keys {
+                        let _ = (
+                            keys.apia_lo,
+                            keys.apia_hi,
+                            keys.apib_lo,
+                            keys.apib_hi,
+                            keys.apda_lo,
+                            keys.apda_hi,
+                            keys.apdb_lo,
+                            keys.apdb_hi,
+                            keys.apga_lo,
+                            keys.apga_hi,
+                        );
+                    }
+                    let _ = (
+                        vcpu.simd_q,
+                        vcpu.fpsr,
+                        vcpu.fpcr,
+                        sr.ttbr1_el1,
+                        sr.tcr_el1,
+                        sr.mair_el1,
+                        sr.amair_el1,
+                        sr.cpacr_el1,
+                        sr.contextidr_el1,
+                        sr.tpidr_el0,
+                        sr.elr_el1,
+                        sr.spsr_el1,
+                        sr.esr_el1,
+                        sr.far_el1,
+                        sr.par_el1,
+                        sr.afsr0_el1,
+                        sr.afsr1_el1,
+                        sr.cntkctl_el1,
+                        sr.cntv_cval_el0,
+                    );
+                }
+            }
         }
 
-        Self::verify_tsc_calibration(&self.vcpus[0].cpuid, self.has_get_tsc_hz, &khz_vec)?;
         Ok(())
     }
 }
@@ -1795,7 +2485,7 @@ impl PausedMachine {
         if inner.scratch.compute_sha256() != inner.config.scratch_sha256 {
             return Err(invalid("paused scratch digest mismatch"));
         }
-        if inner.continuations.len() != inner.config.vcpus.len() {
+        if inner.continuations.len() != inner.config.backend.vcpu_len() {
             return Err(invalid("paused continuation count mismatch"));
         }
         Ok(Self {
@@ -1807,6 +2497,11 @@ impl PausedMachine {
     /// Versioned media type of this paused machine (`application/vnd.hyperlight.paused-machine.config.v1+json`).
     pub const fn media_type(&self) -> &'static str {
         MT_PAUSED_MACHINE_CONFIG_V1
+    }
+
+    /// Hypervisor and CPU architecture of this paused machine, or `None` if already consumed.
+    pub fn backend_kind(&self) -> Option<PausedBackendKind> {
+        self.inner.as_ref().map(|i| i.config.backend.kind())
     }
 
     /// Number of vCPUs carried in this stopped-machine cut.
@@ -2158,7 +2853,6 @@ mod tests {
             image_sha256,
             scratch_sha256,
             initrd_gpa_and_sha256: None,
-            cpl0_syscall_entry: Some(0x4100),
             scratch_size: layout.get_scratch_size(),
             transport: [
                 layout.get_g2h_queue_size(),
@@ -2172,42 +2866,52 @@ mod tests {
             wakes: 1 << 1,
             next_cid: 3,
             dispatch: (0x4200, 0x9000),
-            has_get_tsc_hz: false,
-            profile: PausedCapabilityProfile {
-                signal_msi_cap: CAP_SIGNAL_MSI,
-                sync_regs_cap: CAP_SYNC_REGS,
-                split_irqchip_cap: CAP_SPLIT_IRQCHIP,
-                split_irqchip_routes: 24,
-                immediate_exit_cap: CAP_IMMEDIATE_EXIT,
-                exception_payload_cap: CAP_EXCEPTION_PAYLOAD,
-                sregs2_cap: CAP_SREGS2,
-                xsave2_cap: CAP_XSAVE2,
-                xsave2_len,
-                disabled_quirks2: 1 << 7,
-                apicv_disabled: true,
-            },
             virtq,
-            vcpus: vec![
-                valid_vcpu(
-                    0,
-                    ContinuationTag::CompletedBspHalt {
-                        dispatch_rip: 0x4200,
-                        dispatch_rsp: 0x9000,
-                    },
+            backend: PausedBackendState::KvmX86_64 {
+                cpl0_syscall_entry: Some(0x4100),
+                has_get_tsc_hz: false,
+                profile: PausedCapabilityProfile {
+                    signal_msi_cap: CAP_SIGNAL_MSI,
+                    sync_regs_cap: CAP_SYNC_REGS,
+                    split_irqchip_cap: CAP_SPLIT_IRQCHIP,
+                    split_irqchip_routes: 24,
+                    immediate_exit_cap: CAP_IMMEDIATE_EXIT,
+                    exception_payload_cap: CAP_EXCEPTION_PAYLOAD,
+                    sregs2_cap: CAP_SREGS2,
+                    xsave2_cap: CAP_XSAVE2,
                     xsave2_len,
-                ),
-                valid_vcpu(
-                    1,
-                    ContinuationTag::RetiredParkUnclaimed {
-                        timed: true,
-                        resume_rip: 0x4300,
-                        resume_rsp: 0xa000,
-                        argument: 0x5000,
-                    },
-                    xsave2_len,
-                ),
-            ],
+                    disabled_quirks2: 1 << 7,
+                    apicv_disabled: true,
+                },
+                vcpus: vec![
+                    valid_vcpu(
+                        0,
+                        ContinuationTag::CompletedBspHalt {
+                            dispatch_rip: 0x4200,
+                            dispatch_rsp: 0x9000,
+                        },
+                        xsave2_len,
+                    ),
+                    valid_vcpu(
+                        1,
+                        ContinuationTag::RetiredParkUnclaimed {
+                            timed: true,
+                            resume_rip: 0x4300,
+                            resume_rsp: 0xa000,
+                            argument: 0x5000,
+                        },
+                        xsave2_len,
+                    ),
+                ],
+            },
         };
+
+        fn kvm_vcpus_mut(cfg: &mut PausedMachineConfig) -> &mut Vec<PausedKvmVcpuState> {
+            match &mut cfg.backend {
+                PausedBackendState::KvmX86_64 { vcpus, .. } => vcpus,
+                _ => unreachable!(),
+            }
+        }
 
         assert!(base_cfg.validate(&layout, elf_sha256, false, None).is_err());
         let approved = Some(StoppedMoveGuestProfile::from_elf_sha256(elf_sha256));
@@ -2225,14 +2929,16 @@ mod tests {
         );
 
         let mut apicv_on = base_cfg.clone();
-        apicv_on.profile.apicv_disabled = false;
+        if let PausedBackendState::KvmX86_64 { profile, .. } = &mut apicv_on.backend {
+            profile.apicv_disabled = false;
+        }
         assert!(matches!(
             apicv_on.validate(&layout, elf_sha256, true, None),
             Err(HyperlightError::NotSupported { .. })
         ));
 
         let mut armed_timer = base_cfg.clone();
-        armed_timer.vcpus[1].lapic_bytes[0x380] = 1;
+        kvm_vcpus_mut(&mut armed_timer)[1].lapic_bytes[0x380] = 1;
         assert!(
             armed_timer
                 .validate(&layout, elf_sha256, true, None)
@@ -2240,7 +2946,7 @@ mod tests {
         );
 
         let mut nonzero_adjust = base_cfg.clone();
-        nonzero_adjust.vcpus[0].tsc_adjust = 1;
+        kvm_vcpus_mut(&mut nonzero_adjust)[0].tsc_adjust = 1;
         assert!(
             nonzero_adjust
                 .validate(&layout, elf_sha256, true, None)
@@ -2248,29 +2954,38 @@ mod tests {
         );
 
         let mut uncalibrated_tsc = base_cfg.clone();
-        uncalibrated_tsc.vcpus[0].cpuid.clear();
-        uncalibrated_tsc.vcpus[0].tsc_khz = 2_500_000;
-        uncalibrated_tsc.vcpus[1].tsc_khz = 2_500_000;
+        {
+            let vcpus = kvm_vcpus_mut(&mut uncalibrated_tsc);
+            vcpus[0].cpuid.clear();
+            vcpus[0].tsc_khz = 2_500_000;
+            vcpus[1].tsc_khz = 2_500_000;
+        }
         assert!(
             uncalibrated_tsc
                 .validate(&layout, elf_sha256, true, None)
                 .is_err()
         );
-        uncalibrated_tsc.has_get_tsc_hz = true;
+        if let PausedBackendState::KvmX86_64 { has_get_tsc_hz, .. } = &mut uncalibrated_tsc.backend
+        {
+            *has_get_tsc_hz = true;
+        }
         uncalibrated_tsc
             .validate(&layout, elf_sha256, true, None)
             .unwrap();
 
         let mut pending_exn = base_cfg.clone();
-        pending_exn.vcpus[1].events.exception_pending = 1;
-        pending_exn.vcpus[1].events.exception_has_payload = 1;
-        pending_exn.vcpus[1].events.exception_payload = 0xdead_beef;
+        {
+            let ap1 = &mut kvm_vcpus_mut(&mut pending_exn)[1];
+            ap1.events.exception_pending = 1;
+            ap1.events.exception_has_payload = 1;
+            ap1.events.exception_payload = 0xdead_beef;
+        }
         assert!(
             pending_exn
                 .validate(&layout, elf_sha256, true, None)
                 .is_err()
         );
-        pending_exn.vcpus[1].continuation = ContinuationTag::RunningOrInterrupted {
+        kvm_vcpus_mut(&mut pending_exn)[1].continuation = ContinuationTag::RunningOrInterrupted {
             resume_rip: 0x4300,
             resume_rsp: 0xa000,
             argument: 0x5000,
@@ -2289,7 +3004,7 @@ mod tests {
             .validate_with_image(&layout, elf_sha256, true, None, seg_contains)
             .unwrap();
         let mut bad_ap_rip = pending_exn.clone();
-        bad_ap_rip.vcpus[1].continuation = ContinuationTag::RunningOrInterrupted {
+        kvm_vcpus_mut(&mut bad_ap_rip)[1].continuation = ContinuationTag::RunningOrInterrupted {
             resume_rip: 0,
             resume_rsp: 0xa000,
             argument: 0x5000,
@@ -2300,7 +3015,7 @@ mod tests {
                 .is_err()
         );
         let mut nx_ap_rip = pending_exn.clone();
-        nx_ap_rip.vcpus[1].continuation = ContinuationTag::RunningOrInterrupted {
+        kvm_vcpus_mut(&mut nx_ap_rip)[1].continuation = ContinuationTag::RunningOrInterrupted {
             resume_rip: 0x8100,
             resume_rsp: 0xa000,
             argument: 0x5000,
@@ -2311,10 +3026,9 @@ mod tests {
                 .is_err()
         );
 
-        // `[V6-3c]`: Format version v2 + `MSR_KVM_STEAL_TIME` (`0x4b56_4d03`) validation.
-        assert_eq!(PAUSED_MACHINE_FORMAT_VERSION, 2);
+        assert_eq!(PAUSED_MACHINE_FORMAT_VERSION, 3);
         let mut old_ver = base_cfg.clone();
-        old_ver.format_version = 1;
+        old_ver.format_version = 2;
         assert!(
             old_ver
                 .validate_with_image(&layout, elf_sha256, true, None, seg_contains)
@@ -2329,14 +3043,17 @@ mod tests {
             .unwrap();
 
         let mut steal_scratch_ok = base_cfg.clone();
-        steal_scratch_ok.vcpus[0].msrs[steal_idx].data = (scratch_base + 0x1000) | 1;
-        steal_scratch_ok.vcpus[1].msrs[steal_idx].data = (scratch_base + 0x1040) | 1;
+        {
+            let vcpus = kvm_vcpus_mut(&mut steal_scratch_ok);
+            vcpus[0].msrs[steal_idx].data = (scratch_base + 0x1000) | 1;
+            vcpus[1].msrs[steal_idx].data = (scratch_base + 0x1040) | 1;
+        }
         steal_scratch_ok
             .validate_with_image(&layout, elf_sha256, true, None, seg_contains)
             .unwrap();
 
         let mut steal_bss_ok = base_cfg.clone();
-        steal_bss_ok.vcpus[0].msrs[steal_idx].data = 0x8100 | 1;
+        kvm_vcpus_mut(&mut steal_bss_ok)[0].msrs[steal_idx].data = 0x8100 | 1;
         steal_bss_ok
             .validate_with_image(&layout, elf_sha256, true, None, seg_contains)
             .unwrap();
@@ -2353,7 +3070,7 @@ mod tests {
             (1u64 << 47) | 1,            // outside 47-bit guest address space
         ] {
             let mut bad_cfg = base_cfg.clone();
-            bad_cfg.vcpus[0].msrs[steal_idx].data = bad_steal;
+            kvm_vcpus_mut(&mut bad_cfg)[0].msrs[steal_idx].data = bad_steal;
             assert!(
                 bad_cfg
                     .validate_with_image(&layout, elf_sha256, true, None, seg_contains)
@@ -2363,7 +3080,9 @@ mod tests {
         }
 
         let mut orphan_payload = pending_exn.clone();
-        orphan_payload.vcpus[1].events.exception_pending = 0;
+        kvm_vcpus_mut(&mut orphan_payload)[1]
+            .events
+            .exception_pending = 0;
         assert!(
             orphan_payload
                 .validate(&layout, elf_sha256, true, None)
@@ -2371,15 +3090,15 @@ mod tests {
         );
 
         let mut tampered_sregs2 = base_cfg.clone();
-        tampered_sregs2.vcpus[0].sregs2_bytes[SREGS2_APIC_BASE_OFF] ^= 0x10;
+        kvm_vcpus_mut(&mut tampered_sregs2)[0].sregs2_bytes[SREGS2_APIC_BASE_OFF] ^= 0x10;
         assert!(
             tampered_sregs2
                 .validate(&layout, elf_sha256, true, None)
                 .is_err()
         );
         let mut unpaged_sregs2 = base_cfg.clone();
-        let no_pg = unpaged_sregs2.vcpus[0].cr0() & !(1 << 31);
-        unpaged_sregs2.vcpus[0].sregs2_bytes[SREGS2_CR0_OFF..SREGS2_CR0_OFF + 8]
+        let no_pg = unpaged_sregs2.kvm_vcpus()[0].cr0() & !(1 << 31);
+        kvm_vcpus_mut(&mut unpaged_sregs2)[0].sregs2_bytes[SREGS2_CR0_OFF..SREGS2_CR0_OFF + 8]
             .copy_from_slice(&no_pg.to_le_bytes());
         assert!(
             unpaged_sregs2
@@ -2388,29 +3107,31 @@ mod tests {
         );
 
         let mut unadvertised_hv = base_cfg.clone();
-        unadvertised_hv.vcpus[0].cpuid[1].eax = 0x4000_0001;
+        kvm_vcpus_mut(&mut unadvertised_hv)[0].cpuid[1].eax = 0x4000_0001;
         assert!(
             unadvertised_hv
                 .validate(&layout, elf_sha256, true, None)
                 .is_err()
         );
         let mut advertised_15h = unadvertised_hv;
-        advertised_15h.vcpus[0].cpuid.push(PausedCpuidEntry {
-            function: 0x15,
-            index: 0,
-            flags: 0,
-            eax: 2,
-            ebx: 200,
-            ecx: 24_000_000,
-            edx: 0,
-        });
-        advertised_15h.vcpus[0].cpuid[0].eax = 0x14;
+        kvm_vcpus_mut(&mut advertised_15h)[0]
+            .cpuid
+            .push(PausedCpuidEntry {
+                function: 0x15,
+                index: 0,
+                flags: 0,
+                eax: 2,
+                ebx: 200,
+                ecx: 24_000_000,
+                edx: 0,
+            });
+        kvm_vcpus_mut(&mut advertised_15h)[0].cpuid[0].eax = 0x14;
         assert!(
             advertised_15h
                 .validate(&layout, elf_sha256, true, None)
                 .is_err()
         );
-        advertised_15h.vcpus[0].cpuid[0].eax = 0x15;
+        kvm_vcpus_mut(&mut advertised_15h)[0].cpuid[0].eax = 0x15;
         advertised_15h
             .validate(&layout, elf_sha256, true, None)
             .unwrap();
@@ -2905,5 +3626,478 @@ mod tests {
             vec![(0x1_0000_0000 + PAGE_SIZE as u64, 3 * PAGE_SIZE)]
         );
         assert!(blob.nonzero_gpa_ranges(0x1_0000_0001).next().is_none());
+    }
+
+    #[test]
+    fn paused_v3_mshv_and_hvf_wire_roundtrip_and_invariant_validation() {
+        let (layout, virtq, scratch) = sample_layout_and_virtq();
+        let elf_sha256 = [0x22; 32];
+        let image_blob = SparsePageBlob::from_slice(&vec![0x5a; 8192]).unwrap();
+        let scratch_blob = SparsePageBlob::from_slice(&scratch).unwrap();
+        let image_sha256 = image_blob.compute_sha256();
+        let scratch_sha256 = scratch_blob.compute_sha256();
+        let transport = [
+            layout.get_g2h_queue_size(),
+            layout.get_h2g_queue_size(),
+            layout.get_g2h_pool_pages(),
+            layout.get_h2g_pool_pages(),
+            layout.get_g2h_buffer_size(),
+            layout.get_h2g_buffer_size(),
+        ];
+        let scratch_base = hyperlight_common::layout::scratch_base_gpa(layout.get_scratch_size());
+        let arena_gpa = scratch_base + layout.arena_scratch_offset() as u64;
+        let xcomp_bv = [0x03, 0, 0, 0, 0, 0, 0, 0x80];
+
+        let valid_mshv_vp = |id: u32, continuation: ContinuationTag| -> PausedMshvVcpuState {
+            let mut lapic = vec![0u8; 1024];
+            lapic[0x20..0x24].copy_from_slice(&(id << 24).to_le_bytes());
+            lapic[0xf0..0xf4].copy_from_slice(&0x1ffu32.to_le_bytes());
+            lapic[0x320..0x324].copy_from_slice(&(1u32 << 16).to_le_bytes());
+            let mut xsave = vec![0u8; 4096];
+            xsave[520..528].copy_from_slice(&xcomp_bv);
+            let regs = match continuation {
+                ContinuationTag::ClaimedWakeInstalled {
+                    resume_rip,
+                    resume_rsp,
+                    argument,
+                } => PausedGprs {
+                    rip: resume_rip,
+                    rsp: resume_rsp,
+                    rdi: u64::from(id),
+                    rsi: argument,
+                    rflags: 2,
+                    ..Default::default()
+                },
+                _ => PausedGprs {
+                    rip: 0x4200,
+                    rsp: 0x9000,
+                    rflags: 2,
+                    ..Default::default()
+                },
+            };
+            PausedMshvVcpuState {
+                id,
+                online: true,
+                continuation,
+                guest_tsc_at_cut: 10_000_000 + u64::from(id),
+                regs,
+                sregs: PausedMshvSpecialRegs {
+                    cs: PausedMshvSegmentReg {
+                        selector: 0x8,
+                        type_: 0xb,
+                        present: 1,
+                        dpl: 0,
+                        s: 1,
+                        l: 1,
+                        g: 1,
+                        limit: 0xffff_ffff,
+                        ..Default::default()
+                    },
+                    ds: PausedMshvSegmentReg {
+                        selector: 0x10,
+                        present: 1,
+                        limit: 0xffff_ffff,
+                        ..Default::default()
+                    },
+                    es: PausedMshvSegmentReg {
+                        selector: 0x10,
+                        present: 1,
+                        limit: 0xffff_ffff,
+                        ..Default::default()
+                    },
+                    ss: PausedMshvSegmentReg {
+                        selector: 0x10,
+                        present: 1,
+                        limit: 0xffff_ffff,
+                        ..Default::default()
+                    },
+                    tr: PausedMshvSegmentReg {
+                        selector: 0x18,
+                        present: 1,
+                        limit: 0x67,
+                        ..Default::default()
+                    },
+                    gdt: PausedMshvTableReg {
+                        base: 0x8000,
+                        limit: 0x27,
+                    },
+                    idt: PausedMshvTableReg {
+                        base: 0x8100,
+                        limit: 0xfff,
+                    },
+                    cr0: X86_CR0_PE_PG,
+                    cr3: 0x10_0000,
+                    cr4: 0x50668,
+                    cr8: 0,
+                    efer: X86_EFER_LME_LMA,
+                    apic_base: XAPIC_BASE_GPA | if id == 0 { 0x900 } else { 0x800 },
+                    ..Default::default()
+                },
+                debug_regs: PausedDebugRegs {
+                    db: [0; 4],
+                    dr6: 0xffff_0ff0,
+                    dr7: 0x400,
+                    flags: 0,
+                },
+                xcrs: 1,
+                xsave_bytes: xsave,
+                lapic_bytes: lapic,
+                events: PausedMshvVcpuEvents::default(),
+                msrs: MSHV_STOPPED_MOVE_MSR_MANIFEST
+                    .into_iter()
+                    .map(|index| PausedMsrEntry {
+                        index,
+                        data: if index == 0xc000_0103 {
+                            u64::from(id)
+                        } else {
+                            0
+                        },
+                    })
+                    .collect(),
+                tsc_adjust: 0,
+                tsc_deadline: 0,
+                cpuid: vec![
+                    PausedCpuidEntry {
+                        function: 0,
+                        index: 0,
+                        flags: 0,
+                        eax: 0x16,
+                        ebx: 0,
+                        ecx: 0,
+                        edx: 0,
+                    },
+                    PausedCpuidEntry {
+                        function: 0x4000_0000,
+                        index: 0,
+                        flags: 0,
+                        eax: 0x4000_0010,
+                        ebx: 0,
+                        ecx: 0,
+                        edx: 0,
+                    },
+                    PausedCpuidEntry {
+                        function: 0x4000_0010,
+                        index: 0,
+                        flags: 0,
+                        eax: 2_400_000,
+                        ebx: 0,
+                        ecx: 0,
+                        edx: 0,
+                    },
+                ],
+            }
+        };
+
+        let seg_contains_x86 = |va: u64, writable: bool, executable: bool| match va {
+            0x4000..0x5000 => !writable && executable,
+            0x5000..0x6000 => !writable && !executable,
+            0x8000..0xb000 => writable && !executable,
+            _ => false,
+        };
+
+        let mshv_cfg = PausedMachineConfig {
+            media_type: MT_PAUSED_MACHINE_CONFIG_V1.into(),
+            image_media_type: MT_PAUSED_MACHINE_IMAGE_V1.into(),
+            scratch_media_type: MT_PAUSED_MACHINE_SCRATCH_V1.into(),
+            format_version: PAUSED_MACHINE_FORMAT_VERSION,
+            guest_features: FEATURE_SMP,
+            elf_sha256,
+            image_sha256,
+            scratch_sha256,
+            initrd_gpa_and_sha256: None,
+            scratch_size: layout.get_scratch_size(),
+            transport,
+            num_vcpus: 2,
+            wakes: 0,
+            next_cid: 2,
+            dispatch: (0x4200, 0x9000),
+            virtq: virtq.clone(),
+            backend: PausedBackendState::MshvX86_64 {
+                cpl0_syscall_entry: Some(0x4100),
+                has_get_tsc_hz: true,
+                tsc_khz: 2_400_000,
+                xcomp_bv,
+                guest_os_id_msr: (1u64 << 48) | 1,
+                hypercall_msr: (scratch_base + 0x2000) | 1,
+                reference_tsc_msr: 0,
+                partition_ref_time_100ns: 1234,
+                vcpus: vec![
+                    valid_mshv_vp(
+                        0,
+                        ContinuationTag::CompletedBspHalt {
+                            dispatch_rip: 0x4200,
+                            dispatch_rsp: 0x9000,
+                        },
+                    ),
+                    valid_mshv_vp(
+                        1,
+                        ContinuationTag::ClaimedWakeInstalled {
+                            resume_rip: 0x4300,
+                            resume_rsp: 0xa000,
+                            argument: 0x5000,
+                        },
+                    ),
+                ],
+            },
+        };
+        mshv_cfg
+            .validate_with_image(&layout, elf_sha256, true, None, seg_contains_x86)
+            .unwrap();
+        let mshv_json = serde_json::to_string(&mshv_cfg).unwrap();
+        assert!(mshv_json.contains("\"kind\":\"mshv_x86_64\""));
+        assert_eq!(
+            serde_json::from_str::<PausedMachineConfig>(&mshv_json).unwrap(),
+            mshv_cfg
+        );
+        // Reject unknown fields (`deny_unknown_fields`).
+        let tampered_json = mshv_json.replacen(
+            "\"kind\":\"mshv_x86_64\"",
+            "\"kind\":\"mshv_x86_64\",\"extra\":1",
+            1,
+        );
+        assert!(serde_json::from_str::<PausedMachineConfig>(&tampered_json).is_err());
+
+        // Reject CPL0 without approval, bad `HV_X64_MSR_HYPERCALL` GPAs, mismatched `xcomp_bv`, and `MSR_TSC_AUX != id`.
+        assert!(
+            mshv_cfg
+                .validate_with_image(&layout, elf_sha256, false, None, seg_contains_x86)
+                .is_err()
+        );
+        for bad_hc in [
+            scratch_base + 0x2000,       // missing enable bit 0
+            (scratch_base + 0x2004) | 1, // reserved bit in [11:2]
+            arena_gpa | 1,               // overlaps TransportArena
+            0x8000 | 1,                  // outside user scratch
+        ] {
+            let mut bad = mshv_cfg.clone();
+            if let PausedBackendState::MshvX86_64 { hypercall_msr, .. } = &mut bad.backend {
+                *hypercall_msr = bad_hc;
+            }
+            assert!(
+                bad.validate_with_image(&layout, elf_sha256, true, None, seg_contains_x86)
+                    .is_err(),
+                "expected hypercall_msr={bad_hc:#x} to be rejected"
+            );
+        }
+        let mut hc_without_os_id = mshv_cfg.clone();
+        if let PausedBackendState::MshvX86_64 {
+            guest_os_id_msr, ..
+        } = &mut hc_without_os_id.backend
+        {
+            *guest_os_id_msr = 0;
+        }
+        assert!(
+            hc_without_os_id
+                .validate_with_image(&layout, elf_sha256, true, None, seg_contains_x86)
+                .is_err()
+        );
+        let mut bad_xcomp = mshv_cfg.clone();
+        if let PausedBackendState::MshvX86_64 { vcpus, .. } = &mut bad_xcomp.backend {
+            vcpus[1].xsave_bytes[520] ^= 0x1;
+        }
+        assert!(
+            bad_xcomp
+                .validate_with_image(&layout, elf_sha256, true, None, seg_contains_x86)
+                .is_err()
+        );
+        let mut bad_aux = mshv_cfg.clone();
+        if let PausedBackendState::MshvX86_64 { vcpus, .. } = &mut bad_aux.backend {
+            vcpus[1].msrs[0].data = 0;
+        }
+        assert!(
+            bad_aux
+                .validate_with_image(&layout, elf_sha256, true, None, seg_contains_x86)
+                .is_err()
+        );
+
+        // HVF AArch64 v3 validation: `< (1 << 48)` 4-byte-aligned VAs, `ap_percpu_base`,
+        // `ClaimedWakeInstalled` (`0x3c5`), PAC key requirement, and debug/SError/FIQ checks.
+        let high_va_base = 1u64 << 47; // Valid in AArch64 TTBR0 (< 1 << 48), invalid in x86-64!
+        let seg_contains_arm = |va: u64, writable: bool, executable: bool| match va {
+            v if (high_va_base + 0x4000..high_va_base + 0x6000).contains(&v) => {
+                !writable && (!executable || true)
+            }
+            v if (high_va_base + 0x8000..high_va_base + 0xc000).contains(&v) => !executable,
+            _ => false,
+        };
+        let valid_hvf_vcpu =
+            |id: u32, continuation: ContinuationTag, percpu: Option<u64>| -> PausedHvfVcpuState {
+                let mut x = [0u64; 31];
+                let (pc, sp_el0, sp_el1, tpidr_el1, cpsr) = match continuation {
+                    ContinuationTag::ClaimedWakeInstalled {
+                        resume_rip,
+                        resume_rsp,
+                        argument,
+                    } => {
+                        x[0] = u64::from(id);
+                        x[1] = argument;
+                        (
+                            resume_rip,
+                            resume_rsp,
+                            resume_rsp,
+                            percpu.unwrap_or(0),
+                            HVF_PSTATE_EL1H_MASKED,
+                        )
+                    }
+                    _ => (
+                        high_va_base + 0x4200,
+                        high_va_base + 0x8800,
+                        high_va_base + 0x9000,
+                        percpu.unwrap_or(0),
+                        HVF_PSTATE_EL1H_MASKED,
+                    ),
+                };
+                PausedHvfVcpuState {
+                    id,
+                    online: true,
+                    continuation,
+                    ap_percpu_base: percpu,
+                    x,
+                    pc,
+                    cpsr,
+                    simd_q: [[0; 2]; 32],
+                    fpsr: 0,
+                    fpcr: 0,
+                    sys_regs: PausedHvfSysRegs {
+                        ttbr0_el1: 0x10_0000,
+                        sctlr_el1: 0x30d0_0801,
+                        cpacr_el1: 3 << 20,
+                        vbar_el1: high_va_base + 0x4800,
+                        sp_el0,
+                        sp_el1,
+                        tpidr_el1,
+                        tpidrro_el0: u64::from(id),
+                        cntv_ctl_el0: 0b10,
+                        ..Default::default()
+                    },
+                    pac_keys: None,
+                    vtimer_masked: true,
+                    fiq_pending: false,
+                    serror_pending: false,
+                }
+            };
+
+        let hvf_cfg = PausedMachineConfig {
+            media_type: MT_PAUSED_MACHINE_CONFIG_V1.into(),
+            image_media_type: MT_PAUSED_MACHINE_IMAGE_V1.into(),
+            scratch_media_type: MT_PAUSED_MACHINE_SCRATCH_V1.into(),
+            format_version: PAUSED_MACHINE_FORMAT_VERSION,
+            guest_features: FEATURE_SMP,
+            elf_sha256,
+            image_sha256,
+            scratch_sha256,
+            initrd_gpa_and_sha256: None,
+            scratch_size: layout.get_scratch_size(),
+            transport,
+            num_vcpus: 2,
+            wakes: 0,
+            next_cid: 2,
+            dispatch: (high_va_base + 0x4200, high_va_base + 0x9000),
+            virtq,
+            backend: PausedBackendState::HvfAarch64 {
+                cntfrq_hz: 24_000_000,
+                cntvct_at_cut: 98_765_432,
+                midr_el1: 0x610f_0000,
+                id_aa64pfr0_el1: 0x11,
+                id_aa64pfr1_el1: 0,
+                id_aa64isar0_el1: 0,
+                id_aa64isar1_el1: 0,
+                id_aa64mmfr0_el1: 0,
+                id_aa64mmfr1_el1: 0,
+                id_aa64mmfr2_el1: 0,
+                vcpus: vec![
+                    valid_hvf_vcpu(
+                        0,
+                        ContinuationTag::CompletedBspHalt {
+                            dispatch_rip: high_va_base + 0x4200,
+                            dispatch_rsp: high_va_base + 0x9000,
+                        },
+                        None,
+                    ),
+                    valid_hvf_vcpu(
+                        1,
+                        ContinuationTag::ClaimedWakeInstalled {
+                            resume_rip: high_va_base + 0x4300,
+                            resume_rsp: high_va_base + 0xa000,
+                            argument: high_va_base + 0x8200,
+                        },
+                        Some(high_va_base + 0x8400),
+                    ),
+                ],
+            },
+        };
+        hvf_cfg
+            .validate_with_image(&layout, elf_sha256, true, None, seg_contains_arm)
+            .unwrap();
+        let hvf_json = serde_json::to_string(&hvf_cfg).unwrap();
+        assert!(hvf_json.contains("\"kind\":\"hvf_aarch64\""));
+        assert_eq!(
+            serde_json::from_str::<PausedMachineConfig>(&hvf_json).unwrap(),
+            hvf_cfg
+        );
+
+        let paused_hvf = PausedMachine::new(PausedMachineInner {
+            config: hvf_cfg.clone(),
+            host_functions: HostFunctionDetails::default(),
+            image: image_blob,
+            scratch: scratch_blob,
+            continuations: vec![
+                FrozenContinuation::CompletedBspHalt,
+                FrozenContinuation::ClaimedWakeInstalled,
+            ],
+        })
+        .unwrap();
+        assert_eq!(
+            paused_hvf.backend_kind(),
+            Some(PausedBackendKind::HvfAarch64)
+        );
+
+        let mut misaligned_pc = hvf_cfg.clone();
+        misaligned_pc.dispatch.0 += 2;
+        assert!(
+            misaligned_pc
+                .validate_with_image(&layout, elf_sha256, true, None, seg_contains_arm)
+                .is_err()
+        );
+
+        let mut pac_missing_keys = hvf_cfg.clone();
+        if let PausedBackendState::HvfAarch64 { vcpus, .. } = &mut pac_missing_keys.backend {
+            vcpus[0].sys_regs.sctlr_el1 |= 1 << 31;
+        }
+        assert!(
+            pac_missing_keys
+                .validate_with_image(&layout, elf_sha256, true, None, seg_contains_arm)
+                .is_err()
+        );
+        if let PausedBackendState::HvfAarch64 { vcpus, .. } = &mut pac_missing_keys.backend {
+            vcpus[0].pac_keys = Some(PausedHvfPacKeys {
+                apia_lo: 1,
+                apia_hi: 2,
+                ..Default::default()
+            });
+        }
+        pac_missing_keys
+            .validate_with_image(&layout, elf_sha256, true, None, seg_contains_arm)
+            .unwrap();
+
+        let mut mdscr_dbg = hvf_cfg.clone();
+        if let PausedBackendState::HvfAarch64 { vcpus, .. } = &mut mdscr_dbg.backend {
+            vcpus[1].sys_regs.mdscr_el1 = 1 << 15;
+        }
+        assert!(
+            mdscr_dbg
+                .validate_with_image(&layout, elf_sha256, true, None, seg_contains_arm)
+                .is_err()
+        );
+
+        let mut serror_set = hvf_cfg;
+        if let PausedBackendState::HvfAarch64 { vcpus, .. } = &mut serror_set.backend {
+            vcpus[0].serror_pending = true;
+        }
+        assert!(
+            serror_set
+                .validate_with_image(&layout, elf_sha256, true, None, seg_contains_arm)
+                .is_err()
+        );
     }
 }

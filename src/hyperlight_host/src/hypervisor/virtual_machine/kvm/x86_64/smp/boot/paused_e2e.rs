@@ -355,7 +355,7 @@ fn paused_retired_park_unclaimed_irr_f3_and_wake_latch_cold_restore() {
     assert_eq!(paused.pending_wakes_mask(), 1 << 1);
     {
         let inner = paused.inner_ref().unwrap();
-        let ap1 = &inner.config.vcpus[1];
+        let ap1 = &inner.config.kvm_vcpus()[1];
         assert!(matches!(
             ap1.continuation,
             ContinuationTag::RetiredParkUnclaimed { timed: false, .. }
@@ -469,7 +469,7 @@ fn paused_running_or_interrupted_ap_preserves_stripped_resume_tuple() {
     );
     {
         let inner = paused.inner_ref().unwrap();
-        let (resume_rip, resume_rsp, argument) = inner.config.vcpus[1]
+        let (resume_rip, resume_rsp, argument) = inner.config.kvm_vcpus()[1]
             .continuation
             .ap_resume_tuple()
             .expect("expected AP resume tuple");
@@ -1330,7 +1330,7 @@ def step_work(raw):
         (
             inner.image.nonzero_page_count(),
             inner.scratch.nonzero_page_count(),
-            inner.config.vcpus[1].continuation,
+            inner.config.kvm_vcpus()[1].continuation,
             u64::from_le_bytes(ack_buf),
             u64::from_le_bytes(gen_buf),
         )
@@ -1950,14 +1950,15 @@ void c_bsp_call(void) {
     {
         let inner = paused.inner_ref().unwrap();
         assert_eq!(inner.config.format_version, PAUSED_MACHINE_FORMAT_VERSION);
-        assert_eq!(inner.config.vcpus[0].msrs.len(), 11);
-        let bsp_st = inner.config.vcpus[0]
+        let kvm_vcpus = inner.config.kvm_vcpus();
+        assert_eq!(kvm_vcpus[0].msrs.len(), 11);
+        let bsp_st = kvm_vcpus[0]
             .msrs
             .iter()
             .find(|e| e.index == MSR_KVM_STEAL_TIME)
             .unwrap()
             .data;
-        let ap1_st = inner.config.vcpus[1]
+        let ap1_st = kvm_vcpus[1]
             .msrs
             .iter()
             .find(|e| e.index == MSR_KVM_STEAL_TIME)

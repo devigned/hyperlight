@@ -26,8 +26,8 @@ use hyperlight_common::vmem::{
     BasicMapping, CowMapping, Mapping, MappingKind, PAGE_SIZE, SpaceAwareMapping, SpaceId, TableOps,
 };
 pub use paused::{
-    FrozenContinuation, KvmSmpExitStats, MT_PAUSED_MACHINE_CONFIG_V1, PausedMachine,
-    StoppedMoveGuestProfile,
+    FrozenContinuation, KvmSmpExitStats, MT_PAUSED_MACHINE_CONFIG_V1,
+    PAUSED_MACHINE_FORMAT_VERSION, PausedBackendKind, PausedMachine, StoppedMoveGuestProfile,
 };
 use tracing::{Span, instrument};
 

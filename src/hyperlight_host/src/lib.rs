@@ -143,12 +143,15 @@ pub use sandbox::UninitializedSandbox;
 pub use sandbox::UserScratchHandle;
 /// The re-export for the `SandboxBuilder` type
 pub use sandbox::builder::SandboxBuilder;
+/// Backend-tagged reusable sealed initrd archive for multi-vCPU sandboxes.
+pub use sandbox::builder::SealedSmpInitrd;
 /// A collection of host functions that can be supplied to a sandbox
 /// constructor (e.g. [`Sandbox::from_snapshot`]).
 pub use sandbox::host_funcs::HostFunctions;
 /// Linear single-use 1-to-1 stopped-machine token, guest profile approval, and KVM SMP exit counters.
 pub use sandbox::snapshot::{
-    FrozenContinuation, KvmSmpExitStats, PausedMachine, StoppedMoveGuestProfile,
+    FrozenContinuation, KvmSmpExitStats, PAUSED_MACHINE_FORMAT_VERSION, PausedBackendKind,
+    PausedMachine, StoppedMoveGuestProfile,
 };
 /// The re-export for the `GuestBinary` type
 pub use sandbox::uninitialized::GuestBinary;
