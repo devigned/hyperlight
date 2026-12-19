@@ -1352,17 +1352,28 @@ struct ApJob<S, C> {
     worker: Worker<'static, ()>,
 }
 
-enum ApWorkerState<S, C, T> {
+#[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+type InspectLocalFn<L> = Box<dyn FnOnce(&mut L) + Send>;
+
+enum ApWorkerState<S, C, T, L = ()> {
     Idle,
-    Dormant { slot: S, ctx: C },
+    Dormant {
+        slot: S,
+        ctx: C,
+    },
     Starting,
     Running(Option<ApJob<S, C>>),
-    Finished { slot: S, outcome: ApRunOutcome<T> },
+    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+    InspectLocal(Option<InspectLocalFn<L>>),
+    Finished {
+        slot: S,
+        outcome: ApRunOutcome<T>,
+    },
     Shutdown,
 }
 
-struct ApWorkerEntry<S, C, T> {
-    state: Mutex<ApWorkerState<S, C, T>>,
+struct ApWorkerEntry<S, C, T, L = ()> {
+    state: Mutex<ApWorkerState<S, C, T, L>>,
     cv: Condvar,
     thread: Mutex<Option<sync::JoinHandle<()>>>,
 }
@@ -1378,7 +1389,7 @@ enum ApRunner<S, C, T, L> {
 }
 
 struct ApPoolInner<S, C, T, L = ()> {
-    entries: Box<[ApWorkerEntry<S, C, T>]>,
+    entries: Box<[ApWorkerEntry<S, C, T, L>]>,
     runner: ApRunner<S, C, T, L>,
 }
 
@@ -1416,7 +1427,8 @@ where
     T: Send + 'static,
     L: 'static,
 {
-    fn entry(&self, id: usize) -> Result<(usize, &ApWorkerEntry<S, C, T>)> {
+    #[allow(clippy::type_complexity)]
+    fn entry(&self, id: usize) -> Result<(usize, &ApWorkerEntry<S, C, T, L>)> {
         let idx = id
             .checked_sub(1)
             .filter(|&i| i < self.inner.entries.len())
@@ -1464,11 +1476,11 @@ where
             }
         };
 
-        struct RestoreOnAbort<'a, S, C, T> {
-            entry: &'a ApWorkerEntry<S, C, T>,
+        struct RestoreOnAbort<'a, S, C, T, L> {
+            entry: &'a ApWorkerEntry<S, C, T, L>,
             staged: Option<(S, C)>,
         }
-        impl<S, C, T> Drop for RestoreOnAbort<'_, S, C, T> {
+        impl<S, C, T, L> Drop for RestoreOnAbort<'_, S, C, T, L> {
             fn drop(&mut self) {
                 if let Some((slot, ctx)) = self.staged.take() {
                     let mut state = self.entry.state.lock();
@@ -1693,6 +1705,47 @@ where
         }
         self.stage_running_spawned(id, slot, ctx, worker)
     }
+
+    /// Execute `f` synchronously on AP `id`'s resident owner thread while the worker is `Idle`.
+    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
+    pub(crate) fn with_local<R: Send + 'static>(
+        &self,
+        id: usize,
+        f: impl FnOnce(&mut L) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
+        let handle = self.handle();
+        let (_, entry) = handle.entry(id)?;
+        if entry.thread.lock().is_none() {
+            return Err(new_error!("AP {id} owner thread is not spawned"));
+        }
+        let reply = std::sync::Arc::new((Mutex::new(None::<Result<R>>), Condvar::new()));
+        let reply_worker = reply.clone();
+        {
+            let mut state = entry.state.lock();
+            if !matches!(*state, ApWorkerState::Idle) {
+                return Err(new_error!("AP {id} worker slot is not idle"));
+            }
+            *state = ApWorkerState::InspectLocal(Some(Box::new(move |local| {
+                let res = f(local);
+                *reply_worker.0.lock() = Some(res);
+                reply_worker.1.notify_all();
+            })));
+            entry.cv.notify_one();
+        }
+        let mut guard = reply.0.lock();
+        reply.1.wait_while(&mut guard, |res| res.is_none());
+        let out = guard
+            .take()
+            .ok_or_else(|| new_error!("AP {id} owner thread exited during local inspection"));
+        drop(guard);
+        {
+            let mut state = entry.state.lock();
+            entry.cv.wait_while(&mut state, |s| {
+                !matches!(s, ApWorkerState::Idle | ApWorkerState::Shutdown)
+            });
+        }
+        out?
+    }
 }
 
 #[cfg_attr(not(any(test, smp_backend)), allow(dead_code))]
@@ -1771,7 +1824,9 @@ where
                         out(id, slot, Some(outcome));
                         break;
                     }
-                    ApWorkerState::Starting | ApWorkerState::Running(_) => {
+                    ApWorkerState::Starting
+                    | ApWorkerState::Running(_)
+                    | ApWorkerState::InspectLocal(_) => {
                         entry.cv.wait(&mut state);
                     }
                 }
@@ -1814,19 +1869,42 @@ fn ap_worker_loop<S, C, T, L>(
 {
     let entry = &inner.entries[idx];
     loop {
-        let job = {
+        enum NextWork<S, C, L> {
+            Job(ApJob<S, C>),
+            Inspect(Box<dyn FnOnce(&mut L) + Send>),
+        }
+
+        let work = {
             let mut state = entry.state.lock();
             loop {
                 match &mut *state {
                     ApWorkerState::Shutdown => return,
                     ApWorkerState::Running(job_slot) if job_slot.is_some() => {
                         if let Some(job) = job_slot.take() {
-                            break job;
+                            break NextWork::Job(job);
+                        }
+                    }
+                    ApWorkerState::InspectLocal(cb_slot) if cb_slot.is_some() => {
+                        if let Some(cb) = cb_slot.take() {
+                            *state = ApWorkerState::Starting;
+                            break NextWork::Inspect(cb);
                         }
                     }
                     _ => entry.cv.wait(&mut state),
                 }
             }
+        };
+        let job = match work {
+            NextWork::Inspect(cb) => {
+                cb(&mut local);
+                let mut state = entry.state.lock();
+                if !matches!(*state, ApWorkerState::Shutdown) {
+                    *state = ApWorkerState::Idle;
+                }
+                entry.cv.notify_all();
+                continue;
+            }
+            NextWork::Job(job) => job,
         };
         let ApJob {
             mut slot,

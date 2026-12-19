@@ -17,7 +17,7 @@ pub use image::SealedHvfSmpInitrd;
 use super::{
     CpuReservation, MemorySpace, TimeoutableError, bindings, ensure_hv_vm_created, reserve_cpus,
 };
-use crate::hypervisor::epoch::{EpochKicker, IpiPacer};
+use crate::hypervisor::epoch::{Epoch, EpochKicker, IpiPacer};
 use crate::mem::shared_mem::HostSharedMemory;
 use crate::{Result, new_error};
 
@@ -129,6 +129,9 @@ impl HvfKicks {
         }
         Ok(())
     }
+    pub(super) fn has_active_target(&self, id: usize) -> bool {
+        id < 8 && self.targets[id].load(Ordering::SeqCst) != NO_TARGET
+    }
 }
 
 impl EpochKicker for HvfKicks {
@@ -142,7 +145,7 @@ impl EpochKicker for HvfKicks {
 
     #[cfg(all(test, not(loom)))]
     fn has_target(&self, id: usize) -> bool {
-        id < 8 && self.targets[id].load(Ordering::SeqCst) != NO_TARGET
+        self.has_active_target(id)
     }
 }
 
@@ -167,10 +170,10 @@ impl Drop for TargetGuard<'_> {
 pub(super) struct Partition {
     pub(super) count: usize,
     pub(super) space: Arc<MemorySpace>,
-    #[cfg_attr(not(any(crashdump, gdb, all(test, not(loom)))), allow(dead_code))]
     pub(super) backing: image::Backing,
     pub(super) scratch: HostSharedMemory,
     pub(super) kicks: Arc<HvfKicks>,
+    pub(super) epoch: Arc<Epoch>,
     pub(super) ipi_pacers: Arc<[parking_lot::Mutex<IpiPacer>]>,
     _cpu_reservation: CpuReservation,
 }
@@ -219,12 +222,14 @@ impl Partition {
         let ipi_pacers: Vec<parking_lot::Mutex<IpiPacer>> = (0..count)
             .map(|_| parking_lot::Mutex::new(IpiPacer::default()))
             .collect();
+        let epoch = Arc::new(Epoch::new(count, &scratch)?);
         Ok(Self {
             count,
             space,
             backing,
             scratch,
             kicks: Arc::new(HvfKicks::new()),
+            epoch,
             ipi_pacers: ipi_pacers.into(),
             _cpu_reservation: reservation,
         })

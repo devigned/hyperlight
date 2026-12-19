@@ -22,6 +22,9 @@ use crate::mem::shared_mem::{
     ExclusiveSharedMemory, GuestSharedMemory, HostSharedMemory, PrivateFileView,
     ReadonlySharedMemory, SharedMemory,
 };
+use crate::sandbox::snapshot::paused::{
+    SparsePageBlob, SparsePageBuilder, apply_sparse_to_cow_segment, verify_sparse_readonly_range,
+};
 use crate::{Result, new_error};
 
 /// How an HVF SMP partition obtains private writable ELF pages.
@@ -46,6 +49,9 @@ struct Stage2Perms {
 }
 
 pub(super) struct Image {
+    pub(super) elf_sha256: [u8; 32],
+    pub(super) guest_features: u64,
+    pub(super) stopped_move_capable: bool,
     template: ReadonlySharedMemory,
     baseline: Option<std::fs::File>,
     #[cfg(gdb)]
@@ -188,10 +194,14 @@ impl SealedHvfSmpInitrd {
 pub(super) struct Initrd {
     gpa: u64,
     memory: ReadonlySharedMemory,
+    sha256: [u8; 32],
 }
 
-#[cfg(any(crashdump, gdb))]
 impl Initrd {
+    pub(super) const fn gpa_and_sha256(&self) -> (u64, [u8; 32]) {
+        (self.gpa, self.sha256)
+    }
+
     #[cfg(crashdump)]
     pub(super) fn byte_len(&self) -> usize {
         self.memory.mem_size()
@@ -278,6 +288,7 @@ impl Image {
         }
         Ok(Initrd {
             gpa,
+            sha256: sealed.padded_sha256,
             memory: sealed.memory,
         })
     }
@@ -301,6 +312,7 @@ impl Image {
                 "HVF SMP boot requires a little-endian AArch64 ELF executable"
             ));
         }
+        let elf_sha256: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
         let elf = ElfInfo::new(bytes)?;
         let count = config.get_num_vcpus();
         if !(2..=8).contains(&count) {
@@ -380,6 +392,8 @@ impl Image {
             .ok_or_else(|| new_error!("SMP ELF entry is misaligned or outside executable pages"))?;
         let entry = base + entry_offset as u64;
 
+        let guest_features = elf.guest_features().map_or(0, |f| f.features);
+        let stopped_move_capable = elf.guest_features().is_some_and(|f| f.smp_stopped_move());
         let mut staged = ExclusiveSharedMemory::new(len)?;
         elf.load_at(base, staged.as_mut_slice())?;
         #[cfg(gdb)]
@@ -405,6 +419,9 @@ impl Image {
         let stage2_spans = Self::compute_stage2_spans(&segments, len, host_page);
         let tables = Self::build_tables(&layout, &segments, base)?;
         Ok(Self {
+            elf_sha256,
+            guest_features,
+            stopped_move_capable,
             template,
             baseline,
             #[cfg(gdb)]
@@ -682,11 +699,221 @@ impl Image {
         Ok((Arc::new(space), backing))
     }
 
-    /// Resolve a guest physical address range `[gpa, gpa + len)` within a single Stage-2
-    /// slot to `(host_range, stage2_writable)`.
-    #[cfg(crashdump)]
     pub(super) fn baseline_len(&self) -> usize {
         self.template.mem_size()
+    }
+
+    /// Capture sparse live ELF image pages across `16 KiB` Stage-2 spans.
+    ///
+    /// # Safety
+    ///
+    /// All vCPU workers and host callbacks must have stopped and joined.
+    pub(super) unsafe fn capture_live_image_sparse(
+        &self,
+        backing: &mut Backing,
+    ) -> Result<SparsePageBlob> {
+        let template = self.template.as_slice();
+        let mut builder = SparsePageBuilder::new(template.len())?;
+        let mut cursor = 0usize;
+        match &mut backing.writable {
+            Writable::HostCow(views) => {
+                let mut w_idx = 0usize;
+                for (r, perms) in &self.stage2_spans {
+                    if cursor < r.start {
+                        builder.push_slice(&template[cursor..r.start])?;
+                    }
+                    if perms.writable {
+                        let view = views
+                            .get(w_idx)
+                            .ok_or_else(|| new_error!("missing HVF HostCow span view"))?;
+                        w_idx += 1;
+                        // SAFETY: All workers and callbacks have stopped and joined.
+                        let src = unsafe { view.as_slice() };
+                        builder.push_slice(src)?;
+                    } else {
+                        builder.push_slice(&template[r.clone()])?;
+                    }
+                    cursor = r.end;
+                }
+            }
+            Writable::Eager(copies) => {
+                let mut w_idx = 0usize;
+                for (r, perms) in &self.stage2_spans {
+                    if cursor < r.start {
+                        builder.push_slice(&template[cursor..r.start])?;
+                    }
+                    if perms.writable {
+                        let copy = copies
+                            .get_mut(w_idx)
+                            .ok_or_else(|| new_error!("missing HVF Eager span copy"))?;
+                        w_idx += 1;
+                        copy.with_contents(|src| builder.push_slice(src))??;
+                    } else {
+                        builder.push_slice(&template[r.clone()])?;
+                    }
+                    cursor = r.end;
+                }
+            }
+            #[cfg(gdb)]
+            Writable::DebugAll(copies) => {
+                for ((r, _), copy) in self.stage2_spans.iter().zip(copies.iter_mut()) {
+                    if cursor < r.start {
+                        builder.push_slice(&template[cursor..r.start])?;
+                    }
+                    copy.with_contents(|src| builder.push_slice(src))??;
+                    cursor = r.end;
+                }
+            }
+        }
+        if cursor < template.len() {
+            builder.push_slice(&template[cursor..])?;
+        }
+        builder.finish()
+    }
+
+    /// Stage same-GPA `16 KiB` Stage-2 spans from sparse stopped-machine pages,
+    /// verifying `4 KiB` read-only ELF segments against `self.template` and flushing
+    /// instruction caches after populating executable spans.
+    pub(super) fn attach_paused(
+        &self,
+        scratch: &HostSharedMemory,
+        live_image: &SparsePageBlob,
+        initrd: Option<&Initrd>,
+    ) -> Result<(Arc<MemorySpace>, Backing)> {
+        let invalid = |reason| crate::HyperlightError::InvalidPausedMachine { reason };
+        let scratch_size = scratch.mem_size();
+        if scratch_size != self.layout.get_scratch_size() {
+            return Err(invalid("incompatible destination HVF SMP scratch size"));
+        }
+        let source = self.template.as_slice();
+        live_image.validate_with_len(source.len())?;
+
+        // `[V7-7]`: Verify every 4 KiB read-only segment and inter-segment gap against
+        // `self.template` so `.text`/`.rodata` inside mixed 16 KiB spans cannot be altered.
+        let mut cursor = 0usize;
+        for (range, perms) in &self.segments {
+            if perms.writable {
+                verify_sparse_readonly_range(live_image, source, cursor..range.start)?;
+                cursor = range.end;
+            }
+        }
+        verify_sparse_readonly_range(live_image, source, cursor..source.len())?;
+
+        let mut space = MemorySpace::new();
+        let mut next_slot = 0u32;
+
+        let scratch_rgn = host_memory_region(
+            scratch.base_addr(),
+            scratch_base_gpa(scratch_size),
+            scratch_size,
+            MemoryRegionFlags::READ | MemoryRegionFlags::WRITE | MemoryRegionFlags::EXECUTE,
+            MemoryRegionType::Scratch,
+        );
+        space
+            .map_memory((next_slot, &scratch_rgn))
+            .map_err(|e| new_error!("map paused HVF SMP scratch: {e}"))?;
+        next_slot += 1;
+
+        let mut backing = Backing {
+            template: self.template.clone(),
+            writable: {
+                #[cfg(gdb)]
+                if self.debug_private_all {
+                    Writable::DebugAll(Vec::with_capacity(self.stage2_spans.len()))
+                } else {
+                    match &self.baseline {
+                        Some(_) => Writable::HostCow(Vec::new()),
+                        None => Writable::Eager(Vec::new()),
+                    }
+                }
+                #[cfg(not(gdb))]
+                match &self.baseline {
+                    Some(_) => Writable::HostCow(Vec::new()),
+                    None => Writable::Eager(Vec::new()),
+                }
+            },
+        };
+
+        let mut dummy_dirty = vec![0u64; source.len().div_ceil(PAGE_SIZE * 64)];
+        let code_gpa = self.layout.get_guest_code_gpa() as u64;
+        for (r, perms) in &self.stage2_spans {
+            let mut flags = MemoryRegionFlags::READ;
+            if perms.writable {
+                flags |= MemoryRegionFlags::WRITE;
+            }
+            if perms.executable {
+                flags |= MemoryRegionFlags::EXECUTE;
+            }
+            let host_addr = match (&mut backing.writable, &self.baseline, perms.writable) {
+                #[cfg(gdb)]
+                (Writable::DebugAll(copies), _, _) => {
+                    let mut copy = ExclusiveSharedMemory::new(r.len())?;
+                    live_image.apply_range_to_fresh_zeroed(r.clone(), copy.as_mut_slice())?;
+                    let (_, guest) = copy.build();
+                    let addr = guest.base_addr();
+                    flush_icache_if_executable(addr, r.len(), perms.executable);
+                    copies.push(guest);
+                    addr
+                }
+                (_, _, false) => backing.template.base_addr() + r.start,
+                (Writable::HostCow(views), Some(file), true) => {
+                    let mut view = PrivateFileView::new(file, r.start, r.len())?;
+                    apply_sparse_to_cow_segment(
+                        live_image,
+                        r.start,
+                        &source[r.clone()],
+                        &mut dummy_dirty,
+                        |off, page| {
+                            // SAFETY: `view` is exclusively owned here before Stage-2 map or vCPU run.
+                            unsafe { view.write_at(off, page).map_err(Into::into) }
+                        },
+                    )?;
+                    let addr = view.base_addr();
+                    // `[V7-7]`: Invalidate I-cache after writing paused bytes into executable spans.
+                    flush_icache_if_executable(addr, r.len(), perms.executable);
+                    views.push(view);
+                    addr
+                }
+                (Writable::Eager(copies), _, true) => {
+                    let mut copy = ExclusiveSharedMemory::new(r.len())?;
+                    live_image.apply_range_to_fresh_zeroed(r.clone(), copy.as_mut_slice())?;
+                    let (_, guest) = copy.build();
+                    let addr = guest.base_addr();
+                    flush_icache_if_executable(addr, r.len(), perms.executable);
+                    copies.push(guest);
+                    addr
+                }
+                (Writable::HostCow(_), None, true) => {
+                    return Err(new_error!("missing HVF HostCow baseline file"));
+                }
+            };
+            let rgn = host_memory_region(
+                host_addr,
+                code_gpa + r.start as u64,
+                r.len(),
+                flags,
+                MemoryRegionType::Code,
+            );
+            space
+                .map_memory((next_slot, &rgn))
+                .map_err(|e| new_error!("map paused HVF SMP image span: {e}"))?;
+            next_slot += 1;
+        }
+
+        if let Some(initrd) = initrd {
+            let rgn = host_memory_region(
+                initrd.memory.base_addr(),
+                initrd.gpa,
+                initrd.memory.mem_size(),
+                MemoryRegionFlags::READ,
+                MemoryRegionType::Snapshot,
+            );
+            space
+                .map_memory((next_slot, &rgn))
+                .map_err(|e| new_error!("map paused HVF SMP initrd: {e}"))?;
+        }
+
+        Ok((Arc::new(space), backing))
     }
 
     #[cfg_attr(not(any(crashdump, gdb)), allow(dead_code))]
