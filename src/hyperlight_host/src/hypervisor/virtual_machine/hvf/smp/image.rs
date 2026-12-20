@@ -198,6 +198,11 @@ impl Initrd {
     pub(super) const fn gpa_and_sha256(&self) -> (u64, [u8; 32]) {
         (self.gpa, self.sha256)
     }
+
+    #[cfg(crashdump)]
+    pub(super) fn byte_len(&self) -> usize {
+        self.memory.mem_size()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -835,7 +840,7 @@ impl Image {
         Ok((Arc::new(space), backing))
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(crashdump), allow(dead_code))]
     pub(super) fn resolve_host_range(
         &self,
         backing: &Backing,

@@ -36,10 +36,14 @@ use crate::hypervisor::epoch::{
     ApPool, ApPoolHandle, ApRunOutcome, Epoch, EpochKicker, ParkExit, SmpEpochWaker, SmpInterrupt,
     SmpWakeHandle, SmpWakeSlot, Worker,
 };
+#[cfg(crashdump)]
+use crate::hypervisor::regs::CommonSpecialRegisters;
 use crate::hypervisor::regs::{CommonRegisters, MSR_TSC_DEADLINE};
 use crate::hypervisor::virtual_machine::x86_64::smp_common::{
     FORBIDDEN_PIO_PORT, SmpDeadlineWatchdog, SmpWatchdogArmGuard, decode_x86_smp_port_value,
 };
+#[cfg(crashdump)]
+use crate::mem::shared_mem::SharedMemory;
 use crate::mem::shared_mem::{ExclusiveSharedMemory, FrozenScratch, HostSharedMemory};
 use crate::mem::virtq::{G2hConsumer, H2gConsumer, bind_smp_queues};
 #[allow(deprecated)]
@@ -716,7 +720,128 @@ struct Machine {
     partition: Partition,
 }
 
+#[cfg(crashdump)]
+struct RetainedCrashDump {
+    threads: Vec<crate::hypervisor::crashdump::VcpuCrashState>,
+    root_pt: u64,
+    backing: super::image::Backing,
+    scratch: HostSharedMemory,
+    initrd: Option<Initrd>,
+}
+
+#[cfg(crashdump)]
+fn build_mshv_smp_crashdump_context(
+    image: &Image,
+    backing: &super::image::Backing,
+    scratch: &HostSharedMemory,
+    initrd: Option<&Initrd>,
+    threads: Vec<crate::hypervisor::crashdump::VcpuCrashState>,
+    root_pt: u64,
+) -> Result<crate::hypervisor::crashdump::CrashDumpContext> {
+    let physical_bytes = image
+        .baseline_len()
+        .saturating_add(scratch.mem_size())
+        .saturating_add(initrd.map_or(0, Initrd::byte_len));
+    let max_dumped_bytes = physical_bytes.saturating_mul(4).max(64 * 1024 * 1024);
+    let regions = crate::hypervisor::crashdump::walk_stage1_regions(
+        root_pt,
+        max_dumped_bytes,
+        |gpa, len| {
+            image
+                .resolve_host_range(backing, scratch, initrd, gpa, len)
+                .map(|(r, _)| r)
+        },
+    )?;
+    Ok(crate::hypervisor::crashdump::CrashDumpContext::new_threads(
+        regions,
+        threads,
+        image.entry,
+    ))
+}
+
 impl Machine {
+    #[cfg(crashdump)]
+    fn capture_crash_threads(
+        &self,
+        image: &Image,
+    ) -> Result<(Vec<crate::hypervisor::crashdump::VcpuCrashState>, u64)> {
+        use crate::hypervisor::crashdump::VcpuCrashState;
+
+        let mut threads = Vec::with_capacity(self.cpus.len());
+        let mut root_pt = image.layout.get_pt_base_gpa();
+        for (id, slot) in self.cpus.iter().enumerate() {
+            if id != 0 && slot.ap.is_none() {
+                continue;
+            }
+            let mut mregs = slot
+                .fd
+                .get_regs()
+                .map_err(|e| new_error!("read MSHV SMP vCPU {id} regs for crashdump: {e}"))?;
+            let msregs = slot
+                .fd
+                .get_sregs()
+                .map_err(|e| new_error!("read MSHV SMP vCPU {id} sregs for crashdump: {e}"))?;
+            if let Some(ap) = slot.ap.as_ref()
+                && matches!(ap.continuation, ApContinuation::Parked { .. })
+            {
+                mregs.rip = ap.resume;
+                mregs.rsp = ap.stack;
+                mregs.rdi = id as u64;
+                mregs.rsi = ap.argument;
+                mregs.rflags = 2;
+            }
+            let regs = CommonRegisters::from(&mregs);
+            let sregs = CommonSpecialRegisters::from(&msregs);
+            if id == 0 && (sregs.cr3 & 0x000f_ffff_ffff_f000) != 0 {
+                root_pt = sregs.cr3 & 0x000f_ffff_ffff_f000;
+            }
+            let mut xsave = slot
+                .fd
+                .get_xsave()
+                .map_err(|e| new_error!("read MSHV SMP vCPU {id} XSAVE for crashdump: {e}"))?
+                .buffer
+                .to_vec();
+            if let Some(hdr) = xsave.get(512..520) {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(hdr);
+                if u64::from_le_bytes(raw) & !0x3 == 0 {
+                    xsave[520..528].fill(0);
+                }
+            }
+            threads.push(VcpuCrashState::from_x86_64(id, &regs, &sregs, xsave));
+        }
+        Ok((threads, root_pt))
+    }
+
+    #[cfg(crashdump)]
+    fn into_retained_crashdump(
+        self,
+        image: &Image,
+        initrd: Option<Initrd>,
+    ) -> Option<RetainedCrashDump> {
+        let (threads, root_pt) = self.capture_crash_threads(image).ok()?;
+        let Self {
+            watchdog,
+            pool,
+            cpus,
+            mailbox,
+            user_scratch,
+            host,
+            h2g,
+            partition,
+            ..
+        } = self;
+        drop((watchdog, pool, cpus, mailbox, user_scratch, h2g));
+        let (backing, _start_blocks) = partition.into_crash_backings()?;
+        Some(RetainedCrashDump {
+            threads,
+            root_pt,
+            backing,
+            scratch: host,
+            initrd,
+        })
+    }
+
     fn fold_stats_into(&self, dst: &mut KvmSmpExitStats) {
         dst.dormant_ap_epochs += self.dormant_ap_epochs;
         for cpu in &self.cpus {
@@ -1149,6 +1274,8 @@ pub(crate) struct SmpSandbox {
     external_resources_clean: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
     pub(super) wait_for_park: bool,
+    #[cfg(crashdump)]
+    last_crashdump: Option<RetainedCrashDump>,
     retired_stats: KvmSmpExitStats,
     // Drop `machine` before `image` and `mshv`.
     machine: Option<Machine>,
@@ -1190,6 +1317,8 @@ impl SmpSandbox {
             external_resources_clean: None,
             #[cfg(test)]
             wait_for_park: false,
+            #[cfg(crashdump)]
+            last_crashdump: None,
             retired_stats: KvmSmpExitStats::default(),
             machine: None,
             image: Arc::new(image),
@@ -2214,8 +2343,78 @@ impl SmpSandbox {
         Some(m)
     }
 
+    #[cfg(crashdump)]
+    fn emit_auto_crashdump_and_retain(&mut self, machine: Machine) {
+        if !self.cfg.get_guest_core_dump() {
+            return;
+        }
+        let Some(retained) = machine.into_retained_crashdump(&self.image, self.initrd.clone())
+        else {
+            tracing::error!("Failed to capture MSHV SMP crashdump state");
+            return;
+        };
+        match build_mshv_smp_crashdump_context(
+            &self.image,
+            &retained.backing,
+            &retained.scratch,
+            retained.initrd.as_ref(),
+            retained.threads.clone(),
+            retained.root_pt,
+        ) {
+            Ok(ctx) => {
+                if let Err(e) =
+                    crate::hypervisor::crashdump::write_crashdump_context(Some(ctx), None)
+                {
+                    tracing::error!("Failed to write MSHV SMP crashdump: {e:?}");
+                }
+            }
+            Err(e) => tracing::error!("Failed to build MSHV SMP crashdump context: {e:?}"),
+        }
+        self.last_crashdump = Some(retained);
+    }
+
+    #[cfg(crashdump)]
+    pub(crate) fn generate_crashdump(
+        &mut self,
+        override_dir: Option<std::path::PathBuf>,
+    ) -> Result<()> {
+        if !self.cfg.get_guest_core_dump() {
+            return Ok(());
+        }
+        let ctx = if let Some(machine) = self.machine.as_ref() {
+            let Some(backing) = machine.partition.image.as_ref() else {
+                return Err(new_error!("missing MSHV SMP image backing for crashdump"));
+            };
+            let (threads, root_pt) = machine.capture_crash_threads(&self.image)?;
+            build_mshv_smp_crashdump_context(
+                &self.image,
+                backing,
+                &machine.host,
+                self.initrd.as_ref(),
+                threads,
+                root_pt,
+            )?
+        } else if let Some(retained) = self.last_crashdump.as_ref() {
+            build_mshv_smp_crashdump_context(
+                &self.image,
+                &retained.backing,
+                &retained.scratch,
+                retained.initrd.as_ref(),
+                retained.threads.clone(),
+                retained.root_pt,
+            )?
+        } else {
+            return Err(crate::HyperlightError::UnrecoverableSandbox);
+        };
+        crate::hypervisor::crashdump::write_crashdump_context(Some(ctx), override_dir)
+    }
+
     pub(crate) fn boot(&mut self, deadline: Instant) -> Result<StandardRegisters> {
         let _ = self.take_machine();
+        #[cfg(crashdump)]
+        {
+            self.last_crashdump = None;
+        }
         let mut crashed_machine = None;
         let outcome = self.interrupt.operation(|op_id| {
             let mut machine =
@@ -2257,6 +2456,10 @@ impl SmpSandbox {
                 self.interrupt.wake_slot().revoke(false);
                 if let Some(machine) = crashed_machine.take() {
                     machine.fold_stats_into(&mut self.retired_stats);
+                    #[cfg(crashdump)]
+                    if !matches!(err, crate::HyperlightError::ExecutionCanceledByHost()) {
+                        self.emit_auto_crashdump_and_retain(machine);
+                    }
                 }
                 Err(err)
             }
@@ -2273,6 +2476,10 @@ impl SmpSandbox {
             .take()
             .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
         self.interrupt.wake_slot().revoke(false);
+        #[cfg(crashdump)]
+        {
+            self.last_crashdump = None;
+        }
         self.retired_stats.host_calls += 1;
         let mut unchanged = false;
         let result = self.interrupt.operation(|op_id| {
@@ -2312,6 +2519,13 @@ impl SmpSandbox {
         } else {
             self.interrupt.wake_slot().revoke(false);
             machine.fold_stats_into(&mut self.retired_stats);
+            #[cfg(crashdump)]
+            if !matches!(
+                result,
+                Err(crate::HyperlightError::ExecutionCanceledByHost())
+            ) {
+                self.emit_auto_crashdump_and_retain(machine);
+            }
         }
         result
     }

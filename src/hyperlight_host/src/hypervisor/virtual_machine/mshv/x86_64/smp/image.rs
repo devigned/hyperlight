@@ -155,6 +155,11 @@ impl Initrd {
     pub(super) const fn gpa_and_sha256(&self) -> (u64, [u8; 32]) {
         (self.gpa, self.sha256)
     }
+
+    #[cfg(crashdump)]
+    pub(super) fn byte_len(&self) -> usize {
+        self.memory.mem_size()
+    }
 }
 
 pub(super) struct Backing {

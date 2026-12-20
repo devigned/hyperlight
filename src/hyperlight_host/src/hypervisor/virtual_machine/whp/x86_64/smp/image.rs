@@ -148,6 +148,14 @@ pub(super) struct Initrd {
     memory: ReadonlySharedMemory,
 }
 
+#[cfg(crashdump)]
+impl Initrd {
+    #[cfg(crashdump)]
+    pub(super) fn byte_len(&self) -> usize {
+        self.memory.mem_size()
+    }
+}
+
 pub(super) struct Backing {
     template: ReadonlySharedMemory,
     writable: Writable,
@@ -222,6 +230,11 @@ impl Image {
             id,
             block,
         )
+    }
+
+    #[cfg(crashdump)]
+    pub(super) fn baseline_len(&self) -> usize {
+        self.template.mem_size()
     }
 
     pub(super) fn attach(

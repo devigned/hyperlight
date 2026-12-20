@@ -298,6 +298,20 @@ impl SmpSandboxBackend {
             Self::Hvf(s) => s.call(call, deadline),
         }
     }
+
+    #[cfg(crashdump)]
+    fn generate_crashdump(&mut self, override_dir: Option<PathBuf>) -> Result<()> {
+        match self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(s) => s.generate_crashdump(override_dir),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(s) => s.generate_crashdump(override_dir),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(s) => s.generate_crashdump(override_dir),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.generate_crashdump(override_dir),
+        }
+    }
 }
 
 #[allow(
@@ -2308,9 +2322,12 @@ impl Sandbox {
     #[cfg(crashdump)]
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn generate_crashdump(&mut self) -> Result<()> {
-        {
-            let cpu = self.backend.single_mut()?;
-            crate::hypervisor::crashdump::generate_crashdump(&cpu.vm, &mut cpu.mem_mgr, None)
+        match &mut self.backend {
+            Backend::Single(cpu) => {
+                crate::hypervisor::crashdump::generate_crashdump(&cpu.vm, &mut cpu.mem_mgr, None)
+            }
+            #[cfg(smp_backend)]
+            Backend::Smp(smp, _) => smp.generate_crashdump(None),
         }
     }
 
@@ -2323,13 +2340,13 @@ impl Sandbox {
     #[cfg(crashdump)]
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn generate_crashdump_to_dir(&mut self, dir: impl Into<PathBuf>) -> Result<()> {
-        {
-            let cpu = self.backend.single_mut()?;
-            crate::hypervisor::crashdump::generate_crashdump(
-                &cpu.vm,
-                &mut cpu.mem_mgr,
-                Some(dir.into()),
-            )
+        let dir = Some(dir.into());
+        match &mut self.backend {
+            Backend::Single(cpu) => {
+                crate::hypervisor::crashdump::generate_crashdump(&cpu.vm, &mut cpu.mem_mgr, dir)
+            }
+            #[cfg(smp_backend)]
+            Backend::Smp(smp, _) => smp.generate_crashdump(dir),
         }
     }
 

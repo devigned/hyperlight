@@ -50,9 +50,12 @@ impl HyperlightVm {
         if self.gdb_conn.is_none() || !matches!(self.next_action, NextAction::Initialise(_)) {
             return Ok(());
         }
-        #[cfg(kvm)]
-        if matches!(get_available_hypervisor(), Some(HypervisorType::Kvm)) {
-            return Ok(());
+        match get_available_hypervisor() {
+            #[cfg(kvm)]
+            Some(HypervisorType::Kvm) => return Ok(()),
+            #[cfg(hvf)]
+            Some(HypervisorType::Hvf) => return Ok(()),
+            _ => {}
         }
         let vectors = vectors.ok_or(VmError::Debug(
             crate::hypervisor::gdb::DebugError::Unsupported(
@@ -147,6 +150,8 @@ impl HyperlightVm {
             sw_breakpoints: SoftwareBreakpoints::default(),
             #[cfg(gdb)]
             initial_debug_stop_pending: false,
+            #[cfg(crashdump)]
+            guest_core_dump: config.get_guest_core_dump(),
         };
         ret.update_snapshot_mapping(snapshot_mem)?;
         ret.update_scratch_mapping(scratch_mem)?;
@@ -229,7 +234,7 @@ impl HyperlightVm {
 
     pub(crate) fn get_root_pt(&self) -> Result<u64, AccessPageTableError> {
         let sregs = self.vm.sregs()?;
-        Ok(sregs.ttbr0_el1 & ((1 << 48) - 2))
+        Ok(sregs.ttbr0_el1 & 0x0000_ffff_ffff_f000)
     }
 
     pub(crate) fn get_snapshot_sregs(
@@ -263,5 +268,38 @@ impl HyperlightVm {
         self.pending_tlb_flush = true;
 
         self.vm.set_sregs(&sregs)
+    }
+
+    #[cfg(crashdump)]
+    pub(crate) fn crashdump_context(
+        &self,
+        mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
+    ) -> std::result::Result<
+        Option<crate::hypervisor::crashdump::CrashDumpContext>,
+        super::CrashDumpError,
+    > {
+        use crate::hypervisor::crashdump::{CrashDumpContext, VcpuCrashState};
+        use crate::mem::memory_region::MemoryRegion;
+
+        if !self.guest_core_dump {
+            return Ok(None);
+        }
+        let vcpu_regs = self.vm.regs()?;
+        let fpu = self.vm.fpu()?;
+        let thread = VcpuCrashState::from_aarch64(0, &vcpu_regs, &fpu);
+        let entry = mem_mgr.original_entrypoint;
+        if entry == 0 {
+            tracing::warn!("Guest entry point is unknown; AT_ENTRY will be 0");
+        }
+        let mmap_regions: Vec<MemoryRegion> = self.get_mapped_regions().cloned().collect();
+        let root_pt = self.get_root_pt()?;
+        let regions = mem_mgr
+            .get_guest_memory_regions(root_pt, &mmap_regions)
+            .map_err(|e| super::CrashDumpError::AccessPageTable(Box::new(e)))?;
+        Ok(Some(CrashDumpContext::new_threads(
+            regions,
+            vec![thread],
+            entry,
+        )))
     }
 }

@@ -181,6 +181,20 @@ pub(super) struct Partition {
 }
 
 impl Partition {
+    #[cfg(crashdump)]
+    pub(super) fn into_crash_backings(self) -> (image::Backing, HostSharedMemory) {
+        let Self {
+            space,
+            backing,
+            scratch,
+            _cpu_reservation,
+            ..
+        } = self;
+        drop(space);
+        drop(_cpu_reservation);
+        (backing, scratch)
+    }
+
     pub(super) fn new(
         count: usize,
         space: Arc<MemorySpace>,

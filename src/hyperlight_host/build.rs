@@ -152,7 +152,7 @@ fn main() -> Result<()> {
         kvm: { all(feature = "kvm", target_os = "linux") },
         mshv3: { all(feature = "mshv3", target_os = "linux") },
         hvf: { all(feature = "hvf", target_os = "macos") },
-        crashdump: { all(feature = "crashdump", target_arch = "x86_64") },
+        crashdump: { all(feature = "crashdump", any(target_arch = "x86_64", target_arch = "aarch64")) },
         // the gdb feature (only temporarily!) needs to use
         // writable/un-shared snapshot memories.
         unshared_snapshot_mem: { gdb },

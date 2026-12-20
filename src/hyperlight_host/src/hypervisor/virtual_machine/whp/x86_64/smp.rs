@@ -25,6 +25,8 @@ use super::{
 };
 use crate::bindings::*;
 use crate::hypervisor::epoch::{Epoch, EpochKicker, IpiPacer, IpiPrep};
+#[cfg(crashdump)]
+use crate::hypervisor::regs::WHP_SREGS_NAMES;
 use crate::hypervisor::regs::{
     Align16, CommonDebugRegs, CommonRegisters, CommonSpecialRegisters, FP_CONTROL_WORD_DEFAULT,
     MSR_TSC_AUX, MXCSR_DEFAULT, WHP_DEBUG_REGS_NAMES_LEN, WHP_REGS_NAMES, WHP_REGS_NAMES_LEN,
@@ -237,6 +239,18 @@ impl Partition {
         for pacer in &*self.ipi_pacers {
             pacer.lock().reset();
         }
+    }
+
+    #[cfg(crashdump)]
+    fn into_crash_backings(mut self) -> Option<(image::Backing, HostSharedMemory)> {
+        self.delete_partition_handle();
+        let backing = self.image.take()?;
+        let _ = self.surrogate_process.take();
+        let _ = self.initrd.take();
+        let _ = self._no_surrogate_guard.take();
+        // Move `scratch` out without running `Drop` a second time on moved fields;
+        // `delete_partition_handle` already cleared `self.handle = None`.
+        Some((backing, self.scratch.clone()))
     }
 
     fn map_gpa_span(
@@ -570,6 +584,19 @@ fn whp_write_common_regs(handle: WhpHandle, vp: u32, regs: &CommonRegisters) -> 
     whp_set_vp_registers(handle, vp, &pairs)
 }
 
+#[cfg(crashdump)]
+fn whp_read_common_sregs(handle: WhpHandle, vp: u32) -> Result<CommonSpecialRegisters> {
+    // SAFETY: `WHV_REGISTER_VALUE` is plain integer/vector union data.
+    let mut vals: [Align16<WHV_REGISTER_VALUE>; WHP_SREGS_NAMES_LEN] =
+        unsafe { std::mem::zeroed() };
+    whp_get_vp_registers(handle, vp, &WHP_SREGS_NAMES, &mut vals)?;
+    let pairs: Vec<_> = WHP_SREGS_NAMES.into_iter().zip(vals).collect();
+    pairs
+        .as_slice()
+        .try_into()
+        .map_err(|e| new_error!("convert WHP VP {vp} sregs: {e:?}"))
+}
+
 fn whp_reset_xsave(WhpHandle(partition): WhpHandle, vp: u32) -> Result<()> {
     let mut needed: u32 = 0;
     // SAFETY: Null buffer queries the required XSAVE buffer size for `vp`.
@@ -611,6 +638,48 @@ fn whp_reset_xsave(WhpHandle(partition): WhpHandle, vp: u32) -> Result<()> {
             .ok()
             .map_err(|e| new_error!("write WHP VP {vp} XSAVE: {e}"))
     }
+}
+
+#[cfg(crashdump)]
+fn whp_read_xsave_for_crashdump(WhpHandle(partition): WhpHandle, vp: u32) -> Result<Vec<u8>> {
+    let mut needed: u32 = 0;
+    // SAFETY: Null buffer queries the required XSAVE buffer size for `vp`.
+    let query = unsafe {
+        WHvGetVirtualProcessorXsaveState(partition, vp, std::ptr::null_mut(), 0, &mut needed).ok()
+    };
+    if let Err(e) = query
+        && e.code() != WHV_E_INSUFFICIENT_BUFFER
+    {
+        return Err(new_error!(
+            "query WHP VP {vp} XSAVE size for crashdump: {e}"
+        ));
+    }
+    if needed < XSAVE_MIN_SIZE as u32 {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let mut written: u32 = 0;
+    // SAFETY: `buf` has `needed` writable bytes.
+    unsafe {
+        WHvGetVirtualProcessorXsaveState(
+            partition,
+            vp,
+            buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut written,
+        )
+        .ok()
+        .map_err(|e| new_error!("read WHP VP {vp} XSAVE for crashdump: {e}"))?;
+    }
+    buf.truncate(written as usize);
+    if let Some(hdr) = buf.get(512..520) {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(hdr);
+        if u64::from_le_bytes(raw) & !0x3 == 0 {
+            buf[520..528].fill(0);
+        }
+    }
+    Ok(buf)
 }
 
 fn boot_long_mode(

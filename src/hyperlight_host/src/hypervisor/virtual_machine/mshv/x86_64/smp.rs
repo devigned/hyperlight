@@ -210,6 +210,19 @@ impl Partition {
         }
     }
 
+    #[cfg(crashdump)]
+    fn into_crash_backings(mut self) -> Option<(image::Backing, HostSharedMemory)> {
+        let backing = self.image.take()?;
+        let Self {
+            vm,
+            initrd,
+            scratch,
+            ..
+        } = self;
+        drop((vm, initrd));
+        Some((backing, scratch))
+    }
+
     fn send_ipi(
         vm: &VmFd,
         epoch: &Arc<Epoch>,

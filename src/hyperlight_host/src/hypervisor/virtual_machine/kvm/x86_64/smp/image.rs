@@ -173,6 +173,11 @@ impl Initrd {
     pub(super) fn gpa_and_len(&self) -> (u64, usize) {
         (self.gpa, self.memory.mem_size())
     }
+
+    #[cfg(crashdump)]
+    pub(super) fn byte_len(&self) -> usize {
+        self.memory.mem_size()
+    }
 }
 
 impl Image {
@@ -543,7 +548,7 @@ impl Image {
 
     /// Resolve a guest physical address range `[gpa, gpa + len)` within a single
     /// memslot to `(host_range, stage2_writable)`.
-    #[allow(dead_code)]
+    #[cfg_attr(not(crashdump), allow(dead_code))]
     pub(super) fn resolve_host_range(
         &self,
         backing: &Backing,
@@ -752,5 +757,17 @@ impl Partition {
         debug_assert_eq!(std::sync::Arc::strong_count(&vm), 1);
         drop(vm);
         image
+    }
+
+    #[cfg(crashdump)]
+    pub(super) fn into_crash_backings(
+        self,
+    ) -> Option<(Backing, crate::mem::shared_mem::HostSharedMemory)> {
+        let Self {
+            vm, image, scratch, ..
+        } = self;
+        debug_assert_eq!(std::sync::Arc::strong_count(&vm), 1);
+        drop(vm);
+        image.map(|b| (b, scratch))
     }
 }
