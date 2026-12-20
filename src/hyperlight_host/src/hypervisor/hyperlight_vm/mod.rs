@@ -409,6 +409,7 @@ pub(crate) struct HyperlightVm {
     pub(super) next_action: NextAction, // `Initialise` before the guest has run, `Call` afterwards
     pub(super) rsp_gva: u64,
     pub(super) interrupt_handle: Arc<dyn InterruptHandleImpl>,
+    pub(crate) user_scratch_slot: Arc<super::SingleScratchSlot>,
 
     pub(super) next_slot: u32, // Monotonically increasing slot number
     pub(super) freed_slots: Vec<u32>, // Reusable slots from unmapped regions
@@ -654,9 +655,11 @@ impl HyperlightVm {
         self.interrupt_handle.clone()
     }
 
-    /// Drops `old` and moves its interrupt handle to this VM, so handles
-    /// obtained from `old` control this VM.
+    /// Drops `old` and moves its interrupt and user-scratch handles to this VM,
+    /// so handles obtained from `old` control this VM.
     pub(crate) fn adopt_interrupt_handle(&mut self, mut old: HyperlightVm) {
+        old.user_scratch_slot.revoke(true);
+        std::mem::swap(&mut self.user_scratch_slot, &mut old.user_scratch_slot);
         // Redirect kills before `old` tears down its partition.
         #[cfg(target_os = "windows")]
         old.interrupt_handle
@@ -718,10 +721,13 @@ impl HyperlightVm {
                 // If kill() is called and ran to completion BEFORE this line executes:
                 //    - Will still do a VM entry, but signals will be sent until VM exits
                 ctx.entered = true;
-                let result = self.vm.run_vcpu(
-                    #[cfg(feature = "trace_guest")]
-                    tc,
-                );
+                let result = {
+                    let _guest_run = self.user_scratch_slot.enter_guest_run();
+                    self.vm.run_vcpu(
+                        #[cfg(feature = "trace_guest")]
+                        tc,
+                    )
+                };
 
                 // End current host trace by closing the current span that captures traces
                 // happening when a guest exits and re-enters.
@@ -962,6 +968,7 @@ impl HyperlightVm {
 
 impl Drop for HyperlightVm {
     fn drop(&mut self) {
+        self.user_scratch_slot.mark_dropped();
         self.interrupt_handle.set_dropped();
     }
 }

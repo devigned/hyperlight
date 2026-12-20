@@ -19,6 +19,8 @@ pub mod initialized_multi_use {
     #[allow(deprecated)]
     pub use super::initialized::MultiUseSandbox;
     pub use super::initialized::{PtRootFinder, Sandbox, SandboxStatus};
+    pub use crate::hypervisor::UserScratchHandle;
+    pub use crate::hypervisor::epoch::SmpWakeHandle;
 }
 pub(crate) mod outb;
 /// Functionality for creating uninitialized sandboxes, manipulating them,
@@ -57,6 +59,11 @@ pub use uninitialized::GuestBinary;
 /// Re-export for `UninitializedSandbox` type
 #[allow(deprecated)]
 pub use uninitialized::UninitializedSandbox;
+
+/// Thread-safe handle for bounded host access to a sandbox's user scratch region.
+pub use crate::hypervisor::UserScratchHandle;
+/// Thread-safe handle for signaling paravirtualized interrupts to an active SMP epoch.
+pub use crate::hypervisor::epoch::SmpWakeHandle;
 
 #[cfg(test)]
 #[allow(deprecated)]

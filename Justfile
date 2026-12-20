@@ -284,6 +284,7 @@ test-unit target=default-target features="" runner="test":
 # runs loom concurrency tests
 test-loom:
     {{ set-env-command }}RUSTFLAGS='--cfg loom'; {{ cargo-cmd }} test --quiet -p hyperlight-common --lib {{ target-triple-flag }} virtq::concurrency::
+    {{ set-env-command }}RUSTFLAGS='--cfg loom'; {{ cargo-cmd }} test --quiet -p hyperlight-host --lib {{ target-triple-flag }} loom_tests
 
 # runs tests that requires being run separately, for example due to global state
 test-isolated target=default-target features="" :

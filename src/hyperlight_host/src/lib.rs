@@ -122,9 +122,13 @@ pub use sandbox::QueueConfig;
 pub use sandbox::Sandbox;
 /// The lifecycle state of a [`Sandbox`].
 pub use sandbox::SandboxStatus;
+/// Thread-safe handle for signaling paravirtualized interrupts to an active SMP epoch.
+pub use sandbox::SmpWakeHandle;
 /// The re-export for the deprecated `UninitializedSandbox` type.
 #[allow(deprecated)]
 pub use sandbox::UninitializedSandbox;
+/// Thread-safe handle for bounded host access to a sandbox's user scratch region.
+pub use sandbox::UserScratchHandle;
 /// The re-export for the `SandboxBuilder` type
 pub use sandbox::builder::SandboxBuilder;
 /// A collection of host functions that can be supplied to a sandbox

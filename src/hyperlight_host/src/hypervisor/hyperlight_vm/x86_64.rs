@@ -102,6 +102,7 @@ impl HyperlightVm {
             next_action,
             rsp_gva,
             interrupt_handle,
+            user_scratch_slot: crate::hypervisor::SingleScratchSlot::new(),
             page_size,
 
             next_slot: scratch_slot + 1,

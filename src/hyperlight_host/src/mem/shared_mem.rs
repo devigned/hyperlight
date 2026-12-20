@@ -1706,7 +1706,6 @@ impl HostSharedMemory {
     }
 
     /// Return a clone whose checked accesses are restricted to `bytes`.
-    #[allow(dead_code)]
     pub(crate) fn bounded(&self, bytes: Range<usize>) -> Result<Self> {
         if bytes.start > bytes.end || bytes.end > self.mem_size() {
             return Err(SharedMemoryError::InvalidScratchWindow);

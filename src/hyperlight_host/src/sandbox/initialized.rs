@@ -243,9 +243,17 @@ impl Sandbox {
         }
     }
 
+    fn publish_user_scratch(&self) -> Result<()> {
+        let (base_gpa, limit) = self.user_scratch_gpa_bounds();
+        let bounded = self.mem_mgr.scratch_mem.bounded(0..limit)?;
+        self.vm.user_scratch_slot.publish(bounded, base_gpa, limit);
+        Ok(())
+    }
+
     fn poison(&mut self) {
         if self.status.is_ready() {
             self.status = SandboxStatus::Poisoned;
+            self.vm.user_scratch_slot.revoke(false);
             self.mem_mgr.mux.fail();
         }
     }
@@ -283,6 +291,8 @@ impl Sandbox {
         if let Some(log_level) = max_guest_log_level {
             sandbox.log_level(log_level)?;
         }
+
+        let _ = sandbox.publish_user_scratch();
 
         Ok(sandbox)
     }
@@ -623,6 +633,7 @@ impl Sandbox {
     /// Capture a snapshot whose scratch has `scratch_size` bytes. The sandbox
     /// continues from it.
     fn capture_snapshot(&mut self, scratch_size: usize) -> Result<Arc<Snapshot>> {
+        self.vm.user_scratch_slot.revoke(false);
         self.mem_mgr.clear_abort_buffers();
 
         let mapped_regions_iter = self.vm.get_mapped_regions();
@@ -702,6 +713,7 @@ impl Sandbox {
             self.snapshot = None;
             return Err(HyperlightVmError::Restore(error.into()).into());
         }
+        self.publish_user_scratch()?;
 
         self.snapshot = Some(snapshot.clone());
         Ok(snapshot)
@@ -895,6 +907,7 @@ impl Sandbox {
             self.vm.discard_software_breakpoints();
         }
         self.snapshot = None;
+        self.vm.user_scratch_slot.revoke(true);
 
         if let Err(error) = self.remove_dynamic_mappings() {
             self.poison();
@@ -931,6 +944,7 @@ impl Sandbox {
         if let Some(log_level) = self.config.get_max_guest_log_level() {
             self.mem_mgr.request_guest_log_level_update(log_level)?;
         }
+        self.publish_user_scratch()?;
 
         // The restored snapshot is now our most current snapshot
         self.snapshot = Some(snapshot.clone());
@@ -996,6 +1010,8 @@ impl Sandbox {
 
         let old = std::mem::replace(self, recreated);
         self.vm.adopt_interrupt_handle(old.vm);
+        self.publish_user_scratch()?;
+        self.vm.user_scratch_slot.bump_generation();
         Ok(())
     }
 
@@ -1492,6 +1508,50 @@ impl Sandbox {
     /// ```
     pub fn interrupt_handle(&self) -> Arc<dyn InterruptHandle> {
         self.vm.interrupt_handle()
+    }
+
+    /// Returns a thread-safe handle for signaling paravirtualized interrupt vectors
+    /// to an active multi-vCPU guest execution epoch.
+    pub fn smp_wake_handle(&self) -> crate::hypervisor::epoch::SmpWakeHandle {
+        crate::hypervisor::epoch::SmpWakeHandle::inactive()
+    }
+
+    /// Returns `(scratch_base_gpa, arena_scratch_offset)` for this sandbox's user
+    /// scratch region, strictly below `TransportArena` and host-reserved metadata.
+    pub fn user_scratch_gpa_bounds(&self) -> (u64, usize) {
+        let size = self.mem_mgr.scratch_mem.mem_size();
+        (
+            hyperlight_common::layout::scratch_base_gpa(size),
+            self.mem_mgr.layout.arena_scratch_offset(),
+        )
+    }
+
+    /// Returns a thread-safe handle for bounded access to this sandbox's
+    /// `[0 .. arena_scratch_offset)` user scratch region.
+    pub fn user_scratch_handle(&self) -> crate::hypervisor::UserScratchHandle {
+        crate::hypervisor::UserScratchHandle::from_single(self.vm.user_scratch_slot.clone())
+    }
+
+    /// Run `f` against this stopped ready sandbox's `[0 .. arena_scratch_offset)`
+    /// user scratch region.
+    pub fn with_stopped_user_scratch<R>(
+        &mut self,
+        offset: usize,
+        len: usize,
+        f: impl FnOnce(&HostSharedMemory, usize) -> Result<R>,
+    ) -> Result<R> {
+        self.check_ready()?;
+        let end = offset.checked_add(len).ok_or_else(|| {
+            crate::new_error!("user scratch range {offset:#x}+{len:#x} overflows")
+        })?;
+        let limit = self.mem_mgr.layout.arena_scratch_offset();
+        if end > limit {
+            return Err(crate::new_error!(
+                "user scratch access {offset:#x}+{len:#x} exceeds user scratch limit {limit:#x}"
+            ));
+        }
+        let bounded = self.mem_mgr.scratch_mem.bounded(0..limit)?;
+        f(&bounded, offset)
     }
 
     /// Generate a crash dump of the current state of the VM underlying this sandbox.
