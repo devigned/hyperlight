@@ -56,6 +56,16 @@ use crate::error::HyperlightError::{MemoryRequestTooBig, MemoryRequestTooSmall};
 use crate::sandbox::SandboxConfiguration;
 use crate::{Result, new_error};
 
+#[cfg(any(smp_backend, test))]
+pub(crate) const KVM_SMP_INITRD_GPA: u64 = 0xfef0_0000;
+#[cfg(any(smp_backend, test))]
+pub(crate) const KVM_SMP_HIGH_INITRD_GPA: u64 = 1 << 32;
+/// Maximum byte extent of the high SMP initrd aperture (`256 MiB`).
+#[cfg(any(smp_backend, test))]
+pub(crate) const KVM_SMP_HIGH_INITRD_LIMIT: u64 = 0x1000_0000;
+#[cfg(any(smp_backend, test))]
+pub(crate) const KVM_IDENTITY_MAP_GPA: u64 = 0xfffb_c000;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) struct SandboxMemoryLayout {
     /// The size of the guest code section.
@@ -136,8 +146,9 @@ impl SandboxMemoryLayout {
             .ok_or(MemoryRequestTooSmall(scratch_size, usize::MAX))?;
         let h2g_dims = QueueDims::new(h2g_queue_size, h2g_pool_pages)
             .ok_or(MemoryRequestTooSmall(scratch_size, usize::MAX))?;
-        let transport_arena = Self::transport_arena_for(g2h_dims, h2g_dims)
-            .ok_or(MemoryRequestTooSmall(scratch_size, usize::MAX))?;
+        let transport_arena =
+            Self::transport_arena_for(cfg.get_num_vcpus() as usize, g2h_dims, h2g_dims)
+                .ok_or(MemoryRequestTooSmall(scratch_size, usize::MAX))?;
         let min_scratch_size = Self::min_scratch_for(&transport_arena);
         if scratch_size < min_scratch_size {
             return Err(MemoryRequestTooSmall(
@@ -183,10 +194,10 @@ impl SandboxMemoryLayout {
 
     /// The transport arena sits below the reserved top pages, at an
     /// address that does not depend on the scratch size.
-    fn transport_arena_for(g2h: QueueDims, h2g: QueueDims) -> Option<TransportArena> {
-        let len = TransportArena::new(0, g2h, h2g)?.size() as u64;
+    fn transport_arena_for(vcpus: usize, g2h: QueueDims, h2g: QueueDims) -> Option<TransportArena> {
+        let len = TransportArena::new_smp(0, vcpus, g2h, h2g)?.size() as u64;
         let base = hyperlight_common::layout::scratch_transport_end_gpa().checked_sub(len)?;
-        TransportArena::new(base, g2h, h2g)
+        TransportArena::new_smp(base, vcpus, g2h, h2g)
     }
 
     /// This layout with another scratch size. Room for the page tables is
@@ -235,6 +246,46 @@ impl SandboxMemoryLayout {
 
     pub(crate) fn get_scratch_size(&self) -> usize {
         self.scratch_size
+    }
+
+    /// Validate the physical slot and the guest's identity mapping.
+    #[cfg(any(all(smp_backend, target_arch = "x86_64"), test))]
+    pub(crate) fn smp_initrd_slot_size(&self, gpa: u64, bytes: usize) -> Result<usize> {
+        self.smp_initrd_slot_size_aligned(gpa, bytes, PAGE_SIZE)
+    }
+
+    /// Validate the physical initrd slot rounded up to `align` bytes.
+    #[cfg(any(smp_backend, test))]
+    pub(crate) fn smp_initrd_slot_size_aligned(
+        &self,
+        gpa: u64,
+        bytes: usize,
+        align: usize,
+    ) -> Result<usize> {
+        let limit = match gpa {
+            KVM_SMP_INITRD_GPA => KVM_IDENTITY_MAP_GPA - gpa,
+            KVM_SMP_HIGH_INITRD_GPA => KVM_SMP_HIGH_INITRD_LIMIT,
+            _ => return Err(new_error!("unsupported SMP initrd GPA {gpa:#x}")),
+        };
+        if bytes == 0 {
+            return Err(new_error!("SMP initrd must not be empty"));
+        }
+        let len = bytes
+            .checked_next_multiple_of(align)
+            .filter(|&len| len as u64 <= limit)
+            .ok_or_else(|| new_error!("SMP initrd exceeds {limit:#x} bytes at {gpa:#x}"))?;
+        let end = gpa + len as u64;
+        let code_len = self.get_memory_size()? as u64;
+        for base in [self.get_guest_code_gpa(), self.get_guest_code_gva()] {
+            let base = base as u64;
+            if base < end && base.checked_add(code_len).is_none_or(|e| e > gpa) {
+                return Err(new_error!("SMP initrd overlaps the ELF image"));
+            }
+        }
+        if end > hyperlight_common::layout::scratch_base_gpa(self.scratch_size) {
+            return Err(new_error!("SMP initrd overlaps scratch"));
+        }
+        Ok(len)
     }
 
     pub(crate) fn get_g2h_queue_size(&self) -> usize {
@@ -416,6 +467,50 @@ impl SandboxMemoryLayout {
 mod tests {
     use super::*;
 
+    #[test]
+    fn smp_initrd_slot_checks_padded_range_and_image_alias() {
+        let base = KVM_SMP_INITRD_GPA;
+        let limit = (KVM_IDENTITY_MAP_GPA - base) as usize;
+        let mut layout = SandboxMemoryLayout::new(SandboxConfiguration::default(), 4096).unwrap();
+        assert_eq!(layout.smp_initrd_slot_size(base, 4097).unwrap(), 8192);
+        assert_eq!(layout.smp_initrd_slot_size(base, limit).unwrap(), limit);
+        for (addr, len) in [
+            (base, 0),
+            (base, limit + 1),
+            (base, usize::MAX),
+            (base + 1, 1),
+            (u64::MAX, 4096),
+            (0xfee0_0000, 4096),
+        ] {
+            assert!(layout.smp_initrd_slot_size(addr, len).is_err());
+        }
+        layout.set_code_gva(base + 4096).unwrap();
+        assert!(layout.smp_initrd_slot_size(base, 4096).is_ok());
+        assert!(layout.smp_initrd_slot_size(base, 4097).is_err());
+        let high = KVM_SMP_HIGH_INITRD_GPA;
+        let cap = KVM_SMP_HIGH_INITRD_LIMIT as usize;
+        assert_eq!(
+            layout.smp_initrd_slot_size(high, 42_508_800).unwrap(),
+            42_512_384
+        );
+        let padded = layout.smp_initrd_slot_size(high, 71_412_736).unwrap();
+        assert_eq!(high + padded as u64, 0x1_0441_b000);
+        assert_eq!(layout.smp_initrd_slot_size(high, cap).unwrap(), cap);
+        assert_eq!(high + cap as u64, 0x1_1000_0000);
+        for (addr, len) in [
+            (high, cap + 1),
+            (high, usize::MAX),
+            (high, 0),
+            (high + 4096, 1),
+        ] {
+            assert!(layout.smp_initrd_slot_size(addr, len).is_err());
+        }
+        layout.set_code_gva(high + cap as u64).unwrap();
+        assert!(layout.smp_initrd_slot_size(high, cap).is_ok());
+        layout.set_code_gva(high + cap as u64 - 4096).unwrap();
+        assert!(layout.smp_initrd_slot_size(high, cap).is_err());
+    }
+
     /// Only guest code occupies the initial snapshot data region.
     #[test]
     fn initial_memory_contains_only_code() {
@@ -527,6 +622,29 @@ mod tests {
 
             let layout = SandboxMemoryLayout::new(cfg, 4096);
             assert!(matches!(layout, Err(MemoryRequestTooSmall(_, usize::MAX))));
+        }
+    }
+
+    #[test]
+    fn smp_scratch_accounts_for_each_g2h_pool() {
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_g2h_pool_pages(36);
+        cfg.set_scratch_size(4 << 20);
+        let one = SandboxMemoryLayout::new(cfg, PAGE_SIZE).unwrap();
+        for n in 2..=8 {
+            cfg.set_num_vcpus(n).unwrap();
+            let layout = SandboxMemoryLayout::new(cfg, PAGE_SIZE).unwrap();
+            assert!(layout.min_scratch() >= one.min_scratch() + (n as usize - 1) * 36 * PAGE_SIZE);
+            assert_eq!(
+                layout.transport_arena.end_addr(),
+                one.transport_arena.end_addr()
+            );
+            let mut short = cfg;
+            short.set_scratch_size(layout.min_scratch() - PAGE_SIZE);
+            assert!(matches!(
+                SandboxMemoryLayout::new(short, PAGE_SIZE),
+                Err(MemoryRequestTooSmall(..))
+            ));
         }
     }
 

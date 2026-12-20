@@ -61,6 +61,9 @@ const _: () = {
     abi_assert!(VmAction::PvTimerConfig as u16 == 107);
     abi_assert!(VmAction::Halt as u16 == 108);
     abi_assert!(VmAction::Wait as u16 == 109);
+    abi_assert!(VmAction::StartVcpu as u16 == 110);
+    abi_assert!(VmAction::SendIpi as u16 == 111);
+    abi_assert!(VmAction::ParkVcpu as u16 == 112);
 };
 
 const _: () = {

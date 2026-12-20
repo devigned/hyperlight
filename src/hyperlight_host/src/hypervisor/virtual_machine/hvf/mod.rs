@@ -82,7 +82,8 @@ use crate::mem::shared_mem::{ReadonlySharedMemory, SharedMemoryError};
     dead_code,
     non_snake_case,
     non_upper_case_globals,
-    non_camel_case_types
+    non_camel_case_types,
+    clippy::all
 )] // bindgen
 pub(crate) mod bindings {
     include!(concat!(env!("OUT_DIR"), "/hvf_bindings.rs"));
@@ -492,6 +493,12 @@ impl HvfCpu {
         self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_CPACR_EL1, regs.cpacr_el1)?;
         self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_VBAR_EL1, regs.vbar_el1)?;
         self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_SP_EL1, regs.sp_el1)?;
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_SP_EL0, regs.sp_el0)?;
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDR_EL0, regs.tpidr_el0)?;
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDR_EL1, regs.tpidr_el1)?;
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDRRO_EL0, regs.tpidrro_el0)?;
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_ELR_EL1, regs.elr_el1)?;
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_SPSR_EL1, regs.spsr_el1)?;
         Ok(())
     }
 
@@ -505,6 +512,12 @@ impl HvfCpu {
             cpacr_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_CPACR_EL1)?,
             vbar_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_VBAR_EL1)?,
             sp_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SP_EL1)?,
+            sp_el0: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SP_EL0)?,
+            tpidr_el0: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDR_EL0)?,
+            tpidr_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDR_EL1)?,
+            tpidrro_el0: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDRRO_EL0)?,
+            elr_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_ELR_EL1)?,
+            spsr_el1: self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SPSR_EL1)?,
         })
     }
 
@@ -1241,6 +1254,7 @@ impl VirtualMachine for HvfVm {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use std::time::Instant;
 

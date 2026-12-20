@@ -15,15 +15,18 @@ use mshv_bindings::{
     hv_partition_property_code_HV_PARTITION_PROPERTY_GICD_BASE_ADDRESS,
     hv_partition_property_code_HV_PARTITION_PROPERTY_GITS_TRANSLATER_BASE_ADDRESS,
     hv_register_assoc, hv_register_name_HV_ARM64_REGISTER_CPACR_EL1,
-    hv_register_name_HV_ARM64_REGISTER_FP, hv_register_name_HV_ARM64_REGISTER_FPCR,
-    hv_register_name_HV_ARM64_REGISTER_FPSR, hv_register_name_HV_ARM64_REGISTER_GICR_BASE_GPA,
-    hv_register_name_HV_ARM64_REGISTER_LR, hv_register_name_HV_ARM64_REGISTER_MAIR_EL1,
-    hv_register_name_HV_ARM64_REGISTER_PC, hv_register_name_HV_ARM64_REGISTER_PSTATE,
-    hv_register_name_HV_ARM64_REGISTER_Q0, hv_register_name_HV_ARM64_REGISTER_SCTLR_EL1,
-    hv_register_name_HV_ARM64_REGISTER_SP_EL0, hv_register_name_HV_ARM64_REGISTER_SP_EL1,
-    hv_register_name_HV_ARM64_REGISTER_TCR_EL1, hv_register_name_HV_ARM64_REGISTER_TTBR0_EL1,
-    hv_register_name_HV_ARM64_REGISTER_VBAR_EL1, hv_register_name_HV_ARM64_REGISTER_X0,
-    hv_register_value, hv_u128, mshv_create_partition_v2, mshv_user_mem_region,
+    hv_register_name_HV_ARM64_REGISTER_ELR_EL1, hv_register_name_HV_ARM64_REGISTER_FP,
+    hv_register_name_HV_ARM64_REGISTER_FPCR, hv_register_name_HV_ARM64_REGISTER_FPSR,
+    hv_register_name_HV_ARM64_REGISTER_GICR_BASE_GPA, hv_register_name_HV_ARM64_REGISTER_LR,
+    hv_register_name_HV_ARM64_REGISTER_MAIR_EL1, hv_register_name_HV_ARM64_REGISTER_PC,
+    hv_register_name_HV_ARM64_REGISTER_PSTATE, hv_register_name_HV_ARM64_REGISTER_Q0,
+    hv_register_name_HV_ARM64_REGISTER_SCTLR_EL1, hv_register_name_HV_ARM64_REGISTER_SP_EL0,
+    hv_register_name_HV_ARM64_REGISTER_SP_EL1, hv_register_name_HV_ARM64_REGISTER_SPSR_EL1,
+    hv_register_name_HV_ARM64_REGISTER_TCR_EL1, hv_register_name_HV_ARM64_REGISTER_TPIDR_EL0,
+    hv_register_name_HV_ARM64_REGISTER_TPIDR_EL1, hv_register_name_HV_ARM64_REGISTER_TPIDRRO_EL0,
+    hv_register_name_HV_ARM64_REGISTER_TTBR0_EL1, hv_register_name_HV_ARM64_REGISTER_VBAR_EL1,
+    hv_register_name_HV_ARM64_REGISTER_X0, hv_register_value, hv_u128, mshv_create_partition_v2,
+    mshv_user_mem_region,
 };
 use mshv_ioctls::{Mshv, VcpuFd, VmFd};
 use tracing::{Span, instrument};
@@ -261,7 +264,7 @@ impl VirtualMachine for MshvVm {
     }
 
     fn regs(&self) -> std::result::Result<CommonRegisters, RegisterError> {
-        let mut regs: [hv_register_assoc; 34] = std::array::from_fn(|index| hv_register_assoc {
+        let mut regs: [hv_register_assoc; 35] = std::array::from_fn(|index| hv_register_assoc {
             name: if index < 29 {
                 hv_register_name_HV_ARM64_REGISTER_X0 + index as u32
             } else {
@@ -269,6 +272,7 @@ impl VirtualMachine for MshvVm {
                     hv_register_name_HV_ARM64_REGISTER_FP,
                     hv_register_name_HV_ARM64_REGISTER_LR,
                     hv_register_name_HV_ARM64_REGISTER_SP_EL0,
+                    hv_register_name_HV_ARM64_REGISTER_SP_EL1,
                     hv_register_name_HV_ARM64_REGISTER_PC,
                     hv_register_name_HV_ARM64_REGISTER_PSTATE,
                 ][index - 29]
@@ -281,11 +285,17 @@ impl VirtualMachine for MshvVm {
 
         // SAFETY: Each requested register contains a 64-bit value.
         Ok(unsafe {
+            let pstate = regs[34].value.reg64;
+            let sp = if pstate & 0x1 == 0x1 {
+                regs[32].value.reg64
+            } else {
+                regs[31].value.reg64
+            };
             CommonRegisters {
                 x: std::array::from_fn(|index| regs[index].value.reg64),
-                sp: regs[31].value.reg64,
-                pc: regs[32].value.reg64,
-                pstate: regs[33].value.reg64,
+                sp,
+                pc: regs[33].value.reg64,
+                pstate,
             }
         })
     }
@@ -301,6 +311,11 @@ impl VirtualMachine for MshvVm {
                 ..Default::default()
             };
         }
+        let sp_reg = if regs.pstate & 0x1 == 0x1 {
+            hv_register_name_HV_ARM64_REGISTER_SP_EL1
+        } else {
+            hv_register_name_HV_ARM64_REGISTER_SP_EL0
+        };
         mshv_regs[29..].copy_from_slice(&[
             hv_register_assoc {
                 name: hv_register_name_HV_ARM64_REGISTER_FP,
@@ -313,7 +328,7 @@ impl VirtualMachine for MshvVm {
                 ..Default::default()
             },
             hv_register_assoc {
-                name: hv_register_name_HV_ARM64_REGISTER_SP_EL0,
+                name: sp_reg,
                 value: hv_register_value { reg64: regs.sp },
                 ..Default::default()
             },
@@ -405,6 +420,12 @@ impl VirtualMachine for MshvVm {
             hv_register_name_HV_ARM64_REGISTER_CPACR_EL1,
             hv_register_name_HV_ARM64_REGISTER_VBAR_EL1,
             hv_register_name_HV_ARM64_REGISTER_SP_EL1,
+            hv_register_name_HV_ARM64_REGISTER_SP_EL0,
+            hv_register_name_HV_ARM64_REGISTER_TPIDR_EL0,
+            hv_register_name_HV_ARM64_REGISTER_TPIDR_EL1,
+            hv_register_name_HV_ARM64_REGISTER_TPIDRRO_EL0,
+            hv_register_name_HV_ARM64_REGISTER_ELR_EL1,
+            hv_register_name_HV_ARM64_REGISTER_SPSR_EL1,
         ]
         .map(|name| hv_register_assoc {
             name,
@@ -424,6 +445,12 @@ impl VirtualMachine for MshvVm {
                 cpacr_el1: regs[4].value.reg64,
                 vbar_el1: regs[5].value.reg64,
                 sp_el1: regs[6].value.reg64,
+                sp_el0: regs[7].value.reg64,
+                tpidr_el0: regs[8].value.reg64,
+                tpidr_el1: regs[9].value.reg64,
+                tpidrro_el0: regs[10].value.reg64,
+                elr_el1: regs[11].value.reg64,
+                spsr_el1: regs[12].value.reg64,
             }
         })
     }
@@ -449,6 +476,21 @@ impl VirtualMachine for MshvVm {
             ),
             (hv_register_name_HV_ARM64_REGISTER_VBAR_EL1, sregs.vbar_el1),
             (hv_register_name_HV_ARM64_REGISTER_SP_EL1, sregs.sp_el1),
+            (hv_register_name_HV_ARM64_REGISTER_SP_EL0, sregs.sp_el0),
+            (
+                hv_register_name_HV_ARM64_REGISTER_TPIDR_EL0,
+                sregs.tpidr_el0,
+            ),
+            (
+                hv_register_name_HV_ARM64_REGISTER_TPIDR_EL1,
+                sregs.tpidr_el1,
+            ),
+            (
+                hv_register_name_HV_ARM64_REGISTER_TPIDRRO_EL0,
+                sregs.tpidrro_el0,
+            ),
+            (hv_register_name_HV_ARM64_REGISTER_ELR_EL1, sregs.elr_el1),
+            (hv_register_name_HV_ARM64_REGISTER_SPSR_EL1, sregs.spsr_el1),
         ]
         .map(|(name, value)| hv_register_assoc {
             name,

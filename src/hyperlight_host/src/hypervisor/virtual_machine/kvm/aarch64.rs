@@ -260,25 +260,35 @@ impl VirtualMachine for KvmVm {
     }
 
     fn regs(&self) -> std::result::Result<CommonRegisters, RegisterError> {
-        use crate::hypervisor::regs::kvm_reg::{PC, PSTATE, SP, X};
+        use crate::hypervisor::regs::kvm_reg::{PC, PSTATE, SP, SP_EL1, X};
         let mut x: [u64; 31] = [0; 31];
         for (i, xi) in X.iter().enumerate() {
             x[i] = xi.get(RegisterError::GetSregs, &self.vcpu_fd)?;
         }
+        let pstate = PSTATE.get(RegisterError::GetSregs, &self.vcpu_fd)?;
+        let sp = if pstate & 0x1 == 0x1 {
+            SP_EL1.get(RegisterError::GetSregs, &self.vcpu_fd)?
+        } else {
+            SP.get(RegisterError::GetSregs, &self.vcpu_fd)?
+        };
         Ok(CommonRegisters {
             x,
-            sp: SP.get(RegisterError::GetSregs, &self.vcpu_fd)?,
+            sp,
             pc: PC.get(RegisterError::GetSregs, &self.vcpu_fd)?,
-            pstate: PSTATE.get(RegisterError::GetSregs, &self.vcpu_fd)?,
+            pstate,
         })
     }
 
     fn set_regs(&mut self, regs: &CommonRegisters) -> std::result::Result<(), RegisterError> {
-        use crate::hypervisor::regs::kvm_reg::{PC, PSTATE, SP, X};
+        use crate::hypervisor::regs::kvm_reg::{PC, PSTATE, SP, SP_EL1, X};
         for (i, xi) in X.iter().enumerate() {
             xi.set(RegisterError::SetSregs, &self.vcpu_fd, regs.x[i])?;
         }
-        SP.set(RegisterError::SetSregs, &self.vcpu_fd, regs.sp)?;
+        if regs.pstate & 0x1 == 0x1 {
+            SP_EL1.set(RegisterError::SetSregs, &self.vcpu_fd, regs.sp)?;
+        } else {
+            SP.set(RegisterError::SetSregs, &self.vcpu_fd, regs.sp)?;
+        }
         PC.set(RegisterError::SetSregs, &self.vcpu_fd, regs.pc)?;
         PSTATE.set(RegisterError::SetSregs, &self.vcpu_fd, regs.pstate)?;
 
@@ -310,7 +320,8 @@ impl VirtualMachine for KvmVm {
 
     fn sregs(&self) -> Result<CommonSpecialRegisters, RegisterError> {
         use crate::hypervisor::regs::kvm_reg::{
-            CPACR_EL1, MAIR_EL1, SCTLR_EL1, SP_EL1, TCR_EL1, TTBR0_EL1, VBAR_EL1,
+            CPACR_EL1, ELR_EL1, MAIR_EL1, SCTLR_EL1, SP, SP_EL1, SPSR_EL1, TCR_EL1, TPIDR_EL0,
+            TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1, VBAR_EL1,
         };
         Ok(CommonSpecialRegisters {
             ttbr0_el1: TTBR0_EL1.get(RegisterError::GetSregs, &self.vcpu_fd)?,
@@ -320,12 +331,19 @@ impl VirtualMachine for KvmVm {
             cpacr_el1: CPACR_EL1.get(RegisterError::GetSregs, &self.vcpu_fd)?,
             vbar_el1: VBAR_EL1.get(RegisterError::GetSregs, &self.vcpu_fd)?,
             sp_el1: SP_EL1.get(RegisterError::GetSregs, &self.vcpu_fd)?,
+            sp_el0: SP.get(RegisterError::GetSregs, &self.vcpu_fd)?,
+            tpidr_el0: TPIDR_EL0.get(RegisterError::GetSregs, &self.vcpu_fd)?,
+            tpidr_el1: TPIDR_EL1.get(RegisterError::GetSregs, &self.vcpu_fd)?,
+            tpidrro_el0: TPIDRRO_EL0.get(RegisterError::GetSregs, &self.vcpu_fd)?,
+            elr_el1: ELR_EL1.get(RegisterError::GetSregs, &self.vcpu_fd)?,
+            spsr_el1: SPSR_EL1.get(RegisterError::GetSregs, &self.vcpu_fd)?,
         })
     }
 
     fn set_sregs(&mut self, sregs: &CommonSpecialRegisters) -> Result<(), RegisterError> {
         use crate::hypervisor::regs::kvm_reg::{
-            CPACR_EL1, MAIR_EL1, SCTLR_EL1, SP_EL1, TCR_EL1, TTBR0_EL1, VBAR_EL1,
+            CPACR_EL1, ELR_EL1, MAIR_EL1, SCTLR_EL1, SP, SP_EL1, SPSR_EL1, TCR_EL1, TPIDR_EL0,
+            TPIDR_EL1, TPIDRRO_EL0, TTBR0_EL1, VBAR_EL1,
         };
         TTBR0_EL1.set(RegisterError::SetSregs, &self.vcpu_fd, sregs.ttbr0_el1)?;
         TCR_EL1.set(RegisterError::SetSregs, &self.vcpu_fd, sregs.tcr_el1)?;
@@ -334,6 +352,12 @@ impl VirtualMachine for KvmVm {
         CPACR_EL1.set(RegisterError::SetSregs, &self.vcpu_fd, sregs.cpacr_el1)?;
         VBAR_EL1.set(RegisterError::SetSregs, &self.vcpu_fd, sregs.vbar_el1)?;
         SP_EL1.set(RegisterError::SetSregs, &self.vcpu_fd, sregs.sp_el1)?;
+        SP.set(RegisterError::SetSregs, &self.vcpu_fd, sregs.sp_el0)?;
+        TPIDR_EL0.set(RegisterError::SetSregs, &self.vcpu_fd, sregs.tpidr_el0)?;
+        TPIDR_EL1.set(RegisterError::SetSregs, &self.vcpu_fd, sregs.tpidr_el1)?;
+        TPIDRRO_EL0.set(RegisterError::SetSregs, &self.vcpu_fd, sregs.tpidrro_el0)?;
+        ELR_EL1.set(RegisterError::SetSregs, &self.vcpu_fd, sregs.elr_el1)?;
+        SPSR_EL1.set(RegisterError::SetSregs, &self.vcpu_fd, sregs.spsr_el1)?;
 
         Ok(())
     }

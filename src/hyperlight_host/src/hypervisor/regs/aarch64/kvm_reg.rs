@@ -123,6 +123,9 @@ decl_sys_reg!(MAIR_EL1, 0b11, 0b000, 0b1010, 0b0010, 0b000, u64);
 decl_sys_reg!(SCTLR_EL1, 0b11, 0b000, 0b0001, 0b0000, 0b000, u64);
 decl_sys_reg!(CPACR_EL1, 0b11, 0b000, 0b0001, 0b0000, 0b010, u64);
 decl_sys_reg!(VBAR_EL1, 0b11, 0b000, 0b1100, 0b0000, 0b000, u64);
+decl_sys_reg!(TPIDR_EL1, 0b11, 0b000, 0b1101, 0b0000, 0b100, u64);
+decl_sys_reg!(TPIDR_EL0, 0b11, 0b011, 0b1101, 0b0000, 0b010, u64);
+decl_sys_reg!(TPIDRRO_EL0, 0b11, 0b011, 0b1101, 0b0000, 0b011, u64);
 
 pub const X: [KvmRegister<u64>; 31] = {
     let mut r: [MaybeUninit<KvmRegister<u64>>; 31] = [MaybeUninit::uninit(); 31];
@@ -146,6 +149,8 @@ decl_core_reg!(SP, 0x3E, u64);
 decl_core_reg!(PC, 0x40, u64);
 decl_core_reg!(PSTATE, 0x42, u64);
 decl_core_reg!(SP_EL1, 0x44, u64);
+decl_core_reg!(ELR_EL1, 0x46, u64);
+decl_core_reg!(SPSR_EL1, 0x48, u64);
 // ignore the other SPSRs that are just for AA32-compat
 pub const V: [KvmRegister<u128>; 32] = {
     let mut r: [MaybeUninit<KvmRegister<u128>>; 32] = [MaybeUninit::uninit(); 32];

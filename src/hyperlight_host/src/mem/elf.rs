@@ -90,6 +90,7 @@ pub(crate) struct ElfInfo {
     guest_bin_version: Option<String>,
     #[cfg(all(gdb, target_arch = "aarch64"))]
     debug_vectors: Option<u64>,
+    guest_features: Option<hyperlight_common::version_note::GuestFeatures>,
 }
 
 #[cfg(feature = "mem_profile")]
@@ -155,6 +156,98 @@ impl framehop::ModuleSectionInfo<Vec<u8>> for &UnwindInfo {
 }
 
 impl ElfInfo {
+    #[cfg(all(smp_backend, target_arch = "x86_64"))]
+    pub(crate) fn smp_cpl0_syscall_entry(&self, base: u64) -> Result<u64> {
+        use goblin::elf::section_header::{
+            SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHN_LORESERVE, SHT_PROGBITS,
+        };
+        use goblin::elf::sym::{STB_GLOBAL, STT_FUNC};
+        use goblin::elf64::program_header::{PF_R, PF_W};
+
+        let invalid = || new_error!("invalid SMP CPL0 syscall entry");
+        let elf = Elf::parse(&self.payload)?;
+        if elf.syms.len() > 65536 {
+            return Err(invalid());
+        }
+        let mut matches = elf
+            .syms
+            .iter()
+            .filter(|s| elf.strtab.get_at(s.st_name) == Some("_hyperlight_cpl0_syscall_v1"));
+        let s = matches.next().ok_or_else(invalid)?;
+        let sh = elf.section_headers.get(s.st_shndx).ok_or_else(invalid)?;
+        let start = s.st_value;
+        let end = start.checked_add(s.st_size).ok_or_else(invalid)?;
+        if matches.next().is_some()
+            || s.st_type() != STT_FUNC
+            || s.st_bind() != STB_GLOBAL
+            || s.st_size == 0
+            || s.st_shndx == 0
+            || s.st_shndx >= SHN_LORESERVE as usize
+            || sh.sh_type != SHT_PROGBITS
+            || sh.sh_flags & u64::from(SHF_ALLOC | SHF_EXECINSTR | SHF_WRITE)
+                != u64::from(SHF_ALLOC | SHF_EXECINSTR)
+            || start < sh.sh_addr
+            || end > sh.sh_addr.checked_add(sh.sh_size).ok_or_else(invalid)?
+            || !self.phdrs.iter().any(|p| {
+                p.p_type == PT_LOAD
+                    && p.p_flags & (PF_R | PF_W | PF_X) == PF_R | PF_X
+                    && start >= p.p_vaddr
+                    && p.p_vaddr.checked_add(p.p_filesz).is_some_and(|v| end <= v)
+                    && p.p_offset.checked_add(start - p.p_vaddr)
+                        == sh.sh_offset.checked_add(start - sh.sh_addr)
+            })
+        {
+            return Err(invalid());
+        }
+        start
+            .checked_sub(self.base_va)
+            .and_then(|off| base.checked_add(off))
+            .filter(|&va| va != 0 && va < 1 << 47)
+            .ok_or_else(invalid)
+    }
+
+    /// Page ranges relative to the loaded image. SMP memslots cannot give
+    /// two segments different permissions on the same physical page.
+    #[cfg(any(test, smp_backend))]
+    pub(crate) fn smp_segments(
+        &self,
+    ) -> Result<
+        Vec<(
+            std::ops::Range<usize>,
+            hyperlight_common::vmem::BasicMapping,
+        )>,
+    > {
+        use goblin::elf64::program_header::{PF_R, PF_W};
+        use hyperlight_common::vmem::{BasicMapping, PAGE_SIZE};
+
+        if !self.base_va.is_multiple_of(PAGE_SIZE as u64) {
+            return Err(new_error!("SMP ELF base is not page aligned"));
+        }
+        let mut segments = Vec::new();
+        for ph in self
+            .phdrs
+            .iter()
+            .filter(|p| p.p_type == PT_LOAD && p.p_memsz != 0)
+        {
+            let start = usize::try_from(ph.p_vaddr - self.base_va)?;
+            let end = (start + usize::try_from(ph.p_memsz)?).next_multiple_of(PAGE_SIZE);
+            let flags = BasicMapping {
+                readable: ph.p_flags & PF_R != 0,
+                writable: ph.p_flags & PF_W != 0,
+                executable: ph.p_flags & PF_X != 0,
+            };
+            if !flags.readable || (flags.writable && flags.executable) {
+                return Err(new_error!("unsupported SMP ELF load permissions"));
+            }
+            segments.push((start - start % PAGE_SIZE..end, flags));
+        }
+        segments.sort_unstable_by_key(|(r, _)| r.start);
+        if segments.windows(2).any(|p| p[0].0.end > p[1].0.start) {
+            return Err(new_error!("SMP ELF load segments share a page"));
+        }
+        Ok(segments)
+    }
+
     pub(crate) fn new(bytes: impl Into<Vec<u8>>) -> Result<Self> {
         let bytes = bytes.into();
         let mut elf = Elf::parse(&bytes)?;
@@ -255,6 +348,7 @@ impl ElfInfo {
             (elf.strtab.get_at(symbol.st_name) == Some("hyperlight_debug_vectors"))
                 .then_some(symbol.st_value)
         });
+        let guest_features = Self::read_features_note(&elf, &bytes);
 
         let phdrs = std::mem::take(&mut elf.program_headers);
         let entry = elf.entry;
@@ -288,7 +382,56 @@ impl ElfInfo {
             guest_bin_version,
             #[cfg(all(gdb, target_arch = "aarch64"))]
             debug_vectors,
+            guest_features,
         })
+    }
+
+    /// Read the optional capability note. The note stream is parsed within
+    /// the bounds of its section. The first note with the Hyperlight owner and
+    /// capability type counts, but only if the whole stream is well formed.
+    /// A short descriptor or malformed stream reads as no capabilities.
+    fn read_features_note(
+        elf: &Elf<'_>,
+        bytes: &[u8],
+    ) -> Option<hyperlight_common::version_note::GuestFeatures> {
+        use hyperlight_common::version_note::{
+            GuestFeatures, HYPERLIGHT_FEATURES_NOTE_TYPE, HYPERLIGHT_FEATURES_SECTION,
+            HYPERLIGHT_NOTE_NAME,
+        };
+
+        let sh = elf
+            .section_headers
+            .iter()
+            .find(|sh| elf.shdr_strtab.get_at(sh.sh_name) == Some(HYPERLIGHT_FEATURES_SECTION))?;
+        if sh.sh_type != goblin::elf::section_header::SHT_NOTE {
+            return None;
+        }
+        let start = usize::try_from(sh.sh_offset).ok()?;
+        let end = start.checked_add(usize::try_from(sh.sh_size).ok()?)?;
+        let mut rest = bytes.get(start..end)?;
+
+        let word = |b: &[u8]| Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize);
+        let mut found = None;
+        while !rest.is_empty() {
+            let namesz = word(rest)?;
+            let descsz = word(rest.get(4..)?)?;
+            let n_type = word(rest.get(8..)?)? as u32;
+            let name_off = 12usize;
+            let desc_off = name_off.checked_add(namesz)?.checked_next_multiple_of(4)?;
+            let desc_end = desc_off.checked_add(descsz)?;
+            let next = desc_end.checked_next_multiple_of(4)?;
+            let name = rest.get(name_off..name_off.checked_add(namesz)?)?;
+            let desc = rest.get(desc_off..desc_end)?;
+            // The final note's padding may be absent.
+            rest = rest.get(next..).unwrap_or(&[]);
+            if found.is_none()
+                && name.strip_suffix(&[0]) == Some(HYPERLIGHT_NOTE_NAME.as_bytes())
+                && n_type == HYPERLIGHT_FEATURES_NOTE_TYPE
+            {
+                found = Some(GuestFeatures::from_desc(desc));
+            }
+        }
+        found.flatten()
     }
 
     /// Read the hyperlight version note from the ELF binary
@@ -319,6 +462,10 @@ impl ElfInfo {
 
     /// Returns the hyperlight version string embedded in the guest binary, if
     /// present. Used to detect version/ABI mismatches between guest and host.
+    pub(crate) fn guest_features(&self) -> Option<hyperlight_common::version_note::GuestFeatures> {
+        self.guest_features
+    }
+
     pub(crate) fn guest_bin_version(&self) -> Option<&str> {
         self.guest_bin_version.as_deref()
     }
@@ -455,7 +602,7 @@ impl ElfInfo {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const EHDR_SIZE: usize = 64;
@@ -502,6 +649,118 @@ mod tests {
             v.resize(file_len, 0);
         }
         v
+    }
+
+    /// Append a section table holding one SHT_NOTE section named
+    /// `.note.hyperlight-features` with the given notes, to `elf`.
+    fn add_features_section(mut elf: Vec<u8>, notes: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let mut note_bytes = Vec::new();
+        for (name, ty, desc) in notes {
+            let name_z = [name.as_bytes(), &[0]].concat();
+            note_bytes.extend_from_slice(&(name_z.len() as u32).to_le_bytes());
+            note_bytes.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+            note_bytes.extend_from_slice(&ty.to_le_bytes());
+            note_bytes.extend_from_slice(&name_z);
+            note_bytes.resize(note_bytes.len().next_multiple_of(4), 0);
+            note_bytes.extend_from_slice(desc);
+            note_bytes.resize(note_bytes.len().next_multiple_of(4), 0);
+        }
+        let strtab = b"\0.shstrtab\0.note.hyperlight-features\0";
+        let note_off = elf.len();
+        elf.extend_from_slice(&note_bytes);
+        let str_off = elf.len();
+        elf.extend_from_slice(strtab);
+        elf.resize(elf.len().next_multiple_of(8), 0);
+        let sh_off = elf.len();
+        let shdr = |name: u32, ty: u32, off: usize, size: usize, align: u64| {
+            let mut h = Vec::new();
+            h.extend_from_slice(&name.to_le_bytes());
+            h.extend_from_slice(&ty.to_le_bytes());
+            h.extend_from_slice(&0u64.to_le_bytes()); // flags
+            h.extend_from_slice(&0u64.to_le_bytes()); // addr
+            h.extend_from_slice(&(off as u64).to_le_bytes());
+            h.extend_from_slice(&(size as u64).to_le_bytes());
+            h.extend_from_slice(&0u32.to_le_bytes()); // link
+            h.extend_from_slice(&0u32.to_le_bytes()); // info
+            h.extend_from_slice(&align.to_le_bytes());
+            h.extend_from_slice(&0u64.to_le_bytes()); // entsize
+            h
+        };
+        elf.extend_from_slice(&[0u8; 64]);
+        elf.extend_from_slice(&shdr(1, 3, str_off, strtab.len(), 1));
+        elf.extend_from_slice(&shdr(11, 7, note_off, note_bytes.len(), 4));
+        elf[0x28..0x30].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+        elf[0x3e..0x40].copy_from_slice(&1u16.to_le_bytes());
+        elf
+    }
+
+    pub(crate) fn elf_with_features(notes: &[(&str, u32, &[u8])]) -> Vec<u8> {
+        let base = build_test_elf(
+            &[TestPh {
+                p_offset: 0,
+                p_vaddr: 0x1000,
+                p_filesz: 0x40,
+                p_memsz: 0x1000,
+            }],
+            0x1000,
+        );
+        add_features_section(base, notes)
+    }
+
+    #[test]
+    fn features_note_is_parsed_strictly() {
+        use hyperlight_common::version_note::{
+            FEATURE_SMP, GuestFeatures, HYPERLIGHT_FEATURES_NOTE_TYPE as T,
+        };
+        let f = GuestFeatures {
+            features: FEATURE_SMP,
+            cpu_maxcount: 4,
+        };
+        let desc = f.to_desc();
+
+        let info = ElfInfo::new(elf_with_features(&[("Hyperlight", T, &desc)])).unwrap();
+        assert_eq!(info.guest_features(), Some(f));
+
+        // Wrong owner or type, then a valid one: only the first match counts,
+        // others are skipped.
+        let info = ElfInfo::new(elf_with_features(&[
+            ("Other", T, &[0xff; 16]),
+            ("Hyperlight", T + 1, &[0xff; 16]),
+            ("Hyperlight", T, &desc),
+        ]))
+        .unwrap();
+        assert_eq!(info.guest_features(), Some(f));
+
+        // Truncated descriptor: no capability.
+        let info = ElfInfo::new(elf_with_features(&[("Hyperlight", T, &desc[..15])])).unwrap();
+        assert_eq!(info.guest_features(), None);
+
+        // Note whose declared size runs past the section: no capability.
+        let mut bad = elf_with_features(&[("Hyperlight", T, &desc)]);
+        let hdr = [11u32.to_le_bytes(), 16u32.to_le_bytes()].concat();
+        let pos = bad.windows(8).position(|w| w == hdr).unwrap() + 4;
+        bad[pos..pos + 4].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
+        assert_eq!(ElfInfo::new(bad).unwrap().guest_features(), None);
+
+        // Descriptor fits in the file but not in its section.
+        let mut cut = elf_with_features(&[("Hyperlight", T, &desc)]);
+        let note_sh = cut.len() - 64;
+        let size_at = note_sh + 32;
+        cut[size_at..size_at + 8].copy_from_slice(&(12u64 + 12 + 8).to_le_bytes());
+        assert_eq!(ElfInfo::new(cut).unwrap().guest_features(), None);
+
+        // No section at all.
+        let plain = build_test_elf(
+            &[TestPh {
+                p_offset: 0,
+                p_vaddr: 0x1000,
+                p_filesz: 0x40,
+                p_memsz: 0x1000,
+            }],
+            0x1000,
+        );
+        assert_eq!(ElfInfo::new(plain).unwrap().guest_features(), None);
     }
 
     fn set_entry(elf: &mut [u8], entry: u64) {
@@ -552,6 +811,39 @@ mod tests {
         assert_eq!(info.get_base_va(), 0x1000);
         // va_size = max(0x10000+0x1000, 0x1000+0x1000) - 0x1000 = 0x11000 - 0x1000 = 0x10000
         assert_eq!(info.get_va_size(), 0x10000);
+    }
+
+    #[test]
+    fn smp_load_pages_preserve_gaps_and_permissions() {
+        let make = |addr, flags| {
+            let mut elf = build_test_elf(
+                &[
+                    TestPh {
+                        p_offset: 0,
+                        p_vaddr: 0x1000,
+                        p_filesz: 0x40,
+                        p_memsz: 0x100,
+                    },
+                    TestPh {
+                        p_offset: 0,
+                        p_vaddr: addr,
+                        p_filesz: 0,
+                        p_memsz: 1,
+                    },
+                ],
+                0x1000,
+            );
+            set_program_header_flags(&mut elf, 1, flags);
+            ElfInfo::new(elf).unwrap().smp_segments()
+        };
+        use goblin::elf64::program_header::PF_W;
+        let ranges = make(0x4000, PF_R | PF_W).unwrap();
+        assert_eq!(ranges[0].0, 0..0x1000);
+        assert!(ranges[0].1.executable && !ranges[0].1.writable);
+        assert_eq!(ranges[1].0, 0x3000..0x4000);
+        assert!(ranges[1].1.writable && !ranges[1].1.executable);
+        assert!(make(0x1fff, PF_R | PF_W).is_err());
+        assert!(make(0x4000, PF_R | PF_W | PF_X).is_err());
     }
 
     #[test]

@@ -158,6 +158,8 @@ fn main() -> Result<()> {
         unshared_snapshot_mem: { gdb },
     }
 
+    println!("cargo:rustc-check-cfg=cfg(smp_backend)");
+
     #[cfg(feature = "build-metadata")]
     write_built_file()?;
 

@@ -16,6 +16,79 @@ pub const HYPERLIGHT_NOTE_NAME: &str = "Hyperlight";
 /// The note type value used in the ELF note header for hyperlight version metadata.
 pub const HYPERLIGHT_NOTE_TYPE: u32 = 1;
 
+/// The optional ELF note section a guest uses to declare capabilities.
+///
+/// Its owner name is [`HYPERLIGHT_NOTE_NAME`] and its type is
+/// [`HYPERLIGHT_FEATURES_NOTE_TYPE`]. The descriptor is
+/// [`FEATURES_DESC_SIZE`] little-endian bytes:
+///
+/// ```text
+/// 0..8    u64  feature bitmask (FEATURE_SMP is bit 0)
+/// 8..12   u32  cpu_maxcount: most vCPUs the guest supports
+/// 12..16  u32  reserved, zero
+/// ```
+///
+/// Guests without the note support one vCPU.
+pub const HYPERLIGHT_FEATURES_SECTION: &str = ".note.hyperlight-features";
+
+/// The ELF note type of the capability note.
+pub const HYPERLIGHT_FEATURES_NOTE_TYPE: u32 = 2;
+
+/// The guest can run on more than one vCPU.
+pub const FEATURE_SMP: u64 = 1 << 0;
+
+/// SMP guest warm-entry assembly and page-table roots satisfy stopped-machine live move invariants.
+pub const FEATURE_SMP_STOPPED_MOVE: u64 = 1 << 2;
+
+/// Size of the capability note descriptor in bytes.
+pub const FEATURES_DESC_SIZE: usize = 16;
+
+/// Capabilities a guest declares in its capability note.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestFeatures {
+    /// Bitmask of `FEATURE_*` bits. Unknown bits are ignored.
+    pub features: u64,
+    /// Most vCPUs the guest supports. Meaningful with [`FEATURE_SMP`].
+    pub cpu_maxcount: u32,
+}
+
+impl GuestFeatures {
+    /// Parse a note descriptor. Returns `None` if it is shorter than
+    /// [`FEATURES_DESC_SIZE`]. Longer descriptors are accepted and the
+    /// excess ignored.
+    pub fn from_desc(desc: &[u8]) -> Option<Self> {
+        let desc = desc.get(..FEATURES_DESC_SIZE)?;
+        Some(Self {
+            features: u64::from_le_bytes(desc[0..8].try_into().ok()?),
+            cpu_maxcount: u32::from_le_bytes(desc[8..12].try_into().ok()?),
+        })
+    }
+
+    /// Encode as a note descriptor.
+    pub fn to_desc(&self) -> [u8; FEATURES_DESC_SIZE] {
+        let mut desc = [0u8; FEATURES_DESC_SIZE];
+        desc[0..8].copy_from_slice(&self.features.to_le_bytes());
+        desc[8..12].copy_from_slice(&self.cpu_maxcount.to_le_bytes());
+        desc
+    }
+
+    /// Most vCPUs the guest accepts, capped at
+    /// [`MAX_VCPUS`](crate::layout::MAX_VCPUS). `None` if the guest does not
+    /// declare [`FEATURE_SMP`] or declares a count of zero.
+    pub fn smp_max_vcpus(&self) -> Option<u32> {
+        if self.features & FEATURE_SMP == 0 || self.cpu_maxcount == 0 {
+            return None;
+        }
+        Some(self.cpu_maxcount.min(crate::layout::MAX_VCPUS as u32))
+    }
+
+    /// Guest declares SMP and hardened stopped-machine warm-entry support.
+    pub fn smp_stopped_move(&self) -> bool {
+        self.smp_max_vcpus().is_some_and(|count| count >= 2)
+            && self.features & FEATURE_SMP_STOPPED_MOVE != 0
+    }
+}
+
 /// Size of the ELF note header (namesz + descsz + type, each u32).
 const NOTE_HEADER_SIZE: usize = 3 * size_of::<u32>();
 
@@ -120,4 +193,64 @@ const fn pad_str_to_array<const N: usize>(s: &str) -> [u8; N] {
         i += 1;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn features_desc_round_trips() {
+        let f = GuestFeatures {
+            features: FEATURE_SMP | 0x80,
+            cpu_maxcount: 8,
+        };
+        assert_eq!(GuestFeatures::from_desc(&f.to_desc()), Some(f));
+        assert_eq!(f.smp_max_vcpus(), Some(8));
+    }
+
+    #[test]
+    fn features_desc_rejects_short_and_ignores_excess() {
+        let f = GuestFeatures {
+            features: FEATURE_SMP,
+            cpu_maxcount: 2,
+        };
+        let desc = f.to_desc();
+        for len in 0..FEATURES_DESC_SIZE {
+            assert_eq!(GuestFeatures::from_desc(&desc[..len]), None);
+        }
+        let mut long = desc.to_vec();
+        long.extend_from_slice(&[0xff; 8]);
+        assert_eq!(GuestFeatures::from_desc(&long), Some(f));
+    }
+
+    #[test]
+    fn smp_max_vcpus_is_bounded() {
+        let mk = |features, cpu_maxcount| GuestFeatures {
+            features,
+            cpu_maxcount,
+        };
+        assert_eq!(mk(0, 8).smp_max_vcpus(), None);
+        assert_eq!(mk(FEATURE_SMP, 0).smp_max_vcpus(), None);
+        assert_eq!(mk(FEATURE_SMP, 1).smp_max_vcpus(), Some(1));
+        assert_eq!(mk(FEATURE_SMP, u32::MAX).smp_max_vcpus(), Some(64));
+        assert_eq!(mk(!FEATURE_SMP, 8).smp_max_vcpus(), None);
+    }
+
+    #[test]
+    fn stopped_move_needs_both_bits_and_multiple_cpus() {
+        let both = FEATURE_SMP | FEATURE_SMP_STOPPED_MOVE;
+        for (features, cpu_maxcount, expected) in [
+            (FEATURE_SMP, 2, false),
+            (FEATURE_SMP_STOPPED_MOVE, 2, false),
+            (both, 1, false),
+            (both, 2, true),
+        ] {
+            let note = GuestFeatures {
+                features,
+                cpu_maxcount,
+            };
+            assert_eq!(note.smp_stopped_move(), expected);
+        }
+    }
 }

@@ -180,6 +180,9 @@ pub struct SandboxConfiguration {
     /// Number of valid entries in `guest_msrs`.
     #[cfg(target_arch = "x86_64")]
     guest_msrs_count: usize,
+    /// Logical vCPU count, `1..=MAX_VCPUS`. Appended last to keep earlier
+    /// field offsets stable.
+    num_vcpus: u32,
 }
 
 #[allow(deprecated)]
@@ -249,7 +252,26 @@ impl SandboxConfiguration {
             guest_msrs: [0; Self::MAX_GUEST_MSRS],
             #[cfg(target_arch = "x86_64")]
             guest_msrs_count: 0,
+            num_vcpus: 1,
         }
+    }
+
+    /// Sets the number of logical vCPUs. The default is 1.
+    ///
+    /// Returns an error unless `1 <= n <= MAX_VCPUS` (64). A count above 1
+    /// requires an SMP guest and [`crate::SandboxBuilder::build_kvm_smp`].
+    pub fn set_num_vcpus(&mut self, n: u32) -> crate::Result<()> {
+        let max = hyperlight_common::layout::MAX_VCPUS as u32;
+        if n == 0 || n > max {
+            return Err(crate::HyperlightError::InvalidVcpuCount { requested: n, max });
+        }
+        self.num_vcpus = n;
+        Ok(())
+    }
+
+    /// Get the number of logical vCPUs.
+    pub fn get_num_vcpus(&self) -> u32 {
+        self.num_vcpus
     }
 
     /// Sets the interrupt retry delay
@@ -568,6 +590,23 @@ mod tests {
         ] {
             cfg.set_max_guest_log_level(level);
             assert_eq!(cfg.get_max_guest_log_level(), Some(level));
+        }
+    }
+
+    #[test]
+    fn num_vcpus_defaults_to_one_and_is_bounded() {
+        let mut cfg = SandboxConfiguration::default();
+        assert_eq!(cfg.get_num_vcpus(), 1);
+        for n in [1, 2, 64] {
+            cfg.set_num_vcpus(n).unwrap();
+            assert_eq!(cfg.get_num_vcpus(), n);
+        }
+        for n in [0, 65, u32::MAX] {
+            assert!(matches!(
+                cfg.set_num_vcpus(n),
+                Err(crate::HyperlightError::InvalidVcpuCount { requested, max: 64 }) if requested == n
+            ));
+            assert_eq!(cfg.get_num_vcpus(), 64, "a rejected value changes nothing");
         }
     }
 
