@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 The Hyperlight Authors.
 
+pub(crate) mod smp;
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hyperlight_common::outb::VmAction;
+pub use smp::SealedWhpSmpInitrd;
+pub(crate) use smp::SmpSandbox;
 #[cfg(feature = "trace_guest")]
 use tracing::Span;
 #[cfg(feature = "trace_guest")]
@@ -63,7 +66,7 @@ pub(crate) fn is_hypervisor_present() -> bool {
 }
 
 /// Maps an MSR index to the WHP register used for host reset.
-fn msr_to_whv_register_name(index: u32) -> Option<WHV_REGISTER_NAME> {
+pub(super) fn msr_to_whv_register_name(index: u32) -> Option<WHV_REGISTER_NAME> {
     Some(match index {
         MSR_MTRR_CAP => WHvX64RegisterMsrMtrrCap,
         MSR_SYSENTER_CS => WHvX64RegisterSysenterCs,
@@ -209,10 +212,10 @@ static NO_SURROGATE_VM_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// it on drop. Stored as a field on `WhpVm` so the flag stays set for
 /// exactly the lifetime of the VM.
 #[derive(Debug)]
-struct NoSurrogateGuard;
+pub(super) struct NoSurrogateGuard;
 
 impl NoSurrogateGuard {
-    fn acquire() -> Result<Self, CreateVmError> {
+    pub(super) fn acquire() -> Result<Self, CreateVmError> {
         if NO_SURROGATE_VM_ACTIVE.swap(true, Ordering::SeqCst) {
             return Err(CreateVmError::SurrogateProcess(
                 "HYPERLIGHT_MAX_SURROGATES=0 limits the process to a single VM; \
@@ -329,7 +332,7 @@ impl WhpVm {
 
     /// `TscAdjustSupport` makes a write to `TSC` or `TSC_ADJUST` move the other
     /// by the same amount, so restoring both would undo the TSC rewind.
-    fn disable_tsc_adjust(partition: WHV_PARTITION_HANDLE) -> Result<(), CreateVmError> {
+    pub(super) fn disable_tsc_adjust(partition: WHV_PARTITION_HANDLE) -> Result<(), CreateVmError> {
         // Bit 18 of `WHV_PROCESSOR_FEATURES1`, the second bank.
         const TSC_ADJUST_SUPPORT: u64 = 1 << 18;
 
@@ -492,6 +495,13 @@ impl VirtualMachine for WhpVm {
                 }
             }
         }
+
+        whp_advise_gpa_populate(
+            self.partition,
+            region.guest_region.start as u64,
+            region.guest_region.len(),
+            flags,
+        );
 
         // Track host-side file mappings for cleanup on unmap or drop.
         if region.region_type == MemoryRegionType::MappedFile {
@@ -1489,7 +1499,7 @@ impl Drop for WhpVm {
 // with an error about a missing entrypoint
 // This function should always succeed since before we get here we have already checked that the hypervisor is present and
 // that we are on a supported version of windows.
-type WHvMapGpaRange2Func = unsafe extern "C" fn(
+pub(super) type WHvMapGpaRange2Func = unsafe extern "C" fn(
     WHV_PARTITION_HANDLE,
     HANDLE,
     *const c_void,
@@ -1498,30 +1508,170 @@ type WHvMapGpaRange2Func = unsafe extern "C" fn(
     WHV_MAP_GPA_RANGE_FLAGS,
 ) -> HRESULT;
 
-unsafe fn try_load_whv_map_gpa_range2() -> windows_result::Result<WHvMapGpaRange2Func> {
-    let library = unsafe {
-        LoadLibraryExA(
-            s!("winhvplatform.dll"),
-            std::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS as u32,
+pub(super) unsafe fn try_load_whv_map_gpa_range2() -> windows_result::Result<WHvMapGpaRange2Func> {
+    static MAP_GPA2: std::sync::OnceLock<std::result::Result<WHvMapGpaRange2Func, HRESULT>> =
+        std::sync::OnceLock::new();
+    match *MAP_GPA2.get_or_init(|| {
+        // SAFETY: `winhvplatform.dll` is loaded from default trusted system
+        // directories. Keeping the module handle open on success pins the
+        // exported function pointer for the lifetime of the process.
+        let library = unsafe {
+            LoadLibraryExA(
+                s!("winhvplatform.dll"),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS as u32,
+            )
+        };
+        if library.is_null() {
+            return Err(windows_result::Error::from_thread().code());
+        }
+        // SAFETY: `library` is a valid `HMODULE` and `s!` yields a NUL-terminated ASCII symbol.
+        let address = unsafe { GetProcAddress(library, s!("WHvMapGpaRange2")) };
+        match address {
+            Some(proc) => {
+                // SAFETY: `WHvMapGpaRange2` matches `WHvMapGpaRange2Func`.
+                Ok(unsafe {
+                    std::mem::transmute::<unsafe extern "system" fn() -> INT_PTR, WHvMapGpaRange2Func>(
+                        proc,
+                    )
+                })
+            }
+            None => {
+                // SAFETY: `library` was returned by `LoadLibraryExA` above and is not retained.
+                let _ = unsafe { FreeLibrary(library) };
+                Err(WIN32_ERROR(127).to_hresult())
+            }
+        }
+    }) {
+        Ok(func) => Ok(func),
+        Err(hr) => Err(windows_result::Error::new(
+            hr,
+            "Failed to find WHvMapGpaRange2 in winhvplatform.dll",
+        )),
+    }
+}
+
+#[repr(C)]
+struct WhvMemoryRangeEntry {
+    guest_address: u64,
+    size_in_bytes: u64,
+}
+const _: () = assert!(std::mem::size_of::<WhvMemoryRangeEntry>() == 16);
+
+#[repr(C)]
+struct WhvAdviseGpaRangePopulate {
+    flags: u32,
+    access_type: WHV_MEMORY_ACCESS_TYPE,
+}
+const _: () = assert!(std::mem::size_of::<WhvAdviseGpaRangePopulate>() == 8);
+
+const WHV_ADVISE_GPA_RANGE_CODE_POPULATE: i32 = 0;
+
+type WhvAdviseGpaRangeFunc = unsafe extern "system" fn(
+    WHV_PARTITION_HANDLE,
+    *const WhvMemoryRangeEntry,
+    u32,
+    i32,
+    *const c_void,
+    u32,
+) -> HRESULT;
+
+fn try_load_whv_advise_gpa_range() -> Option<WhvAdviseGpaRangeFunc> {
+    static ADVISE: std::sync::OnceLock<Option<WhvAdviseGpaRangeFunc>> = std::sync::OnceLock::new();
+    *ADVISE.get_or_init(|| {
+        // SAFETY: `winhvplatform.dll` is loaded from default trusted system
+        // directories. Keeping the module handle open on success pins the
+        // exported function pointer for the lifetime of the process.
+        let library = unsafe {
+            LoadLibraryExA(
+                s!("winhvplatform.dll"),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS as u32,
+            )
+        };
+        if library.is_null() {
+            return None;
+        }
+        // SAFETY: `library` is a valid `HMODULE` and `s!` yields a NUL-terminated ASCII symbol.
+        let address = unsafe { GetProcAddress(library, s!("WHvAdviseGpaRange")) };
+        match address {
+            Some(proc) => {
+                // SAFETY: `WHvAdviseGpaRange` matches `WhvAdviseGpaRangeFunc`.
+                Some(unsafe {
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> INT_PTR,
+                        WhvAdviseGpaRangeFunc,
+                    >(proc)
+                })
+            }
+            None => {
+                // SAFETY: `library` was returned by `LoadLibraryExA` above and is not retained.
+                let _ = unsafe { FreeLibrary(library) };
+                None
+            }
+        }
+    })
+}
+
+/// Pre-populates SLAT entries for a mapped guest physical span via
+/// `WHvAdviseGpaRange` when supported by the host OS.
+///
+/// Windows file-mapping views start with demand-zero or prototype PTEs, so
+/// an unpopulated partition takes an individual 4 KiB SLAT exit on each first
+/// guest touch. Batch population keeps leading and trailing `PAGE_NOACCESS`
+/// guard pages outside `gpa..gpa + len` untouched and degrades cleanly on
+/// older Windows builds that lack `WHvAdviseGpaRange`.
+pub(super) fn whp_advise_gpa_populate(
+    partition: WHV_PARTITION_HANDLE,
+    gpa: u64,
+    len: usize,
+    flags: WHV_MAP_GPA_RANGE_FLAGS,
+) {
+    if len == 0 {
+        return;
+    }
+    let access_type = if (flags & WHvMapGpaRangeFlagWrite) != WHvMapGpaRangeFlagNone {
+        WHvMemoryAccessWrite
+    } else if (flags & WHvMapGpaRangeFlagRead) != WHvMapGpaRangeFlagNone {
+        WHvMemoryAccessRead
+    } else if (flags & WHvMapGpaRangeFlagExecute) != WHvMapGpaRangeFlagNone {
+        WHvMemoryAccessExecute
+    } else {
+        return;
+    };
+    let Some(advise) = try_load_whv_advise_gpa_range() else {
+        return;
+    };
+    let range = WhvMemoryRangeEntry {
+        guest_address: gpa,
+        size_in_bytes: len as u64,
+    };
+    let populate = WhvAdviseGpaRangePopulate {
+        flags: 0,
+        access_type,
+    };
+    // SAFETY: `partition` owns a live GPA mapping covering `gpa..gpa + len`
+    // with permissions matching `flags`, and `range` plus `populate` match the
+    // `WHvAdviseGpaRangeCodePopulate` layout in `WinHvPlatform.h`.
+    let hr = unsafe {
+        advise(
+            partition,
+            &range,
+            1,
+            WHV_ADVISE_GPA_RANGE_CODE_POPULATE,
+            (&raw const populate).cast::<c_void>(),
+            std::mem::size_of::<WhvAdviseGpaRangePopulate>() as u32,
         )
     };
-
-    if library.is_null() {
-        return Err(windows_result::Error::from_thread());
+    if hr.is_err() {
+        tracing::debug!(
+            ?hr,
+            gpa,
+            len,
+            access_type,
+            "WHvAdviseGpaRange(Populate) returned non-S_OK"
+        );
     }
-
-    let address = unsafe { GetProcAddress(library, s!("WHvMapGpaRange2")) };
-
-    if address.is_none() {
-        unsafe { FreeLibrary(library).ok()? };
-        return Err(windows_result::Error::new(
-            WIN32_ERROR(127).to_hresult(), // ERROR_PROC_NOT_FOUND
-            "Failed to find WHvMapGpaRange2 in winhvplatform.dll",
-        ));
-    }
-
-    unsafe { Ok(std::mem::transmute_copy(&address)) }
 }
 
 #[cfg(test)]

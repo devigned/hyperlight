@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Hyperlight Authors.
+
+//! ELF segment loading, canonical Stage-1 page tables, per-boot writable
+//! segment privatization, and reusable sealed initrd backings for MSHV SMP.
+
+#![allow(dead_code)]
+
+use std::ops::Range;
+
+use hyperlight_common::layout::scratch_base_gpa;
+use hyperlight_common::vmem::{BasicMapping, PAGE_SIZE};
+use mshv_bindings::{MSHV_SET_MEM_BIT_EXECUTABLE, MSHV_SET_MEM_BIT_WRITABLE, mshv_user_mem_region};
+
+use super::Partition;
+use crate::hypervisor::virtual_machine::x86_64::smp_common::{
+    X86ApStart, check_sealed_initrd_lengths, contains_x86_smp_va, initialize_x86_smp_scratch,
+    parse_and_stage_x86_smp_elf, validate_x86_ap_start, validate_x86_bsp_init_halt,
+};
+use crate::mem::layout::SandboxMemoryLayout;
+use crate::mem::shared_mem::{
+    ExclusiveSharedMemory, GuestSharedMemory, HostSharedMemory, ReadonlySharedMemory, SharedMemory,
+};
+use crate::sandbox::snapshot::paused::decode_scalar_out_bytes;
+use crate::{Result, new_error};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Privatization {
+    /// Share read-only segments via `ReadonlySharedMemory` and copy writable
+    /// segments into private `GuestSharedMemory` per boot.
+    Eager,
+}
+
+pub(super) struct Image {
+    pub(super) elf_sha256: [u8; 32],
+    pub(super) guest_features: u64,
+    pub(super) stopped_move_capable: bool,
+    template: ReadonlySharedMemory,
+    segments: Vec<(Range<usize>, BasicMapping)>,
+    pub(super) base: u64,
+    pub(super) entry: u64,
+    pub(super) cpl0_syscall_entry: Option<u64>,
+    pub(super) layout: SandboxMemoryLayout,
+    tables: Box<[u8]>,
+}
+
+/// Immutable page-padded initrd archive backed by host-pinnable shared memory
+/// (`PROT_READ | PROT_WRITE` on the host, read-only NX in guest Stage-2 EPT)
+/// with a cached SHA-256 digest for reuse across MSHV SMP sandboxes.
+#[derive(Clone, Debug)]
+pub struct SealedMshvSmpInitrd {
+    memory: ReadonlySharedMemory,
+    orig_len: usize,
+    padded_sha256: [u8; 32],
+}
+
+const _: () = {
+    fn assert_traits<T: Clone + Send + Sync + std::fmt::Debug>() {}
+    let _ = assert_traits::<SealedMshvSmpInitrd>;
+};
+
+impl SealedMshvSmpInitrd {
+    /// Stage `bytes` into an immutable page-padded backing and cache its SHA-256 digest.
+    pub fn new(bytes: &[u8]) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+
+        let orig_len = bytes.len();
+        let padded_len = check_sealed_initrd_lengths(orig_len)?;
+        let mut staged = ExclusiveSharedMemory::new(padded_len)?;
+        staged.copy_from_slice(bytes, 0)?;
+        let memory = staged.freeze(padded_len)?;
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let pad = padded_len - orig_len;
+        if pad != 0 {
+            hasher.update(&[0u8; PAGE_SIZE][..pad]);
+        }
+        Ok(Self {
+            memory,
+            orig_len,
+            padded_sha256: hasher.finalize().into(),
+        })
+    }
+
+    /// Stream `path` into an immutable page-padded backing and cache its SHA-256 digest.
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        use std::io::Read;
+
+        use sha2::{Digest, Sha256};
+
+        let mut src = std::fs::File::open(path.as_ref())?;
+        let orig_len = usize::try_from(src.metadata()?.len())
+            .map_err(|_| new_error!("SMP initrd file exceeds addressable range"))?;
+        let padded_len = check_sealed_initrd_lengths(orig_len)?;
+        let mut staged = ExclusiveSharedMemory::new(padded_len)?;
+        let mut hasher = Sha256::new();
+        {
+            let dst = &mut staged.as_mut_slice()[..orig_len];
+            let mut written = 0usize;
+            while written < orig_len {
+                let n = src.read(&mut dst[written..])?;
+                if n == 0 {
+                    return Err(new_error!("SMP initrd file truncated during seal"));
+                }
+                hasher.update(&dst[written..written + n]);
+                written += n;
+            }
+        }
+        if src.read(&mut [0u8; 1])? != 0 {
+            return Err(new_error!("SMP initrd file grew during seal"));
+        }
+        let pad = padded_len - orig_len;
+        if pad != 0 {
+            hasher.update(&[0u8; PAGE_SIZE][..pad]);
+        }
+        let memory = staged.freeze(padded_len)?;
+        Ok(Self {
+            memory,
+            orig_len,
+            padded_sha256: hasher.finalize().into(),
+        })
+    }
+
+    /// Unpadded archive byte length supplied by the caller.
+    pub const fn orig_len(&self) -> usize {
+        self.orig_len
+    }
+
+    /// Page-aligned Stage-2 mapping byte length.
+    pub fn padded_len(&self) -> usize {
+        self.memory.mem_size()
+    }
+
+    /// SHA-256 digest of the zero-padded `padded_len` archive bytes.
+    pub const fn padded_sha256(&self) -> [u8; 32] {
+        self.padded_sha256
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_padded_slice(&self) -> &[u8] {
+        self.memory.as_slice()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Initrd {
+    gpa: u64,
+    memory: ReadonlySharedMemory,
+    sha256: [u8; 32],
+}
+
+impl Initrd {
+    pub(super) const fn gpa_and_sha256(&self) -> (u64, [u8; 32]) {
+        (self.gpa, self.sha256)
+    }
+}
+
+pub(super) struct Backing {
+    template: ReadonlySharedMemory,
+    writable: Writable,
+}
+
+enum Writable {
+    Eager(Vec<GuestSharedMemory>),
+}
+
+impl Image {
+    pub(super) fn attach_sealed_initrd(
+        &self,
+        gpa: u64,
+        sealed: SealedMshvSmpInitrd,
+    ) -> Result<Initrd> {
+        let len = self.layout.smp_initrd_slot_size(gpa, sealed.orig_len())?;
+        if len != sealed.padded_len() {
+            return Err(new_error!("sealed MSHV SMP initrd slot length mismatch"));
+        }
+        Ok(Initrd {
+            gpa,
+            sha256: sealed.padded_sha256,
+            memory: sealed.memory,
+        })
+    }
+
+    #[allow(deprecated)]
+    pub(super) fn load(
+        bytes: Vec<u8>,
+        config: crate::sandbox::SandboxConfiguration,
+        mode: Privatization,
+        cpl0_syscalls: bool,
+    ) -> Result<Self> {
+        let parsed = parse_and_stage_x86_smp_elf(bytes, config, cpl0_syscalls)?;
+        let _ = mode;
+        let template = parsed.staged.freeze(parsed.staged_len)?;
+        Ok(Self {
+            elf_sha256: parsed.elf_sha256,
+            guest_features: parsed.guest_features,
+            stopped_move_capable: parsed.stopped_move_capable,
+            template,
+            segments: parsed.segments,
+            base: parsed.base,
+            entry: parsed.entry,
+            cpl0_syscall_entry: parsed.cpl0_syscall_entry,
+            layout: parsed.layout,
+            tables: parsed.tables,
+        })
+    }
+
+    pub(super) fn initialize_scratch(&self, scratch: &mut ExclusiveSharedMemory) -> Result<()> {
+        initialize_x86_smp_scratch(&self.layout, &self.tables, scratch)
+    }
+
+    pub(super) fn validate_bsp_init(
+        &self,
+        mailbox: &HostSharedMemory,
+        dispatch_rip: u64,
+        dispatch_rsp: u64,
+    ) -> Result<()> {
+        validate_x86_bsp_init_halt(
+            self.base,
+            &self.segments,
+            &self.layout,
+            mailbox,
+            dispatch_rip,
+            dispatch_rsp,
+        )
+    }
+
+    pub(super) fn ap_start(&self, id: u8, block: [u64; 8]) -> Result<X86ApStart> {
+        validate_x86_ap_start(
+            self.base,
+            &self.segments,
+            self.layout.get_transport_arena().num_vcpus(),
+            id,
+            block,
+        )
+    }
+
+    pub(super) fn baseline_len(&self) -> usize {
+        self.template.mem_size()
+    }
+
+    pub(super) fn contains(&self, va: u64, writable: bool, executable: bool) -> bool {
+        contains_x86_smp_va(self.base, &self.segments, va, writable, executable)
+    }
+
+    /// Decode an immutable 32-bit scalar `OUT` (`0xEF` or `0xE7 ib`) at flat `rip`,
+    /// returning `(insn_len, expected_gpa)` inside the sealed read-only `.text` segment.
+    pub(super) fn decode_scalar_out(
+        &self,
+        rip: u64,
+        rdx: u64,
+        port: u16,
+        cpu_id: usize,
+        startup: bool,
+    ) -> Result<(u64, u64)> {
+        let invalid = || crate::HyperlightError::InvalidPausedMachine {
+            reason: "scalar OUT RIP is outside immutable executable image memory",
+        };
+        let offset = rip
+            .checked_sub(self.base)
+            .and_then(|off| usize::try_from(off).ok())
+            .ok_or_else(invalid)?;
+        let (range, _) = self
+            .segments
+            .iter()
+            .find(|(r, p)| p.executable && !p.writable && r.contains(&offset))
+            .ok_or_else(invalid)?;
+        let slice = self
+            .template
+            .as_slice()
+            .get(offset..range.end)
+            .ok_or_else(invalid)?;
+        let insn_len = decode_scalar_out_bytes(slice, rdx, port, cpu_id, startup)?;
+        offset
+            .checked_add(usize::try_from(insn_len)?)
+            .filter(|&end| end <= range.end)
+            .ok_or_else(invalid)?;
+        let expected_gpa = (self.layout.get_guest_code_gpa() as u64)
+            .checked_add(offset as u64)
+            .ok_or_else(invalid)?;
+        Ok((insn_len, expected_gpa))
+    }
+
+    pub(super) fn attach(
+        &self,
+        mut partition: Partition,
+        initrd: Option<&Initrd>,
+    ) -> Result<Partition> {
+        if partition.image.is_some()
+            || partition.scratch.mem_size() != self.layout.get_scratch_size()
+            || partition.count != self.layout.get_transport_arena().num_vcpus()
+            || partition.scratch_gpa != scratch_base_gpa(partition.scratch.mem_size())
+        {
+            return Err(new_error!("incompatible MSHV SMP partition for ELF image"));
+        }
+
+        let writable = Writable::Eager(Vec::new());
+        let backing = partition.image.insert(Backing {
+            template: self.template.clone(),
+            writable,
+        });
+
+        let code_gpa = self.layout.get_guest_code_gpa() as u64;
+        for (r, perms) in &self.segments {
+            let addr = match (&mut backing.writable, perms.writable) {
+                (_, false) => backing.template.base_addr() + r.start,
+                (Writable::Eager(copies), true) => {
+                    let mut copy = ExclusiveSharedMemory::new(r.len())?;
+                    copy.copy_from_slice(&self.template.as_slice()[r.clone()], 0)?;
+                    let (_, guest) = copy.build();
+                    let addr = guest.base_addr();
+                    copies.push(guest);
+                    addr
+                }
+            };
+            let mut flags = 0u8;
+            if perms.writable {
+                flags |= 1 << MSHV_SET_MEM_BIT_WRITABLE;
+            }
+            if perms.executable {
+                flags |= 1 << MSHV_SET_MEM_BIT_EXECUTABLE;
+            }
+            let region = mshv_user_mem_region {
+                guest_pfn: (code_gpa + r.start as u64) / PAGE_SIZE as u64,
+                size: r.len() as u64,
+                userspace_addr: addr as u64,
+                flags,
+                ..Default::default()
+            };
+            partition
+                .vm
+                .map_user_memory(region)
+                .map_err(|e| new_error!("map MSHV SMP image span: {e}"))?;
+        }
+
+        if let Some(initrd) = initrd {
+            let mem = partition.initrd.insert(initrd.memory.clone());
+            let region = mshv_user_mem_region {
+                guest_pfn: initrd.gpa / PAGE_SIZE as u64,
+                size: mem.mem_size() as u64,
+                userspace_addr: mem.base_addr() as u64,
+                flags: 0,
+                ..Default::default()
+            };
+            partition
+                .vm
+                .map_user_memory(region)
+                .map_err(|e| new_error!("map MSHV SMP initrd: {e}"))?;
+        }
+
+        Ok(partition)
+    }
+
+    #[cfg_attr(not(crashdump), allow(dead_code))]
+    pub(super) fn resolve_host_range(
+        &self,
+        backing: &Backing,
+        scratch: &HostSharedMemory,
+        initrd: Option<&Initrd>,
+        gpa: u64,
+        len: usize,
+    ) -> Option<(Range<usize>, bool)> {
+        if len == 0 {
+            return None;
+        }
+        let end_gpa = gpa.checked_add(u64::try_from(len).ok()?)?;
+
+        let scratch_base = scratch_base_gpa(scratch.mem_size());
+        let scratch_end = scratch_base.checked_add(scratch.mem_size() as u64)?;
+        if gpa >= scratch_base && end_gpa <= scratch_end {
+            let off = usize::try_from(gpa - scratch_base).ok()?;
+            let host = scratch.base_addr().checked_add(off)?;
+            return Some((host..host.checked_add(len)?, true));
+        }
+
+        let code_base = self.layout.get_guest_code_gpa() as u64;
+        let code_end = code_base.checked_add(self.template.mem_size() as u64)?;
+        if gpa >= code_base && end_gpa <= code_end {
+            let off = usize::try_from(gpa - code_base).ok()?;
+            let off_end = off.checked_add(len)?;
+            let (seg_idx, (r, perms)) = self
+                .segments
+                .iter()
+                .enumerate()
+                .find(|(_, (r, _))| r.start <= off && off_end <= r.end)?;
+            let _ = seg_idx;
+            if !perms.writable {
+                let host = backing.template.base_addr().checked_add(off)?;
+                return Some((host..host.checked_add(len)?, false));
+            }
+            let writable_idx = self
+                .segments
+                .iter()
+                .take_while(|(sr, _)| sr.start < r.start)
+                .filter(|(_, sp)| sp.writable)
+                .count();
+            let Writable::Eager(copies) = &backing.writable;
+            let host = copies
+                .get(writable_idx)?
+                .base_addr()
+                .checked_add(off - r.start)?;
+            return Some((host..host.checked_add(len)?, true));
+        }
+
+        if let Some(initrd) = initrd {
+            let initrd_end = initrd.gpa.checked_add(initrd.memory.mem_size() as u64)?;
+            if gpa >= initrd.gpa && end_gpa <= initrd_end {
+                let off = usize::try_from(gpa - initrd.gpa).ok()?;
+                let host = initrd.memory.base_addr().checked_add(off)?;
+                return Some((host..host.checked_add(len)?, false));
+            }
+        }
+
+        None
+    }
+}

@@ -30,9 +30,15 @@ pub enum SealedSmpInitrd {
     /// Sealed initrd for Linux x86-64 KVM SMP sandboxes.
     #[cfg(all(kvm, target_arch = "x86_64"))]
     Kvm(crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd),
+    /// Sealed initrd for Linux x86-64 MSHV SMP sandboxes.
+    #[cfg(all(mshv3, target_arch = "x86_64"))]
+    Mshv(crate::hypervisor::virtual_machine::mshv::SealedMshvSmpInitrd),
     /// Sealed initrd for macOS Apple Silicon HVF SMP sandboxes.
     #[cfg(all(hvf, target_arch = "aarch64"))]
     Hvf(crate::hypervisor::virtual_machine::hvf::SealedHvfSmpInitrd),
+    /// Sealed initrd for Windows x86-64 WHP SMP sandboxes.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    Whp(crate::hypervisor::virtual_machine::whp::SealedWhpSmpInitrd),
 }
 
 #[cfg(all(kvm, target_arch = "x86_64"))]
@@ -42,10 +48,24 @@ impl From<crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd> for Seale
     }
 }
 
+#[cfg(all(mshv3, target_arch = "x86_64"))]
+impl From<crate::hypervisor::virtual_machine::mshv::SealedMshvSmpInitrd> for SealedSmpInitrd {
+    fn from(v: crate::hypervisor::virtual_machine::mshv::SealedMshvSmpInitrd) -> Self {
+        Self::Mshv(v)
+    }
+}
+
 #[cfg(all(hvf, target_arch = "aarch64"))]
 impl From<crate::hypervisor::virtual_machine::hvf::SealedHvfSmpInitrd> for SealedSmpInitrd {
     fn from(v: crate::hypervisor::virtual_machine::hvf::SealedHvfSmpInitrd) -> Self {
         Self::Hvf(v)
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+impl From<crate::hypervisor::virtual_machine::whp::SealedWhpSmpInitrd> for SealedSmpInitrd {
+    fn from(v: crate::hypervisor::virtual_machine::whp::SealedWhpSmpInitrd) -> Self {
+        Self::Whp(v)
     }
 }
 
@@ -61,9 +81,17 @@ impl SealedSmpInitrd {
             Some(HypervisorType::Kvm) => Ok(Self::Kvm(
                 crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd::new(bytes)?,
             )),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Some(HypervisorType::Mshv) => Ok(Self::Mshv(
+                crate::hypervisor::virtual_machine::mshv::SealedMshvSmpInitrd::new(bytes)?,
+            )),
             #[cfg(all(hvf, target_arch = "aarch64"))]
             Some(HypervisorType::Hvf) => Ok(Self::Hvf(
                 crate::hypervisor::virtual_machine::hvf::SealedHvfSmpInitrd::new(bytes)?,
+            )),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Some(HypervisorType::Whp) => Ok(Self::Whp(
+                crate::hypervisor::virtual_machine::whp::SealedWhpSmpInitrd::new(bytes)?,
             )),
             _ => {
                 let _ = bytes;
@@ -83,9 +111,17 @@ impl SealedSmpInitrd {
             Some(HypervisorType::Kvm) => Ok(Self::Kvm(
                 crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd::from_file(path)?,
             )),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Some(HypervisorType::Mshv) => Ok(Self::Mshv(
+                crate::hypervisor::virtual_machine::mshv::SealedMshvSmpInitrd::from_file(path)?,
+            )),
             #[cfg(all(hvf, target_arch = "aarch64"))]
             Some(HypervisorType::Hvf) => Ok(Self::Hvf(
                 crate::hypervisor::virtual_machine::hvf::SealedHvfSmpInitrd::from_file(path)?,
+            )),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Some(HypervisorType::Whp) => Ok(Self::Whp(
+                crate::hypervisor::virtual_machine::whp::SealedWhpSmpInitrd::from_file(path)?,
             )),
             _ => {
                 let _ = path;
@@ -99,8 +135,12 @@ impl SealedSmpInitrd {
         match *self {
             #[cfg(all(kvm, target_arch = "x86_64"))]
             Self::Kvm(ref s) => s.orig_len(),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(ref s) => s.orig_len(),
             #[cfg(all(hvf, target_arch = "aarch64"))]
             Self::Hvf(ref s) => s.orig_len(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(ref s) => s.orig_len(),
         }
     }
 
@@ -109,8 +149,12 @@ impl SealedSmpInitrd {
         match *self {
             #[cfg(all(kvm, target_arch = "x86_64"))]
             Self::Kvm(ref s) => s.padded_len(),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(ref s) => s.padded_len(),
             #[cfg(all(hvf, target_arch = "aarch64"))]
             Self::Hvf(ref s) => s.padded_len(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(ref s) => s.padded_len(),
         }
     }
 
@@ -119,8 +163,12 @@ impl SealedSmpInitrd {
         match *self {
             #[cfg(all(kvm, target_arch = "x86_64"))]
             Self::Kvm(ref s) => s.padded_sha256(),
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Self::Mshv(ref s) => s.padded_sha256(),
             #[cfg(all(hvf, target_arch = "aarch64"))]
             Self::Hvf(ref s) => s.padded_sha256(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Self::Whp(ref s) => s.padded_sha256(),
         }
     }
 }
@@ -534,6 +582,283 @@ impl SandboxBuilder {
     }
 
     /// Prepare a fresh Linux x86-64 MSHV SMP partition and its host function registry.
+    #[cfg(all(mshv3, target_arch = "x86_64"))]
+    #[allow(deprecated)]
+    pub(crate) fn prepare_mshv_smp_reference(
+        self,
+        initrd: Option<(
+            u64,
+            crate::hypervisor::virtual_machine::mshv::SealedMshvSmpInitrd,
+        )>,
+        cpl0_syscalls: bool,
+    ) -> Result<crate::hypervisor::virtual_machine::mshv::SmpSandbox> {
+        use crate::hypervisor::virtual_machine::mshv::SmpSandbox;
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+
+        if self.cfg.get_memory_reset_strategy() != MemoryResetStrategy::PlatformDefault
+            || self.cfg.get_interrupt_retry_delay()
+                != SandboxConfiguration::default().get_interrupt_retry_delay()
+        {
+            return Err(crate::new_error!(
+                "SMP execution does not support reset or retry-delay overrides"
+            ));
+        }
+        if !matches!(get_available_hypervisor(), Some(HypervisorType::Mshv)) {
+            return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                requested: self.cfg.get_num_vcpus(),
+            });
+        }
+        if !self.mapped_memory_regions.is_empty()
+            || !self.mapped_file_cow.is_empty()
+            || self.guest_log_level.is_some()
+        {
+            return Err(crate::new_error!(
+                "SMP boot does not support external mappings or guest log overrides"
+            ));
+        }
+        let Source::GuestBinary(bin) = self.source else {
+            return Err(crate::new_error!("SMP boot requires an ELF"));
+        };
+        let bytes = match bin {
+            GuestBinary::Buffer(bytes) => bytes,
+            GuestBinary::FilePath(path) => std::fs::read(path)?,
+        };
+        let smp = SmpSandbox::new(
+            bytes,
+            self.cfg,
+            self.host_funcs.into_inner(),
+            initrd,
+            cpl0_syscalls,
+        )?;
+        Ok(smp)
+    }
+
+    /// Boot an x86-64 SMP ELF on Linux MSHV with 2 to 8 vCPUs.
+    pub fn build_mshv_smp(self, timeout: std::time::Duration) -> Result<Sandbox> {
+        self.build_mshv_smp_boot(timeout, None, false)
+    }
+
+    /// Boot an x86-64 SMP ELF on Linux MSHV with one immutable archive at GPA
+    /// `0xFEF00000` or `0x100000000`.
+    pub fn build_mshv_smp_with_initrd(
+        self,
+        timeout: std::time::Duration,
+        gpa: u64,
+        bytes: Vec<u8>,
+    ) -> Result<Sandbox> {
+        self.build_mshv_smp_boot(timeout, Some((gpa, bytes)), false)
+    }
+
+    /// Boot an x86-64 SMP ELF on Linux MSHV with the CPL0 syscall ABI and an
+    /// optional initrd archive.
+    pub fn build_mshv_smp_with_cpl0_syscalls(
+        self,
+        timeout: std::time::Duration,
+        initrd: Option<(u64, Vec<u8>)>,
+    ) -> Result<Sandbox> {
+        self.build_mshv_smp_boot(timeout, initrd, true)
+    }
+
+    /// Boot an x86-64 MSHV SMP ELF with an optional pre-sealed
+    /// [`SealedMshvSmpInitrd`](crate::SealedMshvSmpInitrd) and optional CPL0 syscall entry.
+    #[cfg(all(mshv3, target_arch = "x86_64"))]
+    pub fn build_mshv_smp_with_sealed_initrd(
+        self,
+        timeout: std::time::Duration,
+        initrd: Option<(
+            u64,
+            crate::hypervisor::virtual_machine::mshv::SealedMshvSmpInitrd,
+        )>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        if timeout.is_zero() {
+            return Err(crate::new_error!("SMP operation timeout must be positive"));
+        }
+        let config = self.cfg;
+        let mut cpu = self.prepare_mshv_smp_reference(initrd, cpl0_syscalls)?;
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| crate::new_error!("SMP boot deadline overflows"))?;
+        cpu.boot(deadline)?;
+        Ok(Sandbox::from_smp(cpu, config, timeout))
+    }
+
+    #[cfg(all(mshv3, target_arch = "x86_64"))]
+    fn build_mshv_smp_boot(
+        self,
+        timeout: std::time::Duration,
+        initrd: Option<(u64, Vec<u8>)>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        use crate::hypervisor::virtual_machine::mshv::SealedMshvSmpInitrd;
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+
+        if timeout.is_zero() {
+            return Err(crate::new_error!("SMP operation timeout must be positive"));
+        }
+        if !matches!(get_available_hypervisor(), Some(HypervisorType::Mshv)) {
+            return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                requested: self.cfg.get_num_vcpus(),
+            });
+        }
+        let sealed = initrd
+            .map(|(gpa, bytes)| {
+                Ok::<_, crate::HyperlightError>((gpa, SealedMshvSmpInitrd::new(&bytes)?))
+            })
+            .transpose()?;
+        self.build_mshv_smp_with_sealed_initrd(timeout, sealed, cpl0_syscalls)
+    }
+
+    #[cfg(not(all(mshv3, target_arch = "x86_64")))]
+    fn build_mshv_smp_boot(
+        self,
+        _timeout: std::time::Duration,
+        _initrd: Option<(u64, Vec<u8>)>,
+        _cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        Err(crate::HyperlightError::MultiVcpuUnsupported {
+            requested: self.cfg.get_num_vcpus(),
+        })
+    }
+
+    /// Prepare a fresh Windows x86-64 WHP SMP partition and its host function registry.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[allow(deprecated)]
+    pub(crate) fn prepare_whp_smp_reference(
+        self,
+        initrd: Option<(
+            u64,
+            crate::hypervisor::virtual_machine::whp::SealedWhpSmpInitrd,
+        )>,
+        cpl0_syscalls: bool,
+    ) -> Result<crate::hypervisor::virtual_machine::whp::SmpSandbox> {
+        use crate::hypervisor::virtual_machine::whp::SmpSandbox;
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+
+        if self.cfg.get_memory_reset_strategy() != MemoryResetStrategy::PlatformDefault {
+            return Err(crate::new_error!(
+                "SMP execution does not support memory reset strategy overrides"
+            ));
+        }
+        if !matches!(get_available_hypervisor(), Some(HypervisorType::Whp)) {
+            return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                requested: self.cfg.get_num_vcpus(),
+            });
+        }
+        if !self.mapped_memory_regions.is_empty()
+            || !self.mapped_file_cow.is_empty()
+            || self.guest_log_level.is_some()
+        {
+            return Err(crate::new_error!(
+                "SMP boot does not support external mappings or guest log overrides"
+            ));
+        }
+        let Source::GuestBinary(bin) = self.source else {
+            return Err(crate::new_error!("SMP boot requires an ELF"));
+        };
+        let bytes = match bin {
+            GuestBinary::Buffer(bytes) => bytes,
+            GuestBinary::FilePath(path) => std::fs::read(path)?,
+        };
+        SmpSandbox::new(
+            bytes,
+            self.cfg,
+            self.host_funcs.into_inner(),
+            initrd,
+            cpl0_syscalls,
+        )
+    }
+
+    /// Boot an x86-64 SMP ELF on Windows WHP with 2 to 8 vCPUs.
+    pub fn build_whp_smp(self, timeout: std::time::Duration) -> Result<Sandbox> {
+        self.build_whp_smp_boot(timeout, None, false)
+    }
+
+    /// Boot an x86-64 SMP ELF on Windows WHP with one immutable archive at GPA
+    /// `0xFEF00000` or `0x100000000`.
+    pub fn build_whp_smp_with_initrd(
+        self,
+        timeout: std::time::Duration,
+        gpa: u64,
+        bytes: Vec<u8>,
+    ) -> Result<Sandbox> {
+        self.build_whp_smp_boot(timeout, Some((gpa, bytes)), false)
+    }
+
+    /// Boot an x86-64 SMP ELF on Windows WHP with the CPL0 syscall ABI and an
+    /// optional initrd archive.
+    pub fn build_whp_smp_with_cpl0_syscalls(
+        self,
+        timeout: std::time::Duration,
+        initrd: Option<(u64, Vec<u8>)>,
+    ) -> Result<Sandbox> {
+        self.build_whp_smp_boot(timeout, initrd, true)
+    }
+
+    /// Boot an x86-64 WHP SMP ELF with an optional pre-sealed
+    /// [`SealedWhpSmpInitrd`](crate::SealedWhpSmpInitrd) and optional CPL0 syscall entry.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub fn build_whp_smp_with_sealed_initrd(
+        self,
+        timeout: std::time::Duration,
+        initrd: Option<(
+            u64,
+            crate::hypervisor::virtual_machine::whp::SealedWhpSmpInitrd,
+        )>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        if timeout.is_zero() {
+            return Err(crate::new_error!("SMP operation timeout must be positive"));
+        }
+        let config = self.cfg;
+        let mut cpu = self.prepare_whp_smp_reference(initrd, cpl0_syscalls)?;
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| crate::new_error!("SMP boot deadline overflows"))?;
+        cpu.boot(deadline)?;
+        Ok(Sandbox::from_smp(cpu, config, timeout))
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    fn build_whp_smp_boot(
+        self,
+        timeout: std::time::Duration,
+        initrd: Option<(u64, Vec<u8>)>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        use crate::hypervisor::virtual_machine::whp::SealedWhpSmpInitrd;
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+
+        if timeout.is_zero() {
+            return Err(crate::new_error!("SMP operation timeout must be positive"));
+        }
+        if !matches!(get_available_hypervisor(), Some(HypervisorType::Whp)) {
+            return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                requested: self.cfg.get_num_vcpus(),
+            });
+        }
+        let sealed = initrd
+            .map(|(gpa, bytes)| {
+                Ok::<_, crate::HyperlightError>((gpa, SealedWhpSmpInitrd::new(&bytes)?))
+            })
+            .transpose()?;
+        self.build_whp_smp_with_sealed_initrd(timeout, sealed, cpl0_syscalls)
+    }
+
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    fn build_whp_smp_boot(
+        self,
+        _timeout: std::time::Duration,
+        _initrd: Option<(u64, Vec<u8>)>,
+        _cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        Err(crate::HyperlightError::MultiVcpuUnsupported {
+            requested: self.cfg.get_num_vcpus(),
+        })
+    }
+
+    /// Consume a linear 1-to-1 [`PausedMachine`](super::snapshot::PausedMachine)
+    /// into a fresh x86-64 KVM SMP sandbox with an optional pre-sealed
     /// Create the sandbox.
     #[allow(deprecated)]
     pub fn build(self) -> Result<Sandbox> {
@@ -1084,6 +1409,48 @@ mod tests {
     }
 
     #[cfg(not(all(mshv3, target_arch = "x86_64")))]
+    #[test]
+    fn mshv_smp_rejects_other_backends_before_loading_the_guest() {
+        let result = SandboxBuilder::from_bytes([])
+            .num_vcpus(2)
+            .unwrap()
+            .build_mshv_smp(std::time::Duration::from_secs(1));
+        assert!(matches!(
+            result,
+            Err(crate::HyperlightError::MultiVcpuUnsupported { requested: 2 })
+        ));
+        let result = SandboxBuilder::from_bytes([])
+            .num_vcpus(2)
+            .unwrap()
+            .build_mshv_smp_with_initrd(std::time::Duration::from_secs(1), 0xfef0_0000, vec![1]);
+        assert!(matches!(
+            result,
+            Err(crate::HyperlightError::MultiVcpuUnsupported { requested: 2 })
+        ));
+    }
+
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    #[test]
+    fn whp_smp_rejects_other_backends_before_loading_the_guest() {
+        let result = SandboxBuilder::from_bytes([])
+            .num_vcpus(2)
+            .unwrap()
+            .build_whp_smp(std::time::Duration::from_secs(1));
+        assert!(matches!(
+            result,
+            Err(crate::HyperlightError::MultiVcpuUnsupported { requested: 2 })
+        ));
+        let result = SandboxBuilder::from_bytes([])
+            .num_vcpus(2)
+            .unwrap()
+            .build_whp_smp_with_initrd(std::time::Duration::from_secs(1), 0xfef0_0000, vec![1]);
+        assert!(matches!(
+            result,
+            Err(crate::HyperlightError::MultiVcpuUnsupported { requested: 2 })
+        ));
+    }
+
+    #[cfg(not(all(kvm, target_arch = "x86_64")))]
     #[test]
     fn transport_settings_are_normalized() {
         let builder = SandboxBuilder::from_bytes([])

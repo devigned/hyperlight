@@ -162,7 +162,11 @@ fn main() -> Result<()> {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS")?;
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH")?;
     let has_smp_backend = match (target_os.as_str(), target_arch.as_str()) {
-        ("linux", "x86_64") => std::env::var_os("CARGO_FEATURE_KVM").is_some(),
+        ("linux", "x86_64") => {
+            std::env::var_os("CARGO_FEATURE_KVM").is_some()
+                || std::env::var_os("CARGO_FEATURE_MSHV3").is_some()
+        }
+        ("windows", "x86_64") => true,
         ("macos", "aarch64") => std::env::var_os("CARGO_FEATURE_HVF").is_some(),
         _ => false,
     };
