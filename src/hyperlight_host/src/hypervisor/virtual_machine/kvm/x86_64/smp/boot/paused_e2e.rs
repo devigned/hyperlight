@@ -1985,3 +1985,92 @@ void c_bsp_call(void) {
             .is_none()
     );
 }
+
+#[test]
+#[ignore = "requires Linux x86-64 KVM and a native ELF assembler"]
+fn paused_256mib_ept_high_scratch_unpopulated_skip_move_and_restore() {
+    const CMD_HIGH_SCRATCH_WRITE: u64 = 9;
+    const CMD_HIGH_SCRATCH_VERIFY: u64 = 10;
+    const SCRATCH_256_MIB: usize = 256 << 20;
+
+    let elf = compile_paused_guest(false, true);
+    let timeout = Duration::from_secs(10);
+    let echoes = Arc::new(AtomicUsize::new(0));
+
+    let mut src = SandboxBuilder::from_bytes(elf.clone())
+        .num_vcpus(2)
+        .unwrap()
+        .scratch_size(SCRATCH_256_MIB)
+        .host_functions(register_paused_guest_host_funcs(echoes.clone()))
+        .build_kvm_smp(timeout)
+        .unwrap();
+
+    assert_eq!(
+        call_sandbox_pair(&mut src, CMD_HIGH_SCRATCH_WRITE, 0x77cc),
+        (1, SCRATCH_256_MIB as u64)
+    );
+
+    let t_pause = Instant::now();
+    let paused = src.pause_smp().unwrap();
+    let pause_us = t_pause.elapsed().as_micros();
+    let (_, _, sparse_scratch_bytes) = paused.serialized_byte_sizes().unwrap();
+    assert!(
+        sparse_scratch_bytes < (4 << 20),
+        "256 MiB KVM sparse scratch should elide unpopulated pages, got {sparse_scratch_bytes} B"
+    );
+    drop(src);
+
+    let t_restore = Instant::now();
+    let mut dst = SandboxBuilder::from_bytes(elf)
+        .num_vcpus(2)
+        .unwrap()
+        .scratch_size(SCRATCH_256_MIB)
+        .host_functions(register_paused_guest_host_funcs(echoes))
+        .restore_paused_smp(paused, timeout, None, false)
+        .unwrap();
+    let restore_us = t_restore.elapsed().as_micros();
+
+    assert_eq!(
+        call_sandbox_pair(&mut dst, CMD_HIGH_SCRATCH_VERIFY, 0),
+        (
+            0x5354_4147_4532_0001 ^ 0x77cc,
+            0x5354_4147_4532_0002 ^ 0x77cc
+        )
+    );
+
+    let t_move = Instant::now();
+    dst.move_smp().unwrap();
+    let move_us = t_move.elapsed().as_micros();
+    assert_eq!(
+        call_sandbox_pair(&mut dst, CMD_HIGH_SCRATCH_VERIFY, 0),
+        (
+            0x5354_4147_4532_0001 ^ 0x77cc,
+            0x5354_4147_4532_0002 ^ 0x77cc
+        )
+    );
+
+    assert_eq!(
+        call_sandbox_pair(&mut dst, CMD_HIGH_SCRATCH_WRITE, (55u32 << 16) | 0x77cc),
+        (1, SCRATCH_256_MIB as u64)
+    );
+    let t_pause56 = Instant::now();
+    let paused56 = dst.pause_smp().unwrap();
+    let pause56_us = t_pause56.elapsed().as_micros();
+    let (_, _, scratch56_bytes) = paused56.serialized_byte_sizes().unwrap();
+    let t_resume56 = Instant::now();
+    dst.resume_paused_smp(paused56).unwrap();
+    let resume56_us = t_resume56.elapsed().as_micros();
+    let t_move56 = Instant::now();
+    dst.move_smp().unwrap();
+    let move56_us = t_move56.elapsed().as_micros();
+    assert_eq!(
+        call_sandbox_pair(&mut dst, CMD_HIGH_SCRATCH_VERIFY, 55u32 << 16),
+        (
+            0x5354_4147_4532_0001 ^ 0x77cc,
+            0x5354_4147_4532_0002 ^ 0x77cc
+        )
+    );
+    eprintln!(
+        "KVM 256 MiB [sparse {sparse_scratch_bytes} B]: pause={pause_us} us, restore={restore_us} us, move={move_us} us | [56 MiB/{scratch56_bytes} B]: pause={pause56_us} us, resume={resume56_us} us, move={move56_us} us"
+    );
+}

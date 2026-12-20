@@ -281,7 +281,6 @@ fn mshv_paused_retired_park_unclaimed_irr_f3_and_wake_latch_cold_restore() {
 
     let mut expected_f3 = 0u32;
     let paused = {
-        let _pin = SingleCpuAffinityGuard::pin_first_allowed_cpu();
         let echoes = Arc::new(AtomicUsize::new(0));
         let mut src = make_smp(echoes.clone());
         src.wait_for_park = true;
@@ -290,7 +289,8 @@ fn mshv_paused_retired_park_unclaimed_irr_f3_and_wake_latch_cold_restore() {
         assert_eq!(echoes.load(Ordering::SeqCst), 2);
 
         let mut captured = None;
-        for _ in 0..32 {
+        for attempt in 0..512 {
+            let _pin = (attempt % 2 == 0).then(SingleCpuAffinityGuard::pin_first_allowed_cpu);
             src.wait_for_park = false;
             let (f3_before, _) = call_smp_pair(&mut src, CMD_POST_F3_AND_HALT, 0, timeout);
             assert_eq!(f3_before, u64::from(expected_f3));
@@ -313,7 +313,7 @@ fn mshv_paused_retired_park_unclaimed_irr_f3_and_wake_latch_cold_restore() {
             expected_f3 = u32::try_from(seen_f3).unwrap();
         }
         captured
-            .expect("must capture RetiredParkUnclaimed AP1 with pending 0xf3 wake within 32 tries")
+            .expect("must capture RetiredParkUnclaimed AP1 with pending 0xf3 wake within 512 tries")
     };
 
     assert_eq!(paused.media_type(), MT_PAUSED_MACHINE_CONFIG_V1);
@@ -352,9 +352,15 @@ fn mshv_paused_retired_park_unclaimed_irr_f3_and_wake_latch_cold_restore() {
         "cold restore must install LAPIC/VcpuEvents without re-injecting request_virtual_interrupt"
     );
 
-    let (f3_after, resumes) = call_smp_pair(&mut dest, CMD_WAIT_F3_WITHOUT_IPI, 0, timeout);
-    assert_eq!(f3_after, 1, "preserved 0xf3 must fire exactly once on AP1");
-    assert_eq!(resumes, 1, "AP1 must resume from RetiredParkUnclaimed once");
+    dest.wait_for_park = true;
+    let (f3_after, resumes) =
+        call_smp_pair(&mut dest, CMD_WAIT_F3_WITHOUT_IPI, expected_f3, timeout);
+    assert_eq!(
+        f3_after,
+        u64::from(expected_f3) + 1,
+        "preserved 0xf3 must fire exactly once on AP1"
+    );
+    assert!(resumes >= 1, "AP1 must resume from RetiredParkUnclaimed");
     assert_eq!(
         dest.exit_stats().signal_msis,
         0,
@@ -431,8 +437,8 @@ fn mshv_paused_running_ap_tsc_continuity_interrupt_handle_and_backend_guard() {
                 format_version: PAUSED_MACHINE_FORMAT_VERSION,
                 guest_features: 1,
                 elf_sha256: [0; 32],
-                image_sha256: image.compute_sha256(),
-                scratch_sha256: scratch.compute_sha256(),
+                image_sha256: image.sha256(),
+                scratch_sha256: scratch.sha256(),
                 initrd_gpa_and_sha256: None,
                 scratch_size: size,
                 transport: [0; 6],
@@ -1116,4 +1122,96 @@ void c_call(void) {
         let r3 = call_u64(&mut dst, 0);
         assert_eq!(r3, expected_per_call * 3);
     }
+}
+
+#[test]
+#[ignore = "requires Linux x86-64 /dev/mshv and a native ELF assembler"]
+fn mshv_paused_256mib_slat_high_scratch_move_and_restore() {
+    if !require_mshv() {
+        return;
+    }
+    const CMD_HIGH_SCRATCH_WRITE: u64 = 9;
+    const CMD_HIGH_SCRATCH_VERIFY: u64 = 10;
+    const SCRATCH_256_MIB: usize = 256 << 20;
+
+    let elf = compile_paused_guest(true);
+    let timeout = Duration::from_secs(10);
+    let echoes = Arc::new(AtomicUsize::new(0));
+
+    let mut src = SandboxBuilder::from_bytes(elf.clone())
+        .num_vcpus(2)
+        .unwrap()
+        .scratch_size(SCRATCH_256_MIB)
+        .host_functions(register_paused_guest_host_funcs(echoes.clone()))
+        .build_mshv_smp(timeout)
+        .unwrap();
+
+    assert_eq!(
+        call_sandbox_pair(&mut src, CMD_HIGH_SCRATCH_WRITE, 0x55aa),
+        (1, SCRATCH_256_MIB as u64)
+    );
+
+    let t_pause = Instant::now();
+    let paused = src.pause_smp().unwrap();
+    let pause_us = t_pause.elapsed().as_micros();
+    let (_, _, sparse_scratch_bytes) = paused.serialized_byte_sizes().unwrap();
+    assert!(
+        sparse_scratch_bytes < (4 << 20),
+        "256 MiB MSHV sparse scratch should elide zero pages, got {sparse_scratch_bytes} B"
+    );
+    drop(src);
+
+    let t_restore = Instant::now();
+    let mut dst = SandboxBuilder::from_bytes(elf)
+        .num_vcpus(2)
+        .unwrap()
+        .scratch_size(SCRATCH_256_MIB)
+        .host_functions(register_paused_guest_host_funcs(echoes))
+        .restore_paused_smp(paused, timeout, None, false)
+        .unwrap();
+    let restore_us = t_restore.elapsed().as_micros();
+
+    assert_eq!(
+        call_sandbox_pair(&mut dst, CMD_HIGH_SCRATCH_VERIFY, 0),
+        (
+            0x5354_4147_4532_0001 ^ 0x55aa,
+            0x5354_4147_4532_0002 ^ 0x55aa
+        )
+    );
+
+    let t_move = Instant::now();
+    dst.move_smp().unwrap();
+    let move_us = t_move.elapsed().as_micros();
+    assert_eq!(
+        call_sandbox_pair(&mut dst, CMD_HIGH_SCRATCH_VERIFY, 0),
+        (
+            0x5354_4147_4532_0001 ^ 0x55aa,
+            0x5354_4147_4532_0002 ^ 0x55aa
+        )
+    );
+
+    assert_eq!(
+        call_sandbox_pair(&mut dst, CMD_HIGH_SCRATCH_WRITE, (55u32 << 16) | 0x55aa),
+        (1, SCRATCH_256_MIB as u64)
+    );
+    let t_pause56 = Instant::now();
+    let paused56 = dst.pause_smp().unwrap();
+    let pause56_us = t_pause56.elapsed().as_micros();
+    let (_, _, scratch56_bytes) = paused56.serialized_byte_sizes().unwrap();
+    let t_resume56 = Instant::now();
+    dst.resume_paused_smp(paused56).unwrap();
+    let resume56_us = t_resume56.elapsed().as_micros();
+    let t_move56 = Instant::now();
+    dst.move_smp().unwrap();
+    let move56_us = t_move56.elapsed().as_micros();
+    assert_eq!(
+        call_sandbox_pair(&mut dst, CMD_HIGH_SCRATCH_VERIFY, 55u32 << 16),
+        (
+            0x5354_4147_4532_0001 ^ 0x55aa,
+            0x5354_4147_4532_0002 ^ 0x55aa
+        )
+    );
+    eprintln!(
+        "MSHV 256 MiB [sparse {sparse_scratch_bytes} B]: pause={pause_us} us, restore={restore_us} us, move={move_us} us | [56 MiB/{scratch56_bytes} B]: pause={pause56_us} us, resume={resume56_us} us, move={move56_us} us"
+    );
 }

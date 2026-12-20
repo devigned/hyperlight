@@ -55,12 +55,14 @@ use crate::mem::virtq::{G2hConsumer, H2gConsumer, bind_smp_queues};
 #[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
 use crate::sandbox::host_funcs::FunctionRegistry;
+#[cfg(all(gdb, not(loom)))]
+use crate::sandbox::snapshot::paused::verify_park_hygiene;
 use crate::sandbox::snapshot::paused::{
     ContinuationTag, FrozenContinuation, KvmSmpExitStats, MSHV_STOPPED_MOVE_MSR_MANIFEST,
     MT_PAUSED_MACHINE_CONFIG_V1, MT_PAUSED_MACHINE_IMAGE_V1, MT_PAUSED_MACHINE_SCRATCH_V1,
     PAUSED_MACHINE_FORMAT_VERSION, PausedBackendKind, PausedBackendState, PausedDebugRegs,
     PausedMachine, PausedMachineConfig, PausedMachineInner, PausedMshvVcpuState, PausedMsrEntry,
-    StoppedMoveGuestProfile, X86_EFLAGS_RF, verify_no_open_external_resources, verify_park_hygiene,
+    StoppedMoveGuestProfile, X86_EFLAGS_RF, verify_no_open_external_resources,
     verify_scalar_out_hygiene,
 };
 use crate::{Result, new_error};
@@ -2093,8 +2095,9 @@ impl SmpSandbox {
                 m.cpus.iter().map(|slot| &slot.queue),
             )?;
             let frozen = m.freeze_scratch()?;
-            let scratch =
-                frozen.with_slice(crate::sandbox::snapshot::paused::SparsePageBlob::from_slice)?;
+            let scratch = frozen.with_slice(
+                crate::sandbox::snapshot::paused::SparsePageBlob::from_host_aligned_slice,
+            )?;
             // SAFETY: `_idle` and `frozen` exclude all workers and callbacks.
             let image = unsafe { m.partition.capture_live_image_sparse(&self.image)? };
             (
@@ -2372,8 +2375,8 @@ impl SmpSandbox {
             format_version: PAUSED_MACHINE_FORMAT_VERSION,
             guest_features: self.image.guest_features,
             elf_sha256: self.image.elf_sha256,
-            image_sha256: image.compute_sha256(),
-            scratch_sha256: scratch.compute_sha256(),
+            image_sha256: image.sha256(),
+            scratch_sha256: scratch.sha256(),
             initrd_gpa_and_sha256: self.initrd.as_ref().map(Initrd::gpa_and_sha256),
             scratch_size: layout.get_scratch_size(),
             transport: [

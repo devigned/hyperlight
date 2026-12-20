@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyperlight_common::flatbuffer_wrappers::function_call::{FunctionCall, FunctionCallType};
 use hyperlight_common::flatbuffer_wrappers::function_types::{
@@ -413,6 +413,25 @@ void c_ap_resume(uint64_t id, uint64_t arg) {
             __atomic_fetch_or(&ap_done_mask, 1u << id, __ATOMIC_SEQ_CST);
         } else if (cmd == 6 && id == 1) {
             __atomic_fetch_or(&ap_done_mask, 1u << id, __ATOMIC_SEQ_CST);
+        } else if (cmd == 8 && id == 1) {
+            uint64_t base = META_TOP_END - meta(0x08);
+            volatile uint64_t *zeroed = (volatile uint64_t *)(base + (UINT64_C(160) << 20) + 0x40);
+            *zeroed = UINT64_C(0xdeadbeefcafebabe);
+            *zeroed = 0;
+            *(volatile uint64_t *)(base + (UINT64_C(224) << 20) + 0xf08) =
+                UINT64_C(0x5354414745320002);
+            __atomic_fetch_or(&ap_done_mask, 1u << id, __ATOMIC_SEQ_CST);
+        } else if (cmd == 9 && id == 1) {
+            uint64_t base = META_TOP_END - meta(0x08);
+            if (*(const volatile uint64_t *)(base + (UINT64_C(160) << 20) + 0x40) != 0 ||
+                *(const volatile uint64_t *)(base + (UINT64_C(128) << 20) + 0x80) != 0)
+                GUEST_TRAP(0x28);
+            __atomic_store_n(
+                &ap1_cntvct,
+                *(const volatile uint64_t *)(base + (UINT64_C(224) << 20) + 0xf08),
+                __ATOMIC_SEQ_CST
+            );
+            __atomic_fetch_or(&ap_done_mask, 1u << id, __ATOMIC_SEQ_CST);
         }
         park_self((unsigned)id);
     }
@@ -512,6 +531,43 @@ void c_bsp_dispatch(void) {
         for (;;) {
             run_host_echo(0);
         }
+    } else if ((cmd & 0xffffffffu) == 8u) {
+        uint64_t base = META_TOP_END - meta(0x08);
+        uint32_t fill_mib = (uint32_t)(cmd >> 32);
+        for (uint32_t m = 0; m < fill_mib; m++) {
+            uint64_t m_off = (UINT64_C(8) + m) << 20;
+            for (uint64_t p = 0; p < (UINT64_C(1) << 20); p += 4096) {
+                *(volatile uint64_t *)(base + m_off + p) =
+                    UINT64_C(0x505954484f4e0000) | ((uint64_t)m << 12) | (p >> 12);
+            }
+        }
+        *(volatile uint64_t *)(base + (UINT64_C(200) << 20) + 0x138) =
+            UINT64_C(0x5354414745320001);
+        __atomic_store_n(&ap_cmd, 8, __ATOMIC_RELEASE);
+        __atomic_store_n(&ap_done_mask, 0, __ATOMIC_SEQ_CST);
+        mmio_out32(PORT_SEND_IPI, (0xf3u << 16) | 1u);
+        while ((__atomic_load_n(&ap_done_mask, __ATOMIC_SEQ_CST) & 2u) == 0)
+            __asm__ volatile ("yield" ::: "memory");
+        out_a = 1;
+        out_b = meta(0x08);
+    } else if ((cmd & 0xffffffffu) == 9u) {
+        uint64_t base = META_TOP_END - meta(0x08);
+        uint32_t fill_mib = (uint32_t)(cmd >> 32);
+        for (uint32_t m = 0; m < fill_mib; m++) {
+            uint64_t m_off = (UINT64_C(8) + m) << 20;
+            uint64_t want0 = UINT64_C(0x505954484f4e0000) | ((uint64_t)m << 12);
+            uint64_t want_last = want0 | 255u;
+            if (*(const volatile uint64_t *)(base + m_off) != want0 ||
+                *(const volatile uint64_t *)(base + m_off + 255u * 4096u) != want_last)
+                GUEST_TRAP(0x29);
+        }
+        out_a = *(const volatile uint64_t *)(base + (UINT64_C(200) << 20) + 0x138);
+        __atomic_store_n(&ap_cmd, 9, __ATOMIC_RELEASE);
+        __atomic_store_n(&ap_done_mask, 0, __ATOMIC_SEQ_CST);
+        mmio_out32(PORT_SEND_IPI, (0xf3u << 16) | 1u);
+        while ((__atomic_load_n(&ap_done_mask, __ATOMIC_SEQ_CST) & 2u) == 0)
+            __asm__ volatile ("yield" ::: "memory");
+        out_b = __atomic_load_n(&ap1_cntvct, __ATOMIC_SEQ_CST);
     }
 
     unsigned g2h_q = (unsigned)meta(0x40);
@@ -801,8 +857,8 @@ fn hvf_paused_cntvct_reanchor_banked_sp_pv_irq_and_interrupt_handle() {
                 format_version: PAUSED_MACHINE_FORMAT_VERSION,
                 guest_features: 1,
                 elf_sha256: [0; 32],
-                image_sha256: image.compute_sha256(),
-                scratch_sha256: scratch.compute_sha256(),
+                image_sha256: image.sha256(),
+                scratch_sha256: scratch.sha256(),
                 initrd_gpa_and_sha256: None,
                 scratch_size: size,
                 transport: [0; 6],
@@ -965,4 +1021,90 @@ fn hvf_paused_cntvct_reanchor_banked_sp_pv_irq_and_interrupt_handle() {
         ));
     });
     assert!(kill_sb.status().is_unrecoverable());
+}
+
+/// Guest writes to high `256 MiB` scratch (`200 MiB` and `224 MiB`, plus a written-then-zeroed
+/// page at `160 MiB`) purely via HVF Stage-2 (zero host Stage-1 touches) must survive
+/// `mincore`-backed `pause_smp`, cold `restore_paused_smp`, and `move_smp` while eliding
+/// uninstantiated scratch pages.
+#[test]
+fn hvf_paused_256mib_stage2_only_high_scratch_skip_move_and_restore() {
+    const CMD_STAGE2_WRITE_HIGH: u64 = 8;
+    const CMD_STAGE2_VERIFY_HIGH: u64 = 9;
+    const SCRATCH_256_MIB: usize = 256 << 20;
+
+    let elf = compile_hvf_paused_guest(false, true);
+    let timeout = Duration::from_secs(10);
+    let echoes = Arc::new(AtomicUsize::new(0));
+
+    let mut src = SandboxBuilder::from_bytes(elf.clone())
+        .num_vcpus(4)
+        .unwrap()
+        .scratch_size(SCRATCH_256_MIB)
+        .host_functions(make_host_funcs(echoes.clone()))
+        .build_hvf_smp(timeout)
+        .unwrap();
+
+    assert_eq!(
+        call_pair(&mut src, CMD_STAGE2_WRITE_HIGH),
+        (1, SCRATCH_256_MIB as u64)
+    );
+
+    let t_pause = Instant::now();
+    let paused = src.pause_smp().unwrap();
+    let pause_us = t_pause.elapsed().as_micros();
+    let (_, _, sparse_scratch_bytes) = paused.serialized_byte_sizes().unwrap();
+    assert!(
+        sparse_scratch_bytes < (4 << 20),
+        "256 MiB sparse scratch should elide unpopulated pages, got {sparse_scratch_bytes} B"
+    );
+    drop(src);
+
+    let t_restore = Instant::now();
+    let mut dst = SandboxBuilder::from_bytes(elf)
+        .num_vcpus(4)
+        .unwrap()
+        .scratch_size(SCRATCH_256_MIB)
+        .host_functions(make_host_funcs(echoes))
+        .restore_paused_smp(paused, timeout, None, false)
+        .unwrap();
+    let restore_us = t_restore.elapsed().as_micros();
+
+    assert_eq!(
+        call_pair(&mut dst, CMD_STAGE2_VERIFY_HIGH),
+        (0x5354_4147_4532_0001, 0x5354_4147_4532_0002),
+        "HVF Stage-2-only high scratch writes must be preserved across mincore pause + cold restore"
+    );
+
+    let t_move = Instant::now();
+    dst.move_smp().unwrap();
+    let move_us = t_move.elapsed().as_micros();
+    assert_eq!(
+        call_pair(&mut dst, CMD_STAGE2_VERIFY_HIGH),
+        (0x5354_4147_4532_0001, 0x5354_4147_4532_0002),
+        "HVF Stage-2-only high scratch writes must survive move_smp"
+    );
+
+    // Phase 2: 56 MiB populated (`55 MiB` payload + tables/arena) + 200 MiB unpopulated (`python-boot` scale).
+    assert_eq!(
+        call_pair(&mut dst, (55u64 << 32) | CMD_STAGE2_WRITE_HIGH),
+        (1, SCRATCH_256_MIB as u64)
+    );
+    let t_pause56 = Instant::now();
+    let paused56 = dst.pause_smp().unwrap();
+    let pause56_us = t_pause56.elapsed().as_micros();
+    let (_, _, scratch56_bytes) = paused56.serialized_byte_sizes().unwrap();
+    let t_resume56 = Instant::now();
+    dst.resume_paused_smp(paused56).unwrap();
+    let resume56_us = t_resume56.elapsed().as_micros();
+    let t_move56 = Instant::now();
+    dst.move_smp().unwrap();
+    let move56_us = t_move56.elapsed().as_micros();
+    assert_eq!(
+        call_pair(&mut dst, (55u64 << 32) | CMD_STAGE2_VERIFY_HIGH),
+        (0x5354_4147_4532_0001, 0x5354_4147_4532_0002)
+    );
+    eprintln!(
+        "HVF 256 MiB [sparse {sparse_scratch_bytes} B]: pause={pause_us} us, restore={restore_us} us, move={move_us} us | [56 MiB/{scratch56_bytes} B]: pause={pause56_us} us, resume={resume56_us} us, move={move56_us} us"
+    );
 }

@@ -13,6 +13,7 @@ use hyperlight_common::outb::{OutBAction, VmAction};
 use hyperlight_common::version_note::FEATURE_SMP;
 use hyperlight_common::vmem::PAGE_SIZE;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use crate::mem::layout::SandboxMemoryLayout;
@@ -529,578 +530,990 @@ pub(crate) fn premark_slot_dirty_pages(
     Ok(())
 }
 
-/// Canonical wire magic for [`SparsePageBlob`] (`"HLSPB01\0"`).
-pub(crate) const SPARSE_BLOB_MAGIC: [u8; 8] = *b"HLSPB01\0";
-/// Byte length of the canonical [`SparsePageBlob`] wire header (`magic + total_len + run_count + reserved`).
-pub(crate) const SPARSE_BLOB_HEADER_LEN: usize = 24;
+mod sparse_blob {
+    use hyperlight_common::vmem::PAGE_SIZE;
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
 
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-const ZERO_PAGE: [u8; PAGE_SIZE] = [0u8; PAGE_SIZE];
+    use crate::{HyperlightError, Result};
 
-/// Fast cacheline-batched zero check over `bytes` with zero `unsafe`.
-#[inline]
-pub(crate) fn is_all_zero_slice(bytes: &[u8]) -> bool {
-    let (blocks, tail) = bytes.as_chunks::<64>();
-    for block in blocks {
-        let mut acc = 0u64;
-        let (words, _) = block.as_chunks::<8>();
-        for word in words {
-            acc |= u64::from_ne_bytes(*word);
-        }
-        if acc != 0 {
-            return false;
-        }
-    }
-    let (words, rem) = tail.as_chunks::<8>();
-    for word in words {
-        if u64::from_ne_bytes(*word) != 0 {
-            return false;
-        }
-    }
-    rem.iter().all(|&b| b == 0)
-}
+    /// Canonical wire magic for [`SparsePageBlob`] (`"HLSPB01\0"`).
+    pub(super) const SPARSE_BLOB_MAGIC: [u8; 8] = *b"HLSPB01\0";
+    /// Byte length of the canonical [`SparsePageBlob`] wire header (`magic + total_len + run_count + reserved`).
+    pub(crate) const SPARSE_BLOB_HEADER_LEN: usize = 24;
 
-/// Contiguous run of non-zero 4 KiB pages (plus optional final partial tail page) inside [`SparsePageBlob`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SparsePageRun {
-    pub start_page: u32,
-    pub page_count: u32,
-}
+    #[cfg_attr(
+        not(any(
+            test,
+            all(kvm, target_arch = "x86_64"),
+            all(mshv3, target_arch = "x86_64"),
+            all(hvf, target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    pub(super) const ZERO_PAGE: [u8; PAGE_SIZE] = [0u8; PAGE_SIZE];
 
-/// Canonical sparse 4 KiB page-run payload for stopped-machine image and scratch memory.
-///
-/// Adjacent non-zero pages are coalesced into strictly non-adjacent monotonic runs
-/// (`prev_end < next.start_page`), and all-zero pages are elided from both `runs` and `nonzero_bytes`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SparsePageBlob {
-    total_len: usize,
-    runs: Box<[SparsePageRun]>,
-    nonzero_bytes: Box<[u8]>,
-}
-
-/// Streaming single-pass builder for [`SparsePageBlob`].
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-pub(crate) struct SparsePageBuilder {
-    total_len: usize,
-    consumed_len: usize,
-    page_idx: u32,
-    partial: [u8; PAGE_SIZE],
-    partial_len: usize,
-    runs: Vec<SparsePageRun>,
-    nonzero_bytes: Vec<u8>,
-}
-
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-impl SparsePageBuilder {
-    pub(crate) fn new(total_len: usize) -> Result<Self> {
-        let full = total_len / PAGE_SIZE;
-        let tail = usize::from(!total_len.is_multiple_of(PAGE_SIZE));
-        let total_pages = full
-            .checked_add(tail)
-            .ok_or(HyperlightError::InvalidPausedMachine {
-                reason: "sparse page blob total_len overflows page count",
-            })?;
-        if total_pages > u32::MAX as usize {
-            return Err(HyperlightError::InvalidPausedMachine {
-                reason: "sparse page blob exceeds u32 page index limit",
-            });
-        }
-        Ok(Self {
-            total_len,
-            consumed_len: 0,
-            page_idx: 0,
-            partial: [0u8; PAGE_SIZE],
-            partial_len: 0,
-            runs: Vec::new(),
-            nonzero_bytes: Vec::new(),
-        })
-    }
-
+    /// Fast cacheline-batched zero check over `bytes` with zero `unsafe`.
     #[inline]
-    fn push_page(&mut self, page: &[u8]) {
-        let idx = self.page_idx;
-        self.page_idx = self.page_idx.saturating_add(1);
-        if is_all_zero_slice(page) {
-            return;
-        }
-        if let Some(last) = self.runs.last_mut()
-            && last.start_page + last.page_count == idx
-        {
-            last.page_count += 1;
-        } else {
-            self.runs.push(SparsePageRun {
-                start_page: idx,
-                page_count: 1,
-            });
-        }
-        self.nonzero_bytes.extend_from_slice(page);
-    }
-
-    pub(crate) fn push_slice(&mut self, mut bytes: &[u8]) -> Result<()> {
-        let next_consumed = self.consumed_len.checked_add(bytes.len()).ok_or(
-            HyperlightError::InvalidPausedMachine {
-                reason: "sparse page builder input overflows total_len",
-            },
-        )?;
-        if next_consumed > self.total_len {
-            return Err(HyperlightError::InvalidPausedMachine {
-                reason: "sparse page builder input exceeds total_len",
-            });
-        }
-        self.consumed_len = next_consumed;
-
-        if self.partial_len != 0 {
-            let need = PAGE_SIZE - self.partial_len;
-            let take = need.min(bytes.len());
-            self.partial[self.partial_len..self.partial_len + take].copy_from_slice(&bytes[..take]);
-            self.partial_len += take;
-            bytes = &bytes[take..];
-            if self.partial_len == PAGE_SIZE {
-                let full = self.partial;
-                self.partial_len = 0;
-                self.push_page(&full);
+    pub(crate) fn is_all_zero_slice(bytes: &[u8]) -> bool {
+        let (blocks, tail) = bytes.as_chunks::<64>();
+        for block in blocks {
+            let mut acc = 0u64;
+            let (words, _) = block.as_chunks::<8>();
+            for word in words {
+                acc |= u64::from_ne_bytes(*word);
+            }
+            if acc != 0 {
+                return false;
             }
         }
-
-        let (chunks, rem) = bytes.as_chunks::<PAGE_SIZE>();
-        for page in chunks {
-            self.push_page(page);
-        }
-        if !rem.is_empty() {
-            self.partial[..rem.len()].copy_from_slice(rem);
-            self.partial_len = rem.len();
-        }
-        Ok(())
-    }
-
-    pub(crate) fn finish(mut self) -> Result<SparsePageBlob> {
-        if self.consumed_len != self.total_len {
-            return Err(HyperlightError::InvalidPausedMachine {
-                reason: "sparse page builder finished before total_len",
-            });
-        }
-        if self.partial_len != 0 {
-            let len = self.partial_len;
-            let tail = self.partial;
-            self.partial_len = 0;
-            self.push_page(&tail[..len]);
-        }
-        let blob = SparsePageBlob {
-            total_len: self.total_len,
-            runs: self.runs.into_boxed_slice(),
-            nonzero_bytes: self.nonzero_bytes.into_boxed_slice(),
-        };
-        blob.validate()?;
-        Ok(blob)
-    }
-}
-
-/// Monotonic page cursor over a validated [`SparsePageBlob`].
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-pub(crate) struct SparsePageCursor<'a> {
-    blob: &'a SparsePageBlob,
-    total_pages: usize,
-    run_idx: usize,
-    run_nz_offset: usize,
-    last_page: Option<usize>,
-}
-
-#[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-impl<'a> SparsePageCursor<'a> {
-    /// Return `Some(page_bytes)` if `abs_page` is non-zero, or `None` if elided (all-zero).
-    /// Rejects non-monotonic `abs_page` queries.
-    pub(crate) fn page_bytes(&mut self, abs_page: usize) -> Result<Option<&'a [u8]>> {
-        if abs_page >= self.total_pages {
-            return Err(HyperlightError::InvalidPausedMachine {
-                reason: "sparse page cursor page index out of bounds",
-            });
-        }
-        if self.last_page.is_some_and(|prev| abs_page < prev) {
-            return Err(HyperlightError::InvalidPausedMachine {
-                reason: "sparse page cursor requires non-decreasing page order",
-            });
-        }
-        self.last_page = Some(abs_page);
-        while self.run_idx < self.blob.runs.len() {
-            let run = self.blob.runs[self.run_idx];
-            let end_page = (run.start_page as usize) + (run.page_count as usize);
-            if end_page <= abs_page {
-                self.run_nz_offset += self.blob.run_byte_range(run)?.len();
-                self.run_idx += 1;
-            } else {
-                break;
+        let (words, rem) = tail.as_chunks::<8>();
+        for word in words {
+            if u64::from_ne_bytes(*word) != 0 {
+                return false;
             }
         }
-        if self.run_idx >= self.blob.runs.len() {
-            return Ok(None);
-        }
-        let run = self.blob.runs[self.run_idx];
-        let start_page = run.start_page as usize;
-        if abs_page < start_page {
-            return Ok(None);
-        }
-        let page_in_run = abs_page - start_page;
-        let nz_start = self.run_nz_offset + page_in_run * PAGE_SIZE;
-        let page_len = (self.blob.total_len - abs_page * PAGE_SIZE).min(PAGE_SIZE);
-        Ok(Some(
-            &self.blob.nonzero_bytes[nz_start..nz_start + page_len],
-        ))
-    }
-}
-
-impl SparsePageBlob {
-    /// Scan `bytes` in a single pass of 4 KiB pages, eliding all-zero pages and coalescing runs.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-    pub(crate) fn from_slice(bytes: &[u8]) -> Result<Self> {
-        let mut builder = SparsePageBuilder::new(bytes.len())?;
-        builder.push_slice(bytes)?;
-        builder.finish()
+        rem.iter().all(|&b| b == 0)
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_raw_parts_unchecked(
+    fn compute_sparse_parts_sha256(
         total_len: usize,
-        runs: Vec<SparsePageRun>,
-        nonzero_bytes: Vec<u8>,
-    ) -> Self {
-        Self {
-            total_len,
-            runs: runs.into_boxed_slice(),
-            nonzero_bytes: nonzero_bytes.into_boxed_slice(),
-        }
-    }
-
-    /// Logical uncompressed byte length of the represented memory region.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-    pub(crate) fn total_len(&self) -> usize {
-        self.total_len
-    }
-
-    /// Yield 4 KiB-aligned `(gpa, byte_len)` spans for each full-page non-zero
-    /// run relative to 4 KiB-aligned `base_gpa`.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-    pub(crate) fn nonzero_gpa_ranges(
-        &self,
-        base_gpa: u64,
-    ) -> impl Iterator<Item = (u64, usize)> + '_ {
-        let total_len = if base_gpa.is_multiple_of(PAGE_SIZE as u64) {
-            self.total_len
-        } else {
-            0
-        };
-        self.runs.iter().filter_map(move |run| {
-            let byte_off = (run.start_page as usize).checked_mul(PAGE_SIZE)?;
-            let max_rem = total_len.checked_sub(byte_off)?;
-            let run_len = ((run.page_count as usize)
-                .checked_mul(PAGE_SIZE)?
-                .min(max_rem))
-                & !(PAGE_SIZE - 1);
-            if run_len == 0 {
-                return None;
-            }
-            let run_gpa = base_gpa.checked_add(byte_off as u64)?;
-            Some((run_gpa, run_len))
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn runs(&self) -> &[SparsePageRun] {
-        &self.runs
-    }
-
-    #[cfg(test)]
-    pub(crate) fn nonzero_page_count(&self) -> usize {
-        self.runs.iter().map(|r| r.page_count as usize).sum()
-    }
-
-    /// Total byte length of the canonical wire encoding (`24 + runs.len() * 8 + nonzero_bytes.len()`).
-    pub(crate) fn serialized_byte_size(&self) -> usize {
-        SPARSE_BLOB_HEADER_LEN + self.runs.len() * 8 + self.nonzero_bytes.len()
-    }
-
-    fn total_pages_checked(&self) -> Result<usize> {
-        let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
-        let full = self.total_len / PAGE_SIZE;
-        let tail = usize::from(!self.total_len.is_multiple_of(PAGE_SIZE));
-        let total_pages = full
-            .checked_add(tail)
-            .ok_or_else(|| invalid("sparse page blob total_len overflows page count"))?;
-        if total_pages > u32::MAX as usize {
-            return Err(invalid("sparse page blob exceeds u32 page index limit"));
-        }
-        Ok(total_pages)
-    }
-
-    fn run_byte_range(&self, run: SparsePageRun) -> Result<std::ops::Range<usize>> {
-        let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
-        if run.page_count == 0 {
-            return Err(invalid("sparse page run has zero page_count"));
-        }
-        let total_pages = self.total_pages_checked()?;
-        let start = run.start_page as usize;
-        let end_page = start
-            .checked_add(run.page_count as usize)
-            .ok_or_else(|| invalid("sparse page run overflows page index"))?;
-        if end_page > total_pages {
-            return Err(invalid("sparse page run exceeds total_len"));
-        }
-        let start_byte = start
-            .checked_mul(PAGE_SIZE)
-            .ok_or_else(|| invalid("sparse page run start byte overflows"))?;
-        let end_byte = if end_page == total_pages {
-            self.total_len
-        } else {
-            end_page
-                .checked_mul(PAGE_SIZE)
-                .ok_or_else(|| invalid("sparse page run end byte overflows"))?
-        };
-        Ok(start_byte..end_byte)
-    }
-
-    /// Validate canonical run ordering, non-adjacency, bounds, byte-length sum, and non-zero chunks.
-    pub(crate) fn validate(&self) -> Result<()> {
-        let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
-        let _total_pages = self.total_pages_checked()?;
-        if self.runs.len() > u32::MAX as usize {
-            return Err(invalid("sparse page blob run count exceeds u32 limit"));
-        }
-        let mut prev_end: Option<usize> = None;
-        let mut expected_nz = 0usize;
-        for &run in &*self.runs {
-            let start = run.start_page as usize;
-            if let Some(pe) = prev_end
-                && pe >= start
-            {
-                return Err(invalid(
-                    "sparse page runs are not strictly monotonic and coalesced",
-                ));
-            }
-            let byte_range = self.run_byte_range(run)?;
-            let next_nz = expected_nz
-                .checked_add(byte_range.len())
-                .ok_or_else(|| invalid("sparse page blob nonzero byte length overflows"))?;
-            let slice = self
-                .nonzero_bytes
-                .get(expected_nz..next_nz)
-                .ok_or_else(|| invalid("sparse page blob nonzero_bytes truncated"))?;
-            for chunk in slice.chunks(PAGE_SIZE) {
-                if is_all_zero_slice(chunk) {
-                    return Err(invalid(
-                        "sparse page run contains non-canonical all-zero page",
-                    ));
-                }
-            }
-            expected_nz = next_nz;
-            prev_end = Some(start + run.page_count as usize);
-        }
-        if expected_nz != self.nonzero_bytes.len() {
-            return Err(invalid("sparse page blob nonzero_bytes length mismatch"));
-        }
-        self.runs
-            .len()
-            .checked_mul(8)
-            .and_then(|r| SPARSE_BLOB_HEADER_LEN.checked_add(r))
-            .and_then(|h| h.checked_add(self.nonzero_bytes.len()))
-            .ok_or_else(|| invalid("sparse page blob serialized size overflows"))?;
-        Ok(())
-    }
-
-    /// Validate structural invariants and check `self.total_len == expected_len`.
-    pub(crate) fn validate_with_len(&self, expected_len: usize) -> Result<()> {
-        if self.total_len != expected_len {
-            return Err(HyperlightError::InvalidPausedMachine {
-                reason: "sparse page blob total_len does not match destination",
-            });
-        }
-        self.validate()
-    }
-
-    /// Compute canonical SHA-256 over `(SPARSE_BLOB_MAGIC, total_len, runs, nonzero_bytes)` without allocation.
-    pub(crate) fn compute_sha256(&self) -> [u8; 32] {
+        runs: &[SparsePageRun],
+        nonzero_bytes: &[u8],
+    ) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(SPARSE_BLOB_MAGIC);
-        hasher.update((self.total_len as u64).to_le_bytes());
-        hasher.update((self.runs.len() as u32).to_le_bytes());
+        hasher.update((total_len as u64).to_le_bytes());
+        hasher.update((runs.len() as u32).to_le_bytes());
         hasher.update(0u32.to_le_bytes());
-        for run in &*self.runs {
+        for run in runs {
             hasher.update(run.start_page.to_le_bytes());
             hasher.update(run.page_count.to_le_bytes());
         }
-        hasher.update(&self.nonzero_bytes);
+        hasher.update(nonzero_bytes);
         hasher.finalize().into()
     }
 
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-    pub(crate) fn cursor(&self) -> Result<SparsePageCursor<'_>> {
-        self.validate()?;
-        let total_pages = self.total_pages_checked()?;
-        Ok(SparsePageCursor {
-            blob: self,
-            total_pages,
-            run_idx: 0,
-            run_nz_offset: 0,
-            last_page: None,
-        })
+    /// Contiguous run of non-zero 4 KiB pages (plus optional final partial tail page) inside [`SparsePageBlob`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct SparsePageRun {
+        pub start_page: u32,
+        pub page_count: u32,
     }
 
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-    fn apply_to_slice(&self, dst: &mut [u8], dst_is_fresh_zeroed: bool) -> Result<()> {
-        self.validate_with_len(dst.len())?;
-        let mut dst_cursor = 0usize;
-        let mut src_cursor = 0usize;
-        for &run in &*self.runs {
-            let range = self.run_byte_range(run)?;
-            if !dst_is_fresh_zeroed && dst_cursor < range.start {
-                dst[dst_cursor..range.start].fill(0);
+    /// Canonical sparse 4 KiB page-run payload for stopped-machine image and scratch memory.
+    ///
+    /// Adjacent non-zero pages are coalesced into strictly non-adjacent monotonic runs
+    /// (`prev_end < next.start_page`), all-zero pages are elided from both `runs` and
+    /// `nonzero_bytes`, and `sha256` is computed once at construction or wire decode.
+    #[derive(Clone, Debug)]
+    pub(crate) struct SparsePageBlob {
+        total_len: usize,
+        runs: Box<[SparsePageRun]>,
+        nonzero_bytes: Box<[u8]>,
+        sha256: [u8; 32],
+        validated: bool,
+    }
+
+    impl PartialEq for SparsePageBlob {
+        fn eq(&self, other: &Self) -> bool {
+            self.total_len == other.total_len
+                && self.sha256 == other.sha256
+                && self.runs == other.runs
+                && self.nonzero_bytes == other.nonzero_bytes
+        }
+    }
+
+    impl Eq for SparsePageBlob {}
+
+    /// Streaming single-pass builder for [`SparsePageBlob`].
+    #[cfg_attr(
+        not(any(
+            test,
+            all(kvm, target_arch = "x86_64"),
+            all(mshv3, target_arch = "x86_64"),
+            all(hvf, target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) struct SparsePageBuilder {
+        total_len: usize,
+        consumed_len: usize,
+        page_idx: u32,
+        partial: [u8; PAGE_SIZE],
+        partial_len: usize,
+        runs: Vec<SparsePageRun>,
+        nonzero_bytes: Vec<u8>,
+    }
+
+    #[cfg_attr(
+        not(any(
+            test,
+            all(kvm, target_arch = "x86_64"),
+            all(mshv3, target_arch = "x86_64"),
+            all(hvf, target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    impl SparsePageBuilder {
+        pub(crate) fn new(total_len: usize) -> Result<Self> {
+            let full = total_len / PAGE_SIZE;
+            let tail = usize::from(!total_len.is_multiple_of(PAGE_SIZE));
+            let total_pages =
+                full.checked_add(tail)
+                    .ok_or(HyperlightError::InvalidPausedMachine {
+                        reason: "sparse page blob total_len overflows page count",
+                    })?;
+            if total_pages > u32::MAX as usize {
+                return Err(HyperlightError::InvalidPausedMachine {
+                    reason: "sparse page blob exceeds u32 page index limit",
+                });
             }
-            let len = range.len();
-            dst[range.clone()].copy_from_slice(&self.nonzero_bytes[src_cursor..src_cursor + len]);
-            dst_cursor = range.end;
-            src_cursor += len;
+            Ok(Self {
+                total_len,
+                consumed_len: 0,
+                page_idx: 0,
+                partial: [0u8; PAGE_SIZE],
+                partial_len: 0,
+                runs: Vec::new(),
+                nonzero_bytes: Vec::new(),
+            })
         }
-        if !dst_is_fresh_zeroed && dst_cursor < dst.len() {
-            dst[dst_cursor..].fill(0);
-        }
-        Ok(())
-    }
 
-    /// Materialize only non-zero runs onto a fresh OS-zeroed mapping (`ExclusiveSharedMemory::new`),
-    /// avoiding page-faulting elided zero pages into host RSS.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-    pub(crate) fn apply_to_fresh_zeroed(&self, dst: &mut [u8]) -> Result<()> {
-        self.apply_to_slice(dst, true)
-    }
-
-    /// Materialize onto a reused or pre-populated slice, explicitly zeroing all gaps between runs
-    /// so stale pre-move bytes in now-zero pages never survive.
-    #[cfg(test)]
-    pub(crate) fn apply_overwriting(&self, dst: &mut [u8]) -> Result<()> {
-        self.apply_to_slice(dst, false)
-    }
-
-    /// Materialize non-zero sub-ranges intersecting `src_range` onto a fresh OS-zeroed slice `dst`.
-    #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
-    pub(crate) fn apply_range_to_fresh_zeroed(
-        &self,
-        src_range: std::ops::Range<usize>,
-        dst: &mut [u8],
-    ) -> Result<()> {
-        let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
-        self.validate()?;
-        if src_range.start > src_range.end
-            || src_range.end > self.total_len
-            || dst.len() != src_range.len()
-            || !src_range.start.is_multiple_of(PAGE_SIZE)
-            || (src_range.end != self.total_len && !src_range.end.is_multiple_of(PAGE_SIZE))
-        {
-            return Err(invalid("invalid sparse sub-range bounds"));
-        }
-        let mut nz_off = 0usize;
-        for &run in &*self.runs {
-            let run_bytes = self.run_byte_range(run)?;
-            let run_len = run_bytes.len();
-            let ov_start = run_bytes.start.max(src_range.start);
-            let ov_end = run_bytes.end.min(src_range.end);
-            if ov_start < ov_end {
-                let rel_in_run = ov_start - run_bytes.start;
-                let rel_in_dst = ov_start - src_range.start;
-                let ov_len = ov_end - ov_start;
-                dst[rel_in_dst..rel_in_dst + ov_len].copy_from_slice(
-                    &self.nonzero_bytes[nz_off + rel_in_run..nz_off + rel_in_run + ov_len],
-                );
+        #[inline]
+        fn push_page(&mut self, page: &[u8]) {
+            let idx = self.page_idx;
+            self.page_idx = self.page_idx.saturating_add(1);
+            if is_all_zero_slice(page) {
+                return;
             }
-            nz_off += run_len;
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read_exact_at(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
-        let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
-        self.validate()?;
-        let end = offset
-            .checked_add(dst.len())
-            .ok_or_else(|| invalid("sparse read offset overflows"))?;
-        if end > self.total_len {
-            return Err(invalid("sparse read exceeds total_len"));
-        }
-        if dst.is_empty() {
-            return Ok(());
-        }
-        let mut cursor = self.cursor()?;
-        let mut pos = offset;
-        while pos < end {
-            let abs_page = pos / PAGE_SIZE;
-            let in_page = pos % PAGE_SIZE;
-            let page_end = ((abs_page + 1) * PAGE_SIZE).min(self.total_len);
-            let take = (page_end - pos).min(end - pos);
-            let out = &mut dst[pos - offset..pos - offset + take];
-            match cursor.page_bytes(abs_page)? {
-                Some(live_page) => out.copy_from_slice(&live_page[in_page..in_page + take]),
-                None => out.fill(0),
+            if let Some(last) = self.runs.last_mut()
+                && last.start_page + last.page_count == idx
+            {
+                last.page_count += 1;
+            } else {
+                self.runs.push(SparsePageRun {
+                    start_page: idx,
+                    page_count: 1,
+                });
             }
-            pos += take;
+            self.nonzero_bytes.extend_from_slice(page);
         }
-        Ok(())
+
+        #[cfg_attr(
+            not(any(
+                all(target_os = "linux", not(any(miri, loom))),
+                all(target_os = "macos", not(any(miri, loom)))
+            )),
+            allow(dead_code)
+        )]
+        fn skip_zero_pages(&mut self, page_count: usize) -> Result<()> {
+            if page_count == 0 {
+                return Ok(());
+            }
+            if self.partial_len != 0 {
+                return Err(HyperlightError::InvalidPausedMachine {
+                    reason: "sparse page builder cannot skip pages with a partial page buffered",
+                });
+            }
+            let skip_bytes =
+                page_count
+                    .checked_mul(PAGE_SIZE)
+                    .ok_or(HyperlightError::InvalidPausedMachine {
+                        reason: "sparse page builder zero-page skip overflows byte length",
+                    })?;
+            let next_consumed = self.consumed_len.checked_add(skip_bytes).ok_or(
+                HyperlightError::InvalidPausedMachine {
+                    reason: "sparse page builder input overflows total_len",
+                },
+            )?;
+            if next_consumed > self.total_len {
+                return Err(HyperlightError::InvalidPausedMachine {
+                    reason: "sparse page builder input exceeds total_len",
+                });
+            }
+            let skip_u32 =
+                u32::try_from(page_count).map_err(|_| HyperlightError::InvalidPausedMachine {
+                    reason: "sparse page builder zero-page skip exceeds u32 page index limit",
+                })?;
+            self.page_idx = self.page_idx.checked_add(skip_u32).ok_or(
+                HyperlightError::InvalidPausedMachine {
+                    reason: "sparse page blob exceeds u32 page index limit",
+                },
+            )?;
+            self.consumed_len = next_consumed;
+            Ok(())
+        }
+
+        pub(crate) fn push_slice(&mut self, mut bytes: &[u8]) -> Result<()> {
+            let next_consumed = self.consumed_len.checked_add(bytes.len()).ok_or(
+                HyperlightError::InvalidPausedMachine {
+                    reason: "sparse page builder input overflows total_len",
+                },
+            )?;
+            if next_consumed > self.total_len {
+                return Err(HyperlightError::InvalidPausedMachine {
+                    reason: "sparse page builder input exceeds total_len",
+                });
+            }
+            self.consumed_len = next_consumed;
+
+            if self.partial_len != 0 {
+                let need = PAGE_SIZE - self.partial_len;
+                let take = need.min(bytes.len());
+                self.partial[self.partial_len..self.partial_len + take]
+                    .copy_from_slice(&bytes[..take]);
+                self.partial_len += take;
+                bytes = &bytes[take..];
+                if self.partial_len == PAGE_SIZE {
+                    let full = self.partial;
+                    self.partial_len = 0;
+                    self.push_page(&full);
+                }
+            }
+
+            let (chunks, rem) = bytes.as_chunks::<PAGE_SIZE>();
+            for page in chunks {
+                self.push_page(page);
+            }
+            if !rem.is_empty() {
+                self.partial[..rem.len()].copy_from_slice(rem);
+                self.partial_len = rem.len();
+            }
+            Ok(())
+        }
+
+        pub(crate) fn finish(mut self) -> Result<SparsePageBlob> {
+            if self.consumed_len != self.total_len {
+                return Err(HyperlightError::InvalidPausedMachine {
+                    reason: "sparse page builder finished before total_len",
+                });
+            }
+            if self.partial_len != 0 {
+                let len = self.partial_len;
+                let tail = self.partial;
+                self.partial_len = 0;
+                self.push_page(&tail[..len]);
+            }
+            let runs = self.runs.into_boxed_slice();
+            let nonzero_bytes = self.nonzero_bytes.into_boxed_slice();
+            let sha256 = compute_sparse_parts_sha256(self.total_len, &runs, &nonzero_bytes);
+            let mut blob = SparsePageBlob {
+                total_len: self.total_len,
+                runs,
+                nonzero_bytes,
+                sha256,
+                validated: false,
+            };
+            blob.validate_structural()?;
+            blob.validated = true;
+            Ok(blob)
+        }
     }
 
-    #[cfg(test)]
-    pub(crate) fn to_wire_bytes(&self) -> Result<Vec<u8>> {
-        self.validate()?;
-        let mut out = Vec::with_capacity(self.serialized_byte_size());
-        out.extend_from_slice(&SPARSE_BLOB_MAGIC);
-        out.extend_from_slice(&(self.total_len as u64).to_le_bytes());
-        out.extend_from_slice(&(self.runs.len() as u32).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        for run in &*self.runs {
-            out.extend_from_slice(&run.start_page.to_le_bytes());
-            out.extend_from_slice(&run.page_count.to_le_bytes());
-        }
-        out.extend_from_slice(&self.nonzero_bytes);
-        Ok(out)
+    /// Monotonic page cursor over a validated [`SparsePageBlob`].
+    #[cfg_attr(
+        not(any(
+            test,
+            all(kvm, target_arch = "x86_64"),
+            all(mshv3, target_arch = "x86_64"),
+            all(hvf, target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) struct SparsePageCursor<'a> {
+        blob: &'a SparsePageBlob,
+        total_pages: usize,
+        run_idx: usize,
+        run_nz_offset: usize,
+        last_page: Option<usize>,
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_wire_bytes(wire: &[u8]) -> Result<Self> {
-        let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
-        if wire.len() < SPARSE_BLOB_HEADER_LEN {
-            return Err(invalid("sparse page blob header truncated"));
+    #[cfg_attr(
+        not(any(
+            test,
+            all(kvm, target_arch = "x86_64"),
+            all(mshv3, target_arch = "x86_64"),
+            all(hvf, target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    impl<'a> SparsePageCursor<'a> {
+        /// Return `Some(page_bytes)` if `abs_page` is non-zero, or `None` if elided (all-zero).
+        /// Rejects non-monotonic `abs_page` queries.
+        pub(crate) fn page_bytes(&mut self, abs_page: usize) -> Result<Option<&'a [u8]>> {
+            if abs_page >= self.total_pages {
+                return Err(HyperlightError::InvalidPausedMachine {
+                    reason: "sparse page cursor page index out of bounds",
+                });
+            }
+            if self.last_page.is_some_and(|prev| abs_page < prev) {
+                return Err(HyperlightError::InvalidPausedMachine {
+                    reason: "sparse page cursor requires non-decreasing page order",
+                });
+            }
+            self.last_page = Some(abs_page);
+            while self.run_idx < self.blob.runs.len() {
+                let run = self.blob.runs[self.run_idx];
+                let end_page = (run.start_page as usize) + (run.page_count as usize);
+                if end_page <= abs_page {
+                    self.run_nz_offset += self.blob.run_byte_range(run)?.len();
+                    self.run_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.run_idx >= self.blob.runs.len() {
+                return Ok(None);
+            }
+            let run = self.blob.runs[self.run_idx];
+            let start_page = run.start_page as usize;
+            if abs_page < start_page {
+                return Ok(None);
+            }
+            let page_in_run = abs_page - start_page;
+            let nz_start = self.run_nz_offset + page_in_run * PAGE_SIZE;
+            let page_len = (self.blob.total_len - abs_page * PAGE_SIZE).min(PAGE_SIZE);
+            Ok(Some(
+                &self.blob.nonzero_bytes[nz_start..nz_start + page_len],
+            ))
         }
-        if wire[..8] != SPARSE_BLOB_MAGIC {
-            return Err(invalid("sparse page blob magic mismatch"));
+    }
+
+    impl SparsePageBlob {
+        /// Scan `bytes` in a single pass of 4 KiB pages, eliding all-zero pages and coalescing runs.
+        #[cfg_attr(
+            not(any(
+                test,
+                all(kvm, target_arch = "x86_64"),
+                all(mshv3, target_arch = "x86_64"),
+                all(hvf, target_arch = "aarch64")
+            )),
+            allow(dead_code)
+        )]
+        pub(crate) fn from_slice(bytes: &[u8]) -> Result<Self> {
+            let mut builder = SparsePageBuilder::new(bytes.len())?;
+            builder.push_slice(bytes)?;
+            builder.finish()
         }
-        let total_len = usize::try_from(u64::from_le_bytes(wire[8..16].try_into().unwrap()))
-            .map_err(|_| invalid("sparse page blob total_len overflows usize"))?;
-        let run_count = u32::from_le_bytes(wire[16..20].try_into().unwrap()) as usize;
-        let reserved = u32::from_le_bytes(wire[20..24].try_into().unwrap());
-        if reserved != 0 {
-            return Err(invalid("sparse page blob nonzero reserved header field"));
+
+        /// Capture canonical sparse 4 KiB page runs from an anonymous demand-zero host mapping
+        /// (`ExclusiveSharedMemory` or `FrozenScratch`), skipping uninstantiated host pages
+        /// without faulting them into RSS.
+        ///
+        /// Falls back to [`Self::from_slice`] under Miri/Loom, on platforms without residency
+        /// introspection, or whenever `bytes` is not aligned to the runtime host page size.
+        #[cfg_attr(
+            not(any(
+                test,
+                all(kvm, target_arch = "x86_64"),
+                all(mshv3, target_arch = "x86_64"),
+                all(hvf, target_arch = "aarch64")
+            )),
+            allow(dead_code)
+        )]
+        pub(crate) fn from_host_aligned_slice(bytes: &[u8]) -> Result<Self> {
+            if bytes.is_empty() || cfg!(any(miri, loom)) {
+                return Self::from_slice(bytes);
+            }
+            let host_page = page_size::get();
+            if host_page == 0
+                || !host_page.is_multiple_of(PAGE_SIZE)
+                || !(bytes.as_ptr() as usize).is_multiple_of(host_page)
+                || !bytes.len().is_multiple_of(host_page)
+            {
+                return Self::from_slice(bytes);
+            }
+            if let Some(res) = Self::from_host_aligned_slice_os(bytes, host_page) {
+                return res;
+            }
+            Self::from_slice(bytes)
         }
-        let runs_bytes = run_count
-            .checked_mul(8)
-            .and_then(|n| SPARSE_BLOB_HEADER_LEN.checked_add(n))
-            .ok_or_else(|| invalid("sparse page blob run table overflows"))?;
-        if wire.len() < runs_bytes {
-            return Err(invalid("sparse page blob run table truncated"));
+
+        #[cfg(all(target_os = "linux", not(any(miri, loom))))]
+        fn from_host_aligned_slice_os(bytes: &[u8], host_page: usize) -> Option<Result<Self>> {
+            use std::os::unix::fs::FileExt;
+
+            const PAGEMAP_POPULATED_MASK: u64 = (1u64 << 63) | (1u64 << 62);
+            const CHUNK_ENTRIES: usize = 4096;
+
+            let host_pages = bytes.len() / host_page;
+            let guest_pages_per_host = host_page / PAGE_SIZE;
+            let first_vpn = (bytes.as_ptr() as usize) / host_page;
+            let base_pagemap_off = u64::try_from(first_vpn).ok()?.checked_mul(8)?;
+            let total_pm_bytes = u64::try_from(host_pages).ok()?.checked_mul(8)?;
+            let end_pagemap_off = base_pagemap_off.checked_add(total_pm_bytes)?;
+            let _ = i64::try_from(end_pagemap_off).ok()?;
+
+            let file = std::fs::File::open("/proc/self/pagemap").ok()?;
+            let mut builder = match SparsePageBuilder::new(bytes.len()) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
+            let mut raw_buf = [0u8; CHUNK_ENTRIES * 8];
+            let mut done_hp = 0usize;
+
+            while done_hp < host_pages {
+                let batch = (host_pages - done_hp).min(CHUNK_ENTRIES);
+                let mut dst = &mut raw_buf[..batch * 8];
+                let mut off = base_pagemap_off + (done_hp as u64) * 8;
+                while !dst.is_empty() {
+                    match file.read_at(dst, off) {
+                        Ok(0) => return None,
+                        Ok(n) => {
+                            dst = &mut dst[n..];
+                            off += n as u64;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return None,
+                    }
+                }
+                let (entries, _) = raw_buf[..batch * 8].as_chunks::<8>();
+                let mut i = 0usize;
+                while i < batch {
+                    let populated = (u64::from_ne_bytes(entries[i]) & PAGEMAP_POPULATED_MASK) != 0;
+                    let start = i;
+                    i += 1;
+                    while i < batch
+                        && ((u64::from_ne_bytes(entries[i]) & PAGEMAP_POPULATED_MASK) != 0)
+                            == populated
+                    {
+                        i += 1;
+                    }
+                    if populated {
+                        let byte_start = (done_hp + start) * host_page;
+                        let byte_end = (done_hp + i) * host_page;
+                        if let Err(e) = builder.push_slice(&bytes[byte_start..byte_end]) {
+                            return Some(Err(e));
+                        }
+                    } else if let Err(e) =
+                        builder.skip_zero_pages((i - start) * guest_pages_per_host)
+                    {
+                        return Some(Err(e));
+                    }
+                }
+                done_hp += batch;
+            }
+
+            Some(builder.finish())
         }
-        let mut runs = Vec::with_capacity(run_count);
-        let (run_chunks, _) = wire[SPARSE_BLOB_HEADER_LEN..runs_bytes].as_chunks::<8>();
-        for chunk in run_chunks {
-            runs.push(SparsePageRun {
-                start_page: u32::from_le_bytes(chunk[..4].try_into().unwrap()),
-                page_count: u32::from_le_bytes(chunk[4..8].try_into().unwrap()),
-            });
+
+        #[cfg(all(target_os = "macos", not(any(miri, loom))))]
+        fn from_host_aligned_slice_os(bytes: &[u8], host_page: usize) -> Option<Result<Self>> {
+            const CHUNK_PAGES: usize = 4096;
+
+            let host_pages = bytes.len() / host_page;
+            let guest_pages_per_host = host_page / PAGE_SIZE;
+            let mut builder = match SparsePageBuilder::new(bytes.len()) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
+            let mut vec_buf = [0 as libc::c_char; CHUNK_PAGES];
+            let mut done_hp = 0usize;
+
+            while done_hp < host_pages {
+                let batch = (host_pages - done_hp).min(CHUNK_PAGES);
+                let chunk_offset = done_hp * host_page;
+                let chunk_len = batch * host_page;
+                // SAFETY: `bytes.as_ptr()` and `host_page` are aligned to `page_size::get()` and
+                // `chunk_offset + chunk_len <= bytes.len()`, so XNU `mincore` inspects exact host
+                // pages `[addr, addr + chunk_len)` and writes `batch <= vec_buf.len()` status bytes.
+                let rc = unsafe {
+                    libc::mincore(
+                        bytes.as_ptr().add(chunk_offset).cast::<libc::c_void>(),
+                        chunk_len,
+                        vec_buf.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 {
+                    return None;
+                }
+                let statuses = &vec_buf[..batch];
+                let mut i = 0usize;
+                while i < batch {
+                    // XNU `vm_map_mincore` sets `MINCORE_ANONYMOUS` (`0x80`) on every slot of
+                    // an anonymous VMA even before any `vm_object` or `vm_page_t` exists.
+                    // Any instantiated page (resident `0x01`, Stage-1/Stage-2 referenced or
+                    // modified `0x02..=0x10`, compressed/paged-out `MINCORE_PAGED_OUT = 0x20`,
+                    // or COW-copied `0x40`) sets at least one bit in `0x7f`.
+                    let populated = ((statuses[i] as u8) & 0x7f) != 0;
+                    let start = i;
+                    i += 1;
+                    while i < batch && (((statuses[i] as u8) & 0x7f) != 0) == populated {
+                        i += 1;
+                    }
+                    if populated {
+                        let byte_start = (done_hp + start) * host_page;
+                        let byte_end = (done_hp + i) * host_page;
+                        if let Err(e) = builder.push_slice(&bytes[byte_start..byte_end]) {
+                            return Some(Err(e));
+                        }
+                    } else if let Err(e) =
+                        builder.skip_zero_pages((i - start) * guest_pages_per_host)
+                    {
+                        return Some(Err(e));
+                    }
+                }
+                done_hp += batch;
+            }
+
+            Some(builder.finish())
         }
-        let blob = Self {
-            total_len,
-            runs: runs.into_boxed_slice(),
-            nonzero_bytes: wire[runs_bytes..].to_vec().into_boxed_slice(),
-        };
-        blob.validate()?;
-        Ok(blob)
+
+        #[cfg(not(any(
+            all(target_os = "linux", not(any(miri, loom))),
+            all(target_os = "macos", not(any(miri, loom)))
+        )))]
+        fn from_host_aligned_slice_os(_bytes: &[u8], _host_page: usize) -> Option<Result<Self>> {
+            None
+        }
+
+        #[cfg(test)]
+        pub(crate) fn from_raw_parts_unchecked(
+            total_len: usize,
+            runs: Vec<SparsePageRun>,
+            nonzero_bytes: Vec<u8>,
+        ) -> Self {
+            let runs = runs.into_boxed_slice();
+            let nonzero_bytes = nonzero_bytes.into_boxed_slice();
+            let sha256 = compute_sparse_parts_sha256(total_len, &runs, &nonzero_bytes);
+            Self {
+                total_len,
+                runs,
+                nonzero_bytes,
+                sha256,
+                validated: false,
+            }
+        }
+
+        /// Logical uncompressed byte length of the represented memory region.
+        #[cfg_attr(
+            not(any(
+                test,
+                all(kvm, target_arch = "x86_64"),
+                all(mshv3, target_arch = "x86_64"),
+                all(hvf, target_arch = "aarch64")
+            )),
+            allow(dead_code)
+        )]
+        pub(crate) fn total_len(&self) -> usize {
+            self.total_len
+        }
+
+        /// Yield 4 KiB-aligned `(gpa, byte_len)` spans for each full-page non-zero
+        /// run relative to 4 KiB-aligned `base_gpa`.
+        #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
+        pub(crate) fn nonzero_gpa_ranges(
+            &self,
+            base_gpa: u64,
+        ) -> impl Iterator<Item = (u64, usize)> + '_ {
+            let total_len = if base_gpa.is_multiple_of(PAGE_SIZE as u64) {
+                self.total_len
+            } else {
+                0
+            };
+            self.runs.iter().filter_map(move |run| {
+                let byte_off = (run.start_page as usize).checked_mul(PAGE_SIZE)?;
+                let max_rem = total_len.checked_sub(byte_off)?;
+                let run_len = ((run.page_count as usize)
+                    .checked_mul(PAGE_SIZE)?
+                    .min(max_rem))
+                    & !(PAGE_SIZE - 1);
+                if run_len == 0 {
+                    return None;
+                }
+                let run_gpa = base_gpa.checked_add(byte_off as u64)?;
+                Some((run_gpa, run_len))
+            })
+        }
+
+        #[cfg(test)]
+        pub(crate) fn runs(&self) -> &[SparsePageRun] {
+            &self.runs
+        }
+
+        #[cfg(test)]
+        pub(crate) fn nonzero_bytes_for_test(&self) -> &[u8] {
+            &self.nonzero_bytes
+        }
+
+        #[cfg(test)]
+        pub(crate) fn nonzero_page_count(&self) -> usize {
+            self.runs.iter().map(|r| r.page_count as usize).sum()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn recompute_sha256_for_test(&self) -> [u8; 32] {
+            compute_sparse_parts_sha256(self.total_len, &self.runs, &self.nonzero_bytes)
+        }
+
+        /// Total byte length of the canonical wire encoding (`24 + runs.len() * 8 + nonzero_bytes.len()`).
+        pub(crate) fn serialized_byte_size(&self) -> usize {
+            SPARSE_BLOB_HEADER_LEN + self.runs.len() * 8 + self.nonzero_bytes.len()
+        }
+
+        fn total_pages_checked(&self) -> Result<usize> {
+            let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
+            let full = self.total_len / PAGE_SIZE;
+            let tail = usize::from(!self.total_len.is_multiple_of(PAGE_SIZE));
+            let total_pages = full
+                .checked_add(tail)
+                .ok_or_else(|| invalid("sparse page blob total_len overflows page count"))?;
+            if total_pages > u32::MAX as usize {
+                return Err(invalid("sparse page blob exceeds u32 page index limit"));
+            }
+            Ok(total_pages)
+        }
+
+        fn run_byte_range(&self, run: SparsePageRun) -> Result<std::ops::Range<usize>> {
+            let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
+            if run.page_count == 0 {
+                return Err(invalid("sparse page run has zero page_count"));
+            }
+            let total_pages = self.total_pages_checked()?;
+            let start = run.start_page as usize;
+            let end_page = start
+                .checked_add(run.page_count as usize)
+                .ok_or_else(|| invalid("sparse page run overflows page index"))?;
+            if end_page > total_pages {
+                return Err(invalid("sparse page run exceeds total_len"));
+            }
+            let start_byte = start
+                .checked_mul(PAGE_SIZE)
+                .ok_or_else(|| invalid("sparse page run start byte overflows"))?;
+            let end_byte = if end_page == total_pages {
+                self.total_len
+            } else {
+                end_page
+                    .checked_mul(PAGE_SIZE)
+                    .ok_or_else(|| invalid("sparse page run end byte overflows"))?
+            };
+            Ok(start_byte..end_byte)
+        }
+
+        fn validate_structural(&self) -> Result<()> {
+            let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
+            let _total_pages = self.total_pages_checked()?;
+            if self.runs.len() > u32::MAX as usize {
+                return Err(invalid("sparse page blob run count exceeds u32 limit"));
+            }
+            let mut prev_end: Option<usize> = None;
+            let mut expected_nz = 0usize;
+            for &run in &*self.runs {
+                let start = run.start_page as usize;
+                if let Some(pe) = prev_end
+                    && pe >= start
+                {
+                    return Err(invalid(
+                        "sparse page runs are not strictly monotonic and coalesced",
+                    ));
+                }
+                let byte_range = self.run_byte_range(run)?;
+                let next_nz = expected_nz
+                    .checked_add(byte_range.len())
+                    .ok_or_else(|| invalid("sparse page blob nonzero byte length overflows"))?;
+                let slice = self
+                    .nonzero_bytes
+                    .get(expected_nz..next_nz)
+                    .ok_or_else(|| invalid("sparse page blob nonzero_bytes truncated"))?;
+                for chunk in slice.chunks(PAGE_SIZE) {
+                    if is_all_zero_slice(chunk) {
+                        return Err(invalid(
+                            "sparse page run contains non-canonical all-zero page",
+                        ));
+                    }
+                }
+                expected_nz = next_nz;
+                prev_end = Some(start + run.page_count as usize);
+            }
+            if expected_nz != self.nonzero_bytes.len() {
+                return Err(invalid("sparse page blob nonzero_bytes length mismatch"));
+            }
+            self.runs
+                .len()
+                .checked_mul(8)
+                .and_then(|r| SPARSE_BLOB_HEADER_LEN.checked_add(r))
+                .and_then(|h| h.checked_add(self.nonzero_bytes.len()))
+                .ok_or_else(|| invalid("sparse page blob serialized size overflows"))?;
+            Ok(())
+        }
+
+        /// Validate canonical run ordering, non-adjacency, bounds, byte-length sum, and non-zero chunks.
+        pub(crate) fn validate(&self) -> Result<()> {
+            if self.validated {
+                return Ok(());
+            }
+            self.validate_structural()
+        }
+
+        /// Validate structural invariants and check `self.total_len == expected_len`.
+        pub(crate) fn validate_with_len(&self, expected_len: usize) -> Result<()> {
+            if self.total_len != expected_len {
+                return Err(HyperlightError::InvalidPausedMachine {
+                    reason: "sparse page blob total_len does not match destination",
+                });
+            }
+            self.validate()
+        }
+
+        /// Return the verified canonical SHA-256 digest over `(SPARSE_BLOB_MAGIC, total_len, runs, nonzero_bytes)`,
+        /// computed once at construction or wire deserialization.
+        #[inline]
+        pub(crate) fn sha256(&self) -> [u8; 32] {
+            self.sha256
+        }
+
+        #[cfg_attr(
+            not(any(
+                test,
+                all(kvm, target_arch = "x86_64"),
+                all(mshv3, target_arch = "x86_64"),
+                all(hvf, target_arch = "aarch64")
+            )),
+            allow(dead_code)
+        )]
+        pub(crate) fn cursor(&self) -> Result<SparsePageCursor<'_>> {
+            self.validate()?;
+            let total_pages = self.total_pages_checked()?;
+            Ok(SparsePageCursor {
+                blob: self,
+                total_pages,
+                run_idx: 0,
+                run_nz_offset: 0,
+                last_page: None,
+            })
+        }
+
+        #[cfg_attr(
+            not(any(
+                test,
+                all(kvm, target_arch = "x86_64"),
+                all(mshv3, target_arch = "x86_64"),
+                all(hvf, target_arch = "aarch64")
+            )),
+            allow(dead_code)
+        )]
+        fn apply_to_slice(&self, dst: &mut [u8], dst_is_fresh_zeroed: bool) -> Result<()> {
+            self.validate_with_len(dst.len())?;
+            let mut dst_cursor = 0usize;
+            let mut src_cursor = 0usize;
+            for &run in &*self.runs {
+                let range = self.run_byte_range(run)?;
+                if !dst_is_fresh_zeroed && dst_cursor < range.start {
+                    dst[dst_cursor..range.start].fill(0);
+                }
+                let len = range.len();
+                dst[range.clone()]
+                    .copy_from_slice(&self.nonzero_bytes[src_cursor..src_cursor + len]);
+                dst_cursor = range.end;
+                src_cursor += len;
+            }
+            if !dst_is_fresh_zeroed && dst_cursor < dst.len() {
+                dst[dst_cursor..].fill(0);
+            }
+            Ok(())
+        }
+
+        /// Materialize only non-zero runs onto a fresh OS-zeroed mapping (`ExclusiveSharedMemory::new`),
+        /// avoiding page-faulting elided zero pages into host RSS.
+        #[cfg_attr(
+            not(any(
+                test,
+                all(kvm, target_arch = "x86_64"),
+                all(mshv3, target_arch = "x86_64"),
+                all(hvf, target_arch = "aarch64")
+            )),
+            allow(dead_code)
+        )]
+        pub(crate) fn apply_to_fresh_zeroed(&self, dst: &mut [u8]) -> Result<()> {
+            self.apply_to_slice(dst, true)
+        }
+
+        /// Materialize onto a reused or pre-populated slice, explicitly zeroing all gaps between runs
+        /// so stale pre-move bytes in now-zero pages never survive.
+        #[cfg(test)]
+        pub(crate) fn apply_overwriting(&self, dst: &mut [u8]) -> Result<()> {
+            self.apply_to_slice(dst, false)
+        }
+
+        /// Materialize non-zero sub-ranges intersecting `src_range` onto a fresh OS-zeroed slice `dst`.
+        #[cfg_attr(
+            not(any(
+                test,
+                all(kvm, target_arch = "x86_64"),
+                all(mshv3, target_arch = "x86_64"),
+                all(hvf, target_arch = "aarch64")
+            )),
+            allow(dead_code)
+        )]
+        pub(crate) fn apply_range_to_fresh_zeroed(
+            &self,
+            src_range: std::ops::Range<usize>,
+            dst: &mut [u8],
+        ) -> Result<()> {
+            let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
+            self.validate()?;
+            if src_range.start > src_range.end
+                || src_range.end > self.total_len
+                || dst.len() != src_range.len()
+                || !src_range.start.is_multiple_of(PAGE_SIZE)
+                || (src_range.end != self.total_len && !src_range.end.is_multiple_of(PAGE_SIZE))
+            {
+                return Err(invalid("invalid sparse sub-range bounds"));
+            }
+            let mut nz_off = 0usize;
+            for &run in &*self.runs {
+                let run_bytes = self.run_byte_range(run)?;
+                let run_len = run_bytes.len();
+                let ov_start = run_bytes.start.max(src_range.start);
+                let ov_end = run_bytes.end.min(src_range.end);
+                if ov_start < ov_end {
+                    let rel_in_run = ov_start - run_bytes.start;
+                    let rel_in_dst = ov_start - src_range.start;
+                    let ov_len = ov_end - ov_start;
+                    dst[rel_in_dst..rel_in_dst + ov_len].copy_from_slice(
+                        &self.nonzero_bytes[nz_off + rel_in_run..nz_off + rel_in_run + ov_len],
+                    );
+                }
+                nz_off += run_len;
+            }
+            Ok(())
+        }
+
+        #[cfg(test)]
+        pub(crate) fn read_exact_at(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+            let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
+            self.validate()?;
+            let end = offset
+                .checked_add(dst.len())
+                .ok_or_else(|| invalid("sparse read offset overflows"))?;
+            if end > self.total_len {
+                return Err(invalid("sparse read exceeds total_len"));
+            }
+            if dst.is_empty() {
+                return Ok(());
+            }
+            let mut cursor = self.cursor()?;
+            let mut pos = offset;
+            while pos < end {
+                let abs_page = pos / PAGE_SIZE;
+                let in_page = pos % PAGE_SIZE;
+                let page_end = ((abs_page + 1) * PAGE_SIZE).min(self.total_len);
+                let take = (page_end - pos).min(end - pos);
+                let out = &mut dst[pos - offset..pos - offset + take];
+                match cursor.page_bytes(abs_page)? {
+                    Some(live_page) => out.copy_from_slice(&live_page[in_page..in_page + take]),
+                    None => out.fill(0),
+                }
+                pos += take;
+            }
+            Ok(())
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn to_wire_bytes(&self) -> Result<Vec<u8>> {
+            self.validate()?;
+            let mut out = Vec::with_capacity(self.serialized_byte_size());
+            out.extend_from_slice(&SPARSE_BLOB_MAGIC);
+            out.extend_from_slice(&(self.total_len as u64).to_le_bytes());
+            out.extend_from_slice(&(self.runs.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            for run in &*self.runs {
+                out.extend_from_slice(&run.start_page.to_le_bytes());
+                out.extend_from_slice(&run.page_count.to_le_bytes());
+            }
+            out.extend_from_slice(&self.nonzero_bytes);
+            Ok(out)
+        }
+
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn from_wire_bytes(wire: &[u8]) -> Result<Self> {
+            let invalid = |reason| HyperlightError::InvalidPausedMachine { reason };
+            let [
+                m0,
+                m1,
+                m2,
+                m3,
+                m4,
+                m5,
+                m6,
+                m7,
+                l0,
+                l1,
+                l2,
+                l3,
+                l4,
+                l5,
+                l6,
+                l7,
+                r0,
+                r1,
+                r2,
+                r3,
+                z0,
+                z1,
+                z2,
+                z3,
+                ..,
+            ] = *wire
+            else {
+                return Err(invalid("sparse page blob header truncated"));
+            };
+            if [m0, m1, m2, m3, m4, m5, m6, m7] != SPARSE_BLOB_MAGIC {
+                return Err(invalid("sparse page blob magic mismatch"));
+            }
+            let total_len = usize::try_from(u64::from_le_bytes([l0, l1, l2, l3, l4, l5, l6, l7]))
+                .map_err(|_| invalid("sparse page blob total_len overflows usize"))?;
+            let run_count = u32::from_le_bytes([r0, r1, r2, r3]) as usize;
+            let reserved = u32::from_le_bytes([z0, z1, z2, z3]);
+            if reserved != 0 {
+                return Err(invalid("sparse page blob nonzero reserved header field"));
+            }
+            let runs_bytes = run_count
+                .checked_mul(8)
+                .and_then(|n| SPARSE_BLOB_HEADER_LEN.checked_add(n))
+                .ok_or_else(|| invalid("sparse page blob run table overflows"))?;
+            if wire.len() < runs_bytes {
+                return Err(invalid("sparse page blob run table truncated"));
+            }
+            let mut runs = Vec::with_capacity(run_count);
+            let (run_chunks, _) = wire[SPARSE_BLOB_HEADER_LEN..runs_bytes].as_chunks::<8>();
+            for &[s0, s1, s2, s3, c0, c1, c2, c3] in run_chunks {
+                runs.push(SparsePageRun {
+                    start_page: u32::from_le_bytes([s0, s1, s2, s3]),
+                    page_count: u32::from_le_bytes([c0, c1, c2, c3]),
+                });
+            }
+            let runs = runs.into_boxed_slice();
+            let nonzero_bytes = wire[runs_bytes..].to_vec().into_boxed_slice();
+            // Compute SHA-256 directly from the untrusted wire payload itself.
+            let sha256 = compute_sparse_parts_sha256(total_len, &runs, &nonzero_bytes);
+            let mut blob = Self {
+                total_len,
+                runs,
+                nonzero_bytes,
+                sha256,
+                validated: false,
+            };
+            blob.validate_structural()?;
+            blob.validated = true;
+            Ok(blob)
+        }
     }
 }
+
+#[cfg(any(
+    test,
+    all(kvm, target_arch = "x86_64"),
+    all(mshv3, target_arch = "x86_64"),
+    all(hvf, target_arch = "aarch64")
+))]
+pub(crate) use sparse_blob::SparsePageBuilder;
+use sparse_blob::ZERO_PAGE;
+#[cfg(test)]
+pub(crate) use sparse_blob::{SPARSE_BLOB_HEADER_LEN, SparsePageRun};
+pub(crate) use sparse_blob::{SparsePageBlob, is_all_zero_slice};
 
 /// Verify that `blob` equals `baseline` across page-aligned read-only range `range`.
 #[cfg_attr(not(any(test, all(kvm, target_arch = "x86_64"))), allow(dead_code))]
@@ -2481,10 +2894,10 @@ impl PausedMachine {
         }
         inner.image.validate()?;
         inner.scratch.validate_with_len(inner.config.scratch_size)?;
-        if inner.image.compute_sha256() != inner.config.image_sha256 {
+        if inner.image.sha256() != inner.config.image_sha256 {
             return Err(invalid("paused image digest mismatch"));
         }
-        if inner.scratch.compute_sha256() != inner.config.scratch_sha256 {
+        if inner.scratch.sha256() != inner.config.scratch_sha256 {
             return Err(invalid("paused scratch digest mismatch"));
         }
         if inner.continuations.len() != inner.config.backend.vcpu_len() {
@@ -2565,8 +2978,8 @@ impl PausedMachine {
         }
         inner.image.validate()?;
         inner.scratch.validate_with_len(inner.config.scratch_size)?;
-        if inner.image.compute_sha256() != inner.config.image_sha256
-            || inner.scratch.compute_sha256() != inner.config.scratch_sha256
+        if inner.image.sha256() != inner.config.image_sha256
+            || inner.scratch.sha256() != inner.config.scratch_sha256
         {
             return Err(HyperlightError::InvalidPausedMachine {
                 reason: "PausedMachine digest integrity check failed",
@@ -2840,8 +3253,8 @@ mod tests {
         let elf_sha256 = [0x11; 32];
         let image_blob = SparsePageBlob::from_slice(&image_bytes).unwrap();
         let scratch_blob = SparsePageBlob::from_slice(&scratch).unwrap();
-        let image_sha256 = image_blob.compute_sha256();
-        let scratch_sha256 = scratch_blob.compute_sha256();
+        let image_sha256 = image_blob.sha256();
+        let scratch_sha256 = scratch_blob.sha256();
         let xsave2_len = 8192usize;
         let deadline = Instant::now() + Duration::from_millis(250);
 
@@ -3215,7 +3628,7 @@ mod tests {
                     page_count: r.page_count,
                 })
                 .collect(),
-            scratch_blob.nonzero_bytes.to_vec(),
+            scratch_blob.nonzero_bytes_for_test().to_vec(),
         );
         assert!(
             PausedMachine::new(PausedMachineInner {
@@ -3223,6 +3636,21 @@ mod tests {
                 host_functions: HostFunctionDetails::default(),
                 image: image_blob.clone(),
                 scratch: relocated_scratch,
+                continuations: continuations.clone(),
+            })
+            .is_err()
+        );
+        let mut wire_img = image_blob.to_wire_bytes().unwrap();
+        let last_idx = wire_img.len() - 1;
+        wire_img[last_idx] ^= 0x80;
+        let wire_corrupted_img = SparsePageBlob::from_wire_bytes(&wire_img).unwrap();
+        assert_ne!(wire_corrupted_img.sha256(), base_cfg.image_sha256);
+        assert!(
+            PausedMachine::new(PausedMachineInner {
+                config: base_cfg.clone(),
+                host_functions: HostFunctionDetails::default(),
+                image: wire_corrupted_img,
+                scratch: scratch_blob.clone(),
                 continuations: continuations.clone(),
             })
             .is_err()
@@ -3235,7 +3663,7 @@ mod tests {
             continuations,
         })
         .unwrap();
-        post_corrupt.inner.as_mut().unwrap().image.nonzero_bytes[0] ^= 0x80;
+        post_corrupt.inner.as_mut().unwrap().config.image_sha256[0] ^= 0x80;
         assert!(matches!(
             post_corrupt.consume(),
             Err(HyperlightError::InvalidPausedMachine { .. })
@@ -3259,9 +3687,10 @@ mod tests {
         let wire_zero = all_zero.to_wire_bytes().unwrap();
         assert_eq!(wire_zero.len(), SPARSE_BLOB_HEADER_LEN);
         assert_eq!(
-            all_zero.compute_sha256(),
+            all_zero.sha256(),
             <[u8; 32]>::from(Sha256::digest(&wire_zero))
         );
+        assert_eq!(all_zero.sha256(), all_zero.recompute_sha256_for_test());
         assert_eq!(
             SparsePageBlob::from_wire_bytes(&wire_zero).unwrap(),
             all_zero
@@ -3286,10 +3715,8 @@ mod tests {
         assert_eq!(all_nz.nonzero_page_count(), 6);
         let wire_nz = all_nz.to_wire_bytes().unwrap();
         assert_eq!(wire_nz.len(), all_nz.serialized_byte_size());
-        assert_eq!(
-            all_nz.compute_sha256(),
-            <[u8; 32]>::from(Sha256::digest(&wire_nz))
-        );
+        assert_eq!(all_nz.sha256(), <[u8; 32]>::from(Sha256::digest(&wire_nz)));
+        assert_eq!(all_nz.sha256(), all_nz.recompute_sha256_for_test());
         assert_eq!(SparsePageBlob::from_wire_bytes(&wire_nz).unwrap(), all_nz);
         let mut fresh_nz = vec![0u8; 6 * PAGE_SIZE];
         all_nz.apply_to_fresh_zeroed(&mut fresh_nz).unwrap();
@@ -3584,7 +4011,8 @@ mod tests {
             }
             let streamed = builder.finish().unwrap();
             prop_assert_eq!(&streamed, &blob);
-            prop_assert_eq!(streamed.compute_sha256(), blob.compute_sha256());
+            prop_assert_eq!(streamed.sha256(), blob.sha256());
+            prop_assert_eq!(blob.sha256(), blob.recompute_sha256_for_test());
 
             let wire = blob.to_wire_bytes().unwrap();
             prop_assert_eq!(&SparsePageBlob::from_wire_bytes(&wire).unwrap(), &blob);
@@ -3636,8 +4064,8 @@ mod tests {
         let elf_sha256 = [0x22; 32];
         let image_blob = SparsePageBlob::from_slice(&vec![0x5a; 8192]).unwrap();
         let scratch_blob = SparsePageBlob::from_slice(&scratch).unwrap();
-        let image_sha256 = image_blob.compute_sha256();
-        let scratch_sha256 = scratch_blob.compute_sha256();
+        let image_sha256 = image_blob.sha256();
+        let scratch_sha256 = scratch_blob.sha256();
         let transport = [
             layout.get_g2h_queue_size(),
             layout.get_h2g_queue_size(),
@@ -4118,5 +4546,160 @@ mod tests {
                 .validate_with_image(&layout, elf_sha256, true, None, seg_contains_arm)
                 .is_err()
         );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn sparse_page_blob_256mib_unpopulated_skip_and_boundary_equivalence() {
+        const SIZE_256_MIB: usize = 256 << 20;
+        let mut mem = ExclusiveSharedMemory::new(SIZE_256_MIB).unwrap();
+        {
+            let slice = mem.as_mut_slice();
+            // First byte of page 0.
+            slice[0] = 0x11;
+            // Page 4: write non-zero then overwrite back to zero (populated all-zero page).
+            // SAFETY: `slice` exclusively borrows the initialized 256 MiB mapping and index is in bounds.
+            unsafe {
+                std::ptr::write_volatile(&raw mut slice[4 * PAGE_SIZE + 2048], 0x99);
+                std::ptr::write_volatile(&raw mut slice[4 * PAGE_SIZE + 2048], 0x00);
+            }
+            // Straddle 4096-entry chunk boundary (`4095..=4096`).
+            slice[4095 * PAGE_SIZE + PAGE_SIZE - 1] = 0x33;
+            slice[4096 * PAGE_SIZE] = 0x44;
+            // Straddle 16,384-entry (`64 MiB` on 16 KiB hosts) boundary (`16383..=16384`).
+            slice[16383 * PAGE_SIZE + 7] = 0x55;
+            slice[16384 * PAGE_SIZE + 8] = 0x66;
+            // High scratch page at 200 MiB (`page 51200`).
+            slice[51200 * PAGE_SIZE + 0x138] = 0x77;
+            // Final byte of the 256 MiB mapping (`page 65535`).
+            slice[SIZE_256_MIB - 1] = 0x88;
+        }
+
+        let slice: &[u8] = mem.as_mut_slice();
+        let fast = SparsePageBlob::from_host_aligned_slice(slice).unwrap();
+
+        // Verify untouched midpoint (`128 MiB`) remained uninstantiated after `from_host_aligned_slice`.
+        #[cfg(all(target_os = "macos", not(loom)))]
+        {
+            let host_page = page_size::get();
+            let mid_off = (128usize << 20) & !(host_page - 1);
+            let mut status: libc::c_char = 1;
+            // SAFETY: `slice.as_ptr().add(mid_off)` is `host_page`-aligned and `status` holds 1 byte.
+            let rc = unsafe {
+                libc::mincore(
+                    slice.as_ptr().add(mid_off).cast::<libc::c_void>(),
+                    host_page,
+                    &raw mut status,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(
+                (status as u8) & 0x7f,
+                0,
+                "untouched 128 MiB host page must stay uninstantiated after from_host_aligned_slice"
+            );
+        }
+        #[cfg(all(target_os = "linux", not(loom)))]
+        if let Ok(pm) = std::fs::File::open("/proc/self/pagemap") {
+            use std::os::unix::fs::FileExt;
+            let host_page = page_size::get();
+            let mid_addr = (slice.as_ptr() as usize) + (128usize << 20);
+            let vpn = mid_addr / host_page;
+            let mut raw = [0u8; 8];
+            if pm.read_exact_at(&mut raw, (vpn as u64) * 8).is_ok() {
+                let entry = u64::from_ne_bytes(raw);
+                assert_eq!(
+                    entry & ((1u64 << 63) | (1u64 << 62)),
+                    0,
+                    "untouched 128 MiB host page must stay unpopulated after from_host_aligned_slice"
+                );
+            }
+        }
+
+        // Unaligned pointer and non-host-page-multiple length safely fall back to `from_slice`.
+        let unaligned_ptr_fast =
+            SparsePageBlob::from_host_aligned_slice(&slice[1..8 * PAGE_SIZE + 1]).unwrap();
+        let unaligned_ptr_ref = SparsePageBlob::from_slice(&slice[1..8 * PAGE_SIZE + 1]).unwrap();
+        assert_eq!(unaligned_ptr_fast, unaligned_ptr_ref);
+        let odd_len_fast =
+            SparsePageBlob::from_host_aligned_slice(&slice[..3 * PAGE_SIZE + 19]).unwrap();
+        let odd_len_ref = SparsePageBlob::from_slice(&slice[..3 * PAGE_SIZE + 19]).unwrap();
+        assert_eq!(odd_len_fast, odd_len_ref);
+
+        // Now compare full 256 MiB `from_host_aligned_slice` against `from_slice`.
+        let slow = SparsePageBlob::from_slice(slice).unwrap();
+        assert_eq!(fast.nonzero_page_count(), 7);
+        assert_eq!(
+            fast.runs(),
+            &[
+                SparsePageRun {
+                    start_page: 0,
+                    page_count: 1,
+                },
+                SparsePageRun {
+                    start_page: 4095,
+                    page_count: 2,
+                },
+                SparsePageRun {
+                    start_page: 16383,
+                    page_count: 2,
+                },
+                SparsePageRun {
+                    start_page: 51200,
+                    page_count: 1,
+                },
+                SparsePageRun {
+                    start_page: 65535,
+                    page_count: 1,
+                },
+            ]
+        );
+        assert_eq!(fast, slow);
+        assert_eq!(fast.sha256(), slow.sha256());
+        assert_eq!(fast.sha256(), fast.recompute_sha256_for_test());
+        assert_eq!(fast.to_wire_bytes().unwrap(), slow.to_wire_bytes().unwrap());
+    }
+
+    #[cfg(not(miri))]
+    proptest! {
+        #[test]
+        fn sparse_page_blob_proptest_host_aligned_residency_equivalence(
+            host_blocks in 1usize..=20,
+            ops in prop::collection::vec((0u8..4, 1u8..=255, 0usize..PAGE_SIZE), 1..=80),
+        ) {
+            let unit = page_size::get().max(PAGE_SIZE);
+            let total_len = host_blocks * unit;
+            let total_guest_pages = total_len / PAGE_SIZE;
+            let mut mem = ExclusiveSharedMemory::new(total_len).unwrap();
+            {
+                let slice = mem.as_mut_slice();
+                for (idx, &(kind, val, pos)) in ops.iter().enumerate() {
+                    let page = idx % total_guest_pages;
+                    let off = page * PAGE_SIZE + pos;
+                    match kind {
+                        0 | 1 => {} // Leave untouched (uninstantiated if whole host page untouched).
+                        2 => {
+                            // Touch then zero out (instantiated all-zero page).
+                            // SAFETY: `slice` exclusively borrows `mem` and `off < slice.len()`.
+                            unsafe {
+                                std::ptr::write_volatile(&raw mut slice[off], val);
+                                std::ptr::write_volatile(&raw mut slice[off], 0);
+                            }
+                        }
+                        _ => {
+                            slice[off] = val;
+                        }
+                    }
+                }
+            }
+            let slice: &[u8] = mem.as_mut_slice();
+            let fast = SparsePageBlob::from_host_aligned_slice(slice).unwrap();
+            let slow = SparsePageBlob::from_slice(slice).unwrap();
+            prop_assert_eq!(&fast, &slow);
+            prop_assert_eq!(fast.runs(), slow.runs());
+            prop_assert_eq!(fast.nonzero_bytes_for_test(), slow.nonzero_bytes_for_test());
+            prop_assert_eq!(fast.sha256(), slow.sha256());
+            prop_assert_eq!(fast.sha256(), fast.recompute_sha256_for_test());
+        }
     }
 }

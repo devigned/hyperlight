@@ -2423,8 +2423,9 @@ impl SmpSandbox {
                 m.cpus.iter().map(|slot| &slot.queue),
             )?;
             let frozen = m.freeze_scratch()?;
-            let scratch =
-                frozen.with_slice(crate::sandbox::snapshot::paused::SparsePageBlob::from_slice)?;
+            let scratch = frozen.with_slice(
+                crate::sandbox::snapshot::paused::SparsePageBlob::from_host_aligned_slice,
+            )?;
             // SAFETY: `_idle` and `frozen` exclude all workers and callbacks.
             let image = unsafe {
                 self.image
@@ -2502,8 +2503,8 @@ impl SmpSandbox {
             format_version: PAUSED_MACHINE_FORMAT_VERSION,
             guest_features: self.image.guest_features,
             elf_sha256: self.image.elf_sha256,
-            image_sha256: image.compute_sha256(),
-            scratch_sha256: scratch.compute_sha256(),
+            image_sha256: image.sha256(),
+            scratch_sha256: scratch.sha256(),
             initrd_gpa_and_sha256: self.initrd.as_ref().map(Initrd::gpa_and_sha256),
             scratch_size: layout.get_scratch_size(),
             transport: [

@@ -73,6 +73,13 @@ static volatile uint64_t ap_roundtrips;
 static volatile uint64_t bsp_roundtrips;
 static volatile uint64_t ap_resumes;
 static volatile uint64_t ap_last_tsc;
+static volatile uint64_t ap_high_arg;
+static volatile uint64_t ap_high_val;
+static volatile uint64_t ap_high_done;
+
+static uint64_t scratch_base_gva(void) {
+    return UINT64_C(0xfffffffffffff000) - meta(0x08);
+}
 static volatile uint64_t ap_tsc_reads;
 static uint64_t echo_seq[2];
 static uint64_t cow_touched_extra;
@@ -189,6 +196,23 @@ void handle_ap_wake(void) {
         uint64_t t = read_rdtscp(1);
         __atomic_store_n(&ap_last_tsc, t, __ATOMIC_RELEASE);
         __atomic_fetch_add(&ap_tsc_reads, 1, __ATOMIC_RELEASE);
+    } else if (mode == 4) {
+        uint64_t base = scratch_base_gva();
+        uint64_t seed = __atomic_load_n(&ap_high_arg, __ATOMIC_ACQUIRE);
+        volatile uint64_t *zeroed = (volatile uint64_t *)(base + (UINT64_C(160) << 20) + 0x40);
+        *zeroed = UINT64_C(0xdeadbeefcafebabe);
+        *zeroed = 0;
+        *(volatile uint64_t *)(base + (UINT64_C(224) << 20) + 0xf08) =
+            UINT64_C(0x5354414745320002) ^ seed;
+        __atomic_fetch_add(&ap_high_done, 1, __ATOMIC_RELEASE);
+    } else if (mode == 5) {
+        uint64_t base = scratch_base_gva();
+        if (*(const volatile uint64_t *)(base + (UINT64_C(160) << 20) + 0x40) != 0 ||
+            *(const volatile uint64_t *)(base + (UINT64_C(128) << 20) + 0x80) != 0)
+            __builtin_trap();
+        uint64_t got = *(const volatile uint64_t *)(base + (UINT64_C(224) << 20) + 0xf08);
+        __atomic_store_n(&ap_high_val, got, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&ap_high_done, 1, __ATOMIC_RELEASE);
     } else {
         __atomic_fetch_add(&ap_resumes, 1, __ATOMIC_RELEASE);
     }
@@ -333,6 +357,50 @@ void handle_bsp_step(void) {
         run_echo(0);
         uint64_t bsp_rt = ++bsp_roundtrips;
         publish_bsp_reply(cid, bsp_rt, __atomic_load_n(&ap_roundtrips, __ATOMIC_ACQUIRE));
+        return;
+    }
+
+    if (op == 9) {
+        uint64_t base = scratch_base_gva();
+        uint32_t seed = arg & 0xffffu;
+        uint32_t fill_mib = arg >> 16;
+        for (uint32_t m = 0; m < fill_mib; m++) {
+            uint64_t m_off = (UINT64_C(8) + m) << 20;
+            for (uint64_t p = 0; p < (UINT64_C(1) << 20); p += 4096) {
+                *(volatile uint64_t *)(base + m_off + p) =
+                    UINT64_C(0x505954484f4e0000) | ((uint64_t)m << 12) | (p >> 12);
+            }
+        }
+        *(volatile uint64_t *)(base + (UINT64_C(200) << 20) + 0x138) =
+            UINT64_C(0x5354414745320001) ^ seed;
+        uint64_t target = __atomic_load_n(&ap_high_done, __ATOMIC_ACQUIRE) + 1;
+        __atomic_store_n(&ap_high_arg, seed, __ATOMIC_RELEASE);
+        __atomic_store_n(&ap_mode, 4, __ATOMIC_RELEASE);
+        __asm__ volatile("outl %%eax, $111" : : "a"(0x00f10001u) : "memory");
+        while (__atomic_load_n(&ap_high_done, __ATOMIC_ACQUIRE) < target)
+            __asm__ volatile("pause");
+        publish_bsp_reply(cid, 1, meta(0x08));
+        return;
+    }
+
+    if (op == 10) {
+        uint64_t base = scratch_base_gva();
+        uint32_t fill_mib = arg >> 16;
+        for (uint32_t m = 0; m < fill_mib; m++) {
+            uint64_t m_off = (UINT64_C(8) + m) << 20;
+            uint64_t want0 = UINT64_C(0x505954484f4e0000) | ((uint64_t)m << 12);
+            uint64_t want_last = want0 | 255u;
+            if (*(const volatile uint64_t *)(base + m_off) != want0 ||
+                *(const volatile uint64_t *)(base + m_off + 255u * 4096u) != want_last)
+                __builtin_trap();
+        }
+        uint64_t bsp_val = *(const volatile uint64_t *)(base + (UINT64_C(200) << 20) + 0x138);
+        uint64_t target = __atomic_load_n(&ap_high_done, __ATOMIC_ACQUIRE) + 1;
+        __atomic_store_n(&ap_mode, 5, __ATOMIC_RELEASE);
+        __asm__ volatile("outl %%eax, $111" : : "a"(0x00f10001u) : "memory");
+        while (__atomic_load_n(&ap_high_done, __ATOMIC_ACQUIRE) < target)
+            __asm__ volatile("pause");
+        publish_bsp_reply(cid, bsp_val, __atomic_load_n(&ap_high_val, __ATOMIC_ACQUIRE));
         return;
     }
 
