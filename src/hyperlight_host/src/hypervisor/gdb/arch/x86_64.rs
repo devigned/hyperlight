@@ -17,7 +17,6 @@ pub(crate) const DB_EX_ID: u32 = 1;
 pub(crate) const BP_EX_ID: u32 = 3;
 pub(crate) const SW_BP_SIZE: usize = 1;
 pub(crate) const SW_BP: [u8; SW_BP_SIZE] = [0xCC];
-pub(crate) const MAX_NO_OF_HW_BP: usize = 4;
 
 const DR6_BS_FLAG_MASK: u64 = 1 << 14;
 const DR6_HW_BP_FLAGS_MASK: u64 = 0x0F;

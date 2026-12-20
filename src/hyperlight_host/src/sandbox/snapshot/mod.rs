@@ -477,6 +477,11 @@ fn packed_data_len(page_count: usize, host_page_size: usize) -> Result<usize> {
         .ok_or_else(|| crate::new_error!("snapshot data padding overflows"))
 }
 
+/// Guest-physical page reserved for the xAPIC MMIO mapping. No blob may
+/// be placed over it.
+const XAPIC_GPA_RANGE: core::ops::Range<u64> =
+    hyperlight_common::layout::XAPIC_BASE_GPA..hyperlight_common::layout::XAPIC_BASE_GPA + 0x1000;
+
 fn first_fit_blob_gpa(
     data_len: usize,
     layers: &[Arc<SnapshotBlob>],
@@ -488,12 +493,18 @@ fn first_fit_blob_gpa(
     }
     let data_len = u64::try_from(data_len).ok()?;
     let mut candidate = minimum_gpa;
-    for range in layers.iter().map(|layer| layer.gpa_range()) {
+    let mut ranges: Vec<_> = layers.iter().map(|layer| layer.gpa_range()).collect();
+    ranges.push(XAPIC_GPA_RANGE);
+    ranges.sort_unstable_by_key(|r| r.start);
+    for range in ranges {
         let end = candidate.checked_add(data_len)?;
-        if end <= range.start {
+        if end <= range.start && end <= scratch_base {
             return Some(candidate);
         }
         candidate = candidate.max(range.end);
+        if range == XAPIC_GPA_RANGE {
+            candidate = candidate.checked_next_multiple_of(self::memory::host_page_size() as u64)?;
+        }
     }
     (candidate.checked_add(data_len)? <= scratch_base).then_some(candidate)
 }
@@ -511,11 +522,12 @@ fn snapshot_mapping_kind(kind: MappingKind) -> Option<MappingKind> {
             executable: mapping.executable,
         })),
         MappingKind::ZeroInit(mapping) => Some(MappingKind::ZeroInit(mapping)),
-        MappingKind::Unmapped => None,
+        // Device pages have no RAM backing to snapshot.
+        MappingKind::Unmapped | MappingKind::Mmio(_) => None,
     }
 }
 
-fn map_specials(pt_buf: &GuestPageTableBuffer, scratch_size: usize) {
+pub(crate) fn map_specials(pt_buf: &GuestPageTableBuffer, scratch_size: usize) {
     if let Some((phys_base, virt_base)) = io_page() {
         // Map the IO page
         let mapping = Mapping {
@@ -661,6 +673,17 @@ impl Snapshot {
                 guest_bin_version: v.to_string(),
                 host_version: host_version.to_string(),
             });
+        }
+
+        let requested = cfg.get_num_vcpus();
+        if requested > 1 {
+            let Some(max) = exe_info.guest_features().and_then(|f| f.smp_max_vcpus()) else {
+                return Err(crate::HyperlightError::GuestNotSmpCapable { requested });
+            };
+            if requested > max {
+                return Err(crate::HyperlightError::InvalidVcpuCount { requested, max });
+            }
+            return Err(crate::HyperlightError::MultiVcpuUnsupported { requested });
         }
 
         let (layout, pt_bytes) = Self::layout_and_page_tables(&exe_info, cfg)?;
@@ -817,7 +840,10 @@ impl Snapshot {
                     })?;
                 }
                 if validate_mapping(mapping)? && !mapping_has_skipped_pages(mapping, scratch_gva)? {
-                    if matches!(mapping.kind, MappingKind::ZeroInit(_)) {
+                    if matches!(
+                        mapping.kind,
+                        MappingKind::ZeroInit(_) | MappingKind::Mmio(_)
+                    ) {
                         continue;
                     }
                     let mapping_len = usize::try_from(mapping.len)?;
@@ -833,7 +859,8 @@ impl Snapshot {
                     }
                 }
                 for_each_mapping_page(mapping, |source_gpa, virt_gva, kind| {
-                    if skip_virt(virt_gva, scratch_gva) || matches!(kind, MappingKind::ZeroInit(_))
+                    if skip_virt(virt_gva, scratch_gva)
+                        || matches!(kind, MappingKind::ZeroInit(_) | MappingKind::Mmio(_))
                     {
                         return Ok(());
                     }
@@ -932,6 +959,11 @@ impl Snapshot {
                             // self-map; both are re-mapped
                             // freshly by `map_specials`.
                             if skip_virt(virt_gva, scratch_gva) {
+                                flush_mapping(&mut pending_mapping);
+                                return Ok(());
+                            }
+                            // Device pages are not part of a snapshot.
+                            if matches!(kind, MappingKind::Mmio(_)) {
                                 flush_mapping(&mut pending_mapping);
                                 return Ok(());
                             }
@@ -1197,49 +1229,56 @@ impl Snapshot {
         &self,
         provided: &crate::sandbox::host_funcs::FunctionRegistry,
     ) -> Result<()> {
-        let required = match &self.state.host_functions.host_functions {
-            Some(v) => v,
-            None => return Ok(()),
-        };
-        if required.is_empty() {
-            return Ok(());
-        }
-
-        let mut missing: Vec<String> = Vec::new();
-        let mut signature_mismatches: Vec<String> = Vec::new();
-
-        for req in required {
-            match provided.function_signature(&req.function_name) {
-                // Function name is absent from the provided registry.
-                None => missing.push(req.function_name.clone()),
-                // Function exists, but signature does not match.
-                Some((found_parameter_types, found_return_types))
-                    if req.parameter_types != found_parameter_types
-                        || req.return_types != found_return_types =>
-                {
-                    signature_mismatches.push(format!(
-                        "{}: snapshot has {:?} -> {:?}, registered {:?} -> {:?}",
-                        req.function_name,
-                        req.parameter_types,
-                        req.return_types,
-                        found_parameter_types,
-                        found_return_types,
-                    ));
-                }
-                // Function exists and signature matches.
-                Some(_) => {}
-            }
-        }
-
-        if missing.is_empty() && signature_mismatches.is_empty() {
-            return Ok(());
-        }
-
-        Err(crate::HyperlightError::SnapshotHostFunctionMismatch {
-            missing,
-            signature_mismatches,
-        })
+        validate_host_functions(&self.state.host_functions, provided)
     }
+}
+
+pub(crate) fn validate_host_functions(
+    required: &HostFunctionDetails,
+    provided: &crate::sandbox::host_funcs::FunctionRegistry,
+) -> Result<()> {
+    let required = match &required.host_functions {
+        Some(v) => v,
+        None => return Ok(()),
+    };
+    if required.is_empty() {
+        return Ok(());
+    }
+
+    let mut missing: Vec<String> = Vec::new();
+    let mut signature_mismatches: Vec<String> = Vec::new();
+
+    for req in required {
+        match provided.function_signature(&req.function_name) {
+            // Function name is absent from the provided registry.
+            None => missing.push(req.function_name.clone()),
+            // Function exists, but signature does not match.
+            Some((found_parameter_types, found_return_types))
+                if req.parameter_types != found_parameter_types
+                    || req.return_types != found_return_types =>
+            {
+                signature_mismatches.push(format!(
+                    "{}: snapshot has {:?} -> {:?}, registered {:?} -> {:?}",
+                    req.function_name,
+                    req.parameter_types,
+                    req.return_types,
+                    found_parameter_types,
+                    found_return_types,
+                ));
+            }
+            // Function exists and signature matches.
+            Some(_) => {}
+        }
+    }
+
+    if missing.is_empty() && signature_mismatches.is_empty() {
+        return Ok(());
+    }
+
+    Err(crate::HyperlightError::SnapshotHostFunctionMismatch {
+        missing,
+        signature_mismatches,
+    })
 }
 
 #[cfg(test)]
@@ -1262,6 +1301,69 @@ mod tests {
         SandboxMemoryManager,
     };
     use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory};
+
+    fn vcpu_cfg(n: u32) -> crate::sandbox::SandboxConfiguration {
+        let mut cfg = crate::sandbox::SandboxConfiguration::default();
+        cfg.set_num_vcpus(n).unwrap();
+        cfg
+    }
+
+    fn from_elf(notes: &[(&str, u32, &[u8])], n: u32) -> crate::Result<super::Snapshot> {
+        let elf = crate::mem::elf::tests::elf_with_features(notes);
+        super::Snapshot::from_binary(crate::GuestBinary::Buffer(elf), vcpu_cfg(n))
+    }
+
+    #[test]
+    fn multi_vcpu_requests_fail_cleanly() {
+        use hyperlight_common::version_note::{
+            FEATURE_SMP, GuestFeatures, HYPERLIGHT_FEATURES_NOTE_TYPE as T,
+        };
+
+        use crate::HyperlightError as E;
+        let desc = |features, cpu_maxcount| {
+            GuestFeatures {
+                features,
+                cpu_maxcount,
+            }
+            .to_desc()
+        };
+
+        assert!(matches!(
+            from_elf(&[], 2),
+            Err(E::GuestNotSmpCapable { requested: 2 })
+        ));
+        let d = desc(0, 8);
+        assert!(matches!(
+            from_elf(&[("Hyperlight", T, &d)], 2),
+            Err(E::GuestNotSmpCapable { requested: 2 })
+        ));
+        let d = desc(FEATURE_SMP, 0);
+        assert!(matches!(
+            from_elf(&[("Hyperlight", T, &d)], 2),
+            Err(E::GuestNotSmpCapable { .. })
+        ));
+        let d = desc(FEATURE_SMP, 2);
+        assert!(matches!(
+            from_elf(&[("Hyperlight", T, &d)], 3),
+            Err(E::InvalidVcpuCount {
+                requested: 3,
+                max: 2
+            })
+        ));
+        assert!(matches!(
+            from_elf(&[("Hyperlight", T, &d)], 2),
+            Err(E::MultiVcpuUnsupported { requested: 2 })
+        ));
+    }
+
+    #[test]
+    fn xapic_page_is_never_used_for_blobs() {
+        let xapic = hyperlight_common::layout::XAPIC_BASE_GPA;
+        let got = super::first_fit_blob_gpa(0x2000, &[], xapic - 0x1000, u64::MAX).unwrap();
+        assert!(got >= xapic + 0x1000);
+        let got = super::first_fit_blob_gpa(0x1000, &[], xapic - 0x1000, u64::MAX).unwrap();
+        assert_eq!(got, xapic - 0x1000);
+    }
 
     fn default_sregs() -> CommonSpecialRegisters {
         CommonSpecialRegisters::default()
@@ -2213,5 +2315,175 @@ mod tests {
             manager.scratch_mem.read::<u8>(scratch_offset).unwrap(),
             0x55
         );
+    }
+
+    #[test]
+    fn capture_compact_and_restore_over_guest_2m_block_mapping() {
+        use hyperlight_common::vmem::{CowMapping, TableOps, TableReadOps};
+
+        use crate::hypervisor::virtual_machine::ScratchReset;
+
+        let host_page_size = page_size::get();
+        let mut cfg = crate::sandbox::SandboxConfiguration::default();
+        cfg.set_scratch_size(16 * 1024 * 1024);
+        let layout = SandboxMemoryLayout::new(cfg, 4096).unwrap();
+        let pt_base = layout.get_pt_base_gpa();
+        let scratch_base = hyperlight_common::layout::scratch_base_gpa(layout.get_scratch_size());
+        // Place two 2 MiB-aligned physical backing blocks inside the 16 MiB scratch arena.
+        let block_rx_gpa = (scratch_base + 0x20_0000) & !0x1f_ffff;
+        let block_rw_gpa = block_rx_gpa + 0x20_0000;
+        let block_rx_scratch_off = usize::try_from(block_rx_gpa - scratch_base).unwrap();
+        let block_rw_scratch_off = usize::try_from(block_rw_gpa - scratch_base).unwrap();
+        let base = SandboxMemoryLayout::BASE_ADDRESS as u64;
+        let rx_gva = 0x0040_0000u64;
+        let rw_gva = 0x0060_0000u64;
+
+        let pt_buf = GuestPageTableBuffer::new(pt_base as usize);
+        // Map a 4 KiB page at `base` so L0/PML4 -> L1/PDPT -> L2/PD(0) already exist.
+        unsafe {
+            vmem::map(
+                &pt_buf,
+                Mapping {
+                    phys_base: base,
+                    virt_base: base,
+                    len: host_page_size as u64,
+                    kind: MappingKind::Basic(BasicMapping {
+                        readable: true,
+                        writable: false,
+                        executable: true,
+                    }),
+                },
+            );
+        }
+        let root = pt_buf.root_table();
+        let l1_gpa = unsafe { pt_buf.read_entry(root) } & vmem::PTE_ADDR_MASK;
+        let l2_gpa = unsafe { pt_buf.read_entry(l1_gpa) } & vmem::PTE_ADDR_MASK;
+        #[cfg(target_arch = "x86_64")]
+        let (rx_block_desc, rw_block_desc) = (
+            block_rx_gpa | (1 << 7) | 1,
+            block_rw_gpa | (1 << 63) | (1 << 7) | (1 << 1) | 1,
+        );
+        #[cfg(target_arch = "aarch64")]
+        let (rx_block_desc, rw_block_desc) = (
+            block_rx_gpa | (0b10 << 53) | (1 << 10) | (0b10 << 6) | 0b01,
+            block_rw_gpa | (0b11 << 53) | (1 << 10) | 0b01,
+        );
+        // Install L2[2] (`0x0040_0000..0x0060_0000` R-X) and L2[3] (`0x0060_0000..0x0080_0000` RW-).
+        unsafe {
+            pt_buf.write_entry(
+                GuestPageTableBuffer::entry_addr(l2_gpa, 2 * 8),
+                rx_block_desc,
+            );
+            pt_buf.write_entry(
+                GuestPageTableBuffer::entry_addr(l2_gpa, 3 * 8),
+                rw_block_desc,
+            );
+        }
+        super::map_specials(&pt_buf, layout.get_scratch_size());
+        let page_tables = pt_buf.into_bytes();
+        layout.ensure_page_tables_fit(page_tables.len()).unwrap();
+
+        let source_bytes = vec![0xa5u8; host_page_size];
+        let source =
+            super::memory::tests::flat_memory(&source_bytes, &page_tables, base, scratch_base);
+        let managed = SnapshotMemoryBacking::from_snapshot(Arc::new(source)).unwrap();
+        let scratch = ExclusiveSharedMemory::new(layout.get_scratch_size()).unwrap();
+        let (mut manager, _) =
+            SandboxMemoryManager::new(layout, managed, scratch, super::NextAction::None)
+                .build()
+                .unwrap();
+
+        // Populate distinct marker bytes at page 0, page 137, and page 511 of both 2 MiB blocks.
+        for &(page_idx, rx_byte, rw_byte) in &[
+            (0usize, 0x11u8, 0x61u8),
+            (137, 0x22, 0x72),
+            (511, 0x33, 0x83),
+        ] {
+            manager
+                .scratch_mem
+                .copy_from_slice(
+                    &[rx_byte; PAGE_SIZE],
+                    block_rx_scratch_off + page_idx * PAGE_SIZE,
+                )
+                .unwrap();
+            manager
+                .scratch_mem
+                .copy_from_slice(
+                    &[rw_byte; PAGE_SIZE],
+                    block_rw_scratch_off + page_idx * PAGE_SIZE,
+                )
+                .unwrap();
+        }
+
+        let captured = manager
+            .with_guest_memory(&[], |memory| {
+                super::Snapshot::new(
+                    memory,
+                    manager.layout,
+                    LoadInfo::dummy(),
+                    &[pt_base],
+                    0,
+                    default_sregs(),
+                    #[cfg(target_arch = "x86_64")]
+                    Vec::new(),
+                    super::NextAction::None,
+                    0,
+                    1,
+                    HostFunctionDetails::default(),
+                    None,
+                    manager.layout.get_scratch_size(),
+                )
+            })
+            .unwrap();
+
+        // `Snapshot::compact` requires rebuilt snapshot page tables to use 4 KiB leaves.
+        let compacted = captured.compact(None).unwrap();
+
+        // Restore into the sandbox manager and verify non-zero sub-block pages & permissions.
+        manager
+            .restore_snapshot(&compacted, ScratchReset::ZeroInPlace)
+            .unwrap();
+
+        let rx_pages: Vec<Mapping> =
+            unsafe { vmem::virt_to_phys(&compacted, rx_gva, 0x20_0000).collect() };
+        let rw_pages: Vec<Mapping> =
+            unsafe { vmem::virt_to_phys(&compacted, rw_gva, 0x20_0000).collect() };
+        assert_eq!(rx_pages.len(), 512);
+        assert_eq!(rw_pages.len(), 512);
+        assert!(rx_pages.iter().all(|m| {
+            m.len == PAGE_SIZE as u64
+                && m.kind
+                    == MappingKind::Basic(BasicMapping {
+                        readable: true,
+                        writable: false,
+                        executable: true,
+                    })
+        }));
+        assert!(rw_pages.iter().all(|m| {
+            m.len == PAGE_SIZE as u64
+                && m.kind
+                    == MappingKind::Cow(CowMapping {
+                        readable: true,
+                        executable: false,
+                    })
+        }));
+
+        for &(page_idx, rx_byte, rw_byte) in &[
+            (0usize, 0x11u8, 0x61u8),
+            (137, 0x22, 0x72),
+            (511, 0x33, 0x83),
+        ] {
+            let mut buf = [0u8; PAGE_SIZE];
+            manager
+                .shared_mem
+                .read_snapshot_gpa(rx_pages[page_idx].phys_base, &mut buf)
+                .unwrap();
+            assert_eq!(buf, [rx_byte; PAGE_SIZE]);
+            manager
+                .shared_mem
+                .read_snapshot_gpa(rw_pages[page_idx].phys_base, &mut buf)
+                .unwrap();
+            assert_eq!(buf, [rw_byte; PAGE_SIZE]);
+        }
     }
 }

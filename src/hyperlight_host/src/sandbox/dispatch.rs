@@ -4,11 +4,10 @@
 //! FIFO dispatch of guest-to-host messages.
 
 use std::fmt::Display;
-use std::sync::Mutex;
 
 use anyhow::{Context, anyhow};
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
-use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
+use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, Values};
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
 use hyperlight_common::stream::Mux;
 use hyperlight_common::transport::{MsgKind, PendingMessage};
@@ -35,10 +34,10 @@ impl PendingCall {
 /// Failures that prevent the host from replying to a guest request.
 #[derive(Debug, thiserror::Error)]
 pub enum GuestRequestError {
+    #[error("Execution was canceled by the host")]
+    CanceledByHost,
     #[error("Failed to read host function call: {0}")]
     ReadHostFunctionCall(String),
-    #[error("Failed to acquire lock at {0}:{1} - {2}")]
-    LockFailed(&'static str, u32, String),
     #[error("Failed to write host function response: {0}")]
     WriteHostFunctionResponse(String),
 }
@@ -66,11 +65,26 @@ pub(crate) enum DispatchError {
     Request(#[from] GuestRequestError),
 }
 
+/// Look up `name` and invoke it without locking the registry.
+///
+/// Concurrent-safe host functions run in parallel across vCPUs, while `FnMut`
+/// registrations serialize on their own per-function mutex.
+fn invoke_host_function(
+    host_funcs: &FunctionRegistry,
+    name: &str,
+    args: Values,
+) -> crate::Result<Values> {
+    let function = host_funcs.host_function(name);
+    function.and_then(|function| {
+        crate::metrics::maybe_time_and_emit_host_call(name, || function.call(args))
+    })
+}
+
 /// Process messages in order until we reply to a request or the queue is empty.
 /// `host_funcs` permits requests. `pending` accepts one matching response.
 pub(crate) fn dispatch_guest_requests(
     mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
-    host_funcs: Option<&Mutex<FunctionRegistry>>,
+    host_funcs: Option<&FunctionRegistry>,
     mut pending: Option<&mut PendingCall>,
 ) -> Result<(), DispatchError> {
     let max_recv_len = mem_mgr.layout.get_g2h_queue_dims().pool_len();
@@ -157,7 +171,7 @@ fn recv_request(
     mut message: RecvMessage,
     reply: G2hReply,
     encode_buffer: &mut Vec<u8>,
-    host_funcs: Option<&Mutex<FunctionRegistry>>,
+    host_funcs: Option<&FunctionRegistry>,
 ) -> Result<(), DispatchError> {
     let host_funcs = host_funcs.context("Unexpected G2H Request message")?;
     let cid = message.cid();
@@ -178,10 +192,7 @@ fn recv_request(
         return Err(GuestRequestError::read("G2H request does not target a host function").into());
     }
 
-    let result = host_funcs
-        .try_lock()
-        .map_err(|err| GuestRequestError::LockFailed(file!(), line!(), err.to_string()))?
-        .call_host_function(&call.function_name, call.parameters)
+    let result = invoke_host_function(host_funcs, &call.function_name, call.parameters)
         .map_err(|err| GuestError::new(ErrorCode::HostFunctionError, err.to_string()));
 
     let result = FunctionCallResult::new(result);
@@ -411,7 +422,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let funcs = Mutex::new(funcs.into_inner());
+        let funcs = funcs.into_inner();
 
         dispatch_guest_requests(&mut mgr, Some(&funcs), Some(&mut call)).unwrap();
 
@@ -423,7 +434,7 @@ mod tests {
 
     #[test]
     fn empty_wait_succeeds() {
-        on_wait(&mut queued(&[]), &Mutex::default()).unwrap();
+        on_wait(&mut queued(&[]), &FunctionRegistry::default()).unwrap();
     }
 
     #[test]
@@ -450,7 +461,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let funcs = Mutex::new(funcs.into_inner());
+        let funcs = funcs.into_inner();
 
         on_wait(&mut mgr, &funcs).unwrap();
         assert_eq!(calls.try_iter().collect::<Vec<_>>(), [1]);
@@ -463,7 +474,7 @@ mod tests {
     #[test]
     fn wait_rejects_a_response() {
         let mut mgr = queued(&[(response(1), 0)]);
-        let error = on_wait(&mut mgr, &Mutex::default()).unwrap_err();
+        let error = on_wait(&mut mgr, &FunctionRegistry::default()).unwrap_err();
 
         assert!(matches!(error, GuestRequestError::ReadHostFunctionCall(_)));
         assert!(error.to_string().contains("Unexpected G2H Response"));
@@ -472,7 +483,7 @@ mod tests {
     #[test]
     fn wait_requires_a_writable_reply() {
         let mut mgr = queued(&[(request(1), 0)]);
-        let error = on_wait(&mut mgr, &Mutex::default()).unwrap_err();
+        let error = on_wait(&mut mgr, &FunctionRegistry::default()).unwrap_err();
 
         assert!(matches!(
             error,
@@ -483,7 +494,7 @@ mod tests {
     #[test]
     fn detached_consumer_fails_a_wait() {
         let mut mgr = manager(&TestCase::new());
-        let error = on_wait(&mut mgr, &Mutex::default()).unwrap_err();
+        let error = on_wait(&mut mgr, &FunctionRegistry::default()).unwrap_err();
 
         assert!(matches!(error, GuestRequestError::ReadHostFunctionCall(_)));
     }
@@ -572,5 +583,107 @@ mod tests {
     fn progress_halt_rejects_a_response() {
         let mut mgr = queued(&[(response(1), 0)]);
         assert_transport_error(drain_after_halt(&mut mgr, None), "Unexpected G2H Response");
+    }
+
+    mod host_calls {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::thread;
+        use std::time::Duration;
+
+        use hyperlight_common::flatbuffer_wrappers::function_types::{Value, Values};
+
+        use super::super::{GuestRequestError, invoke_host_function};
+        use crate::HostFunctions;
+        use crate::func::{Registerable, ValueTuple};
+        use crate::sandbox::host_funcs::FunctionRegistry;
+
+        const CALLERS: usize = 8;
+        const WAIT: Duration = Duration::from_secs(10);
+
+        fn registry(funcs: HostFunctions) -> Arc<FunctionRegistry> {
+            Arc::new(funcs.into_inner())
+        }
+
+        fn call_from_threads(registry: &Arc<FunctionRegistry>) -> Vec<Values> {
+            let handles: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    let registry = registry.clone();
+                    thread::spawn(move || {
+                        invoke_host_function(&registry, "f", Values::new()).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        }
+
+        #[test]
+        fn concurrent_function_runs_eight_calls_at_once() {
+            let arrived = Arc::new((Mutex::new(0usize), Condvar::new()));
+            let mut funcs = HostFunctions::empty();
+            let shared = arrived.clone();
+            funcs
+                .register_concurrent_host_function("f", move || {
+                    let (count, all_here) = &*shared;
+                    let mut count = count.lock().unwrap();
+                    *count += 1;
+                    all_here.notify_all();
+                    let (count, timeout) = all_here
+                        .wait_timeout_while(count, WAIT, |count| *count < CALLERS)
+                        .unwrap();
+                    assert!(!timeout.timed_out(), "only {} calls overlapped", *count);
+                    Ok(1i32)
+                })
+                .unwrap();
+
+            let results = call_from_threads(&registry(funcs));
+            assert!(results.iter().all(|r| r.as_slice() == [Value::Int(1)]));
+        }
+
+        #[test]
+        fn fn_mut_function_stays_serialized() {
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let overlaps = Arc::new(AtomicUsize::new(0));
+            let mut funcs = HostFunctions::empty();
+            let (flight, overlap) = (in_flight.clone(), overlaps.clone());
+            let mut calls = 0i32;
+            funcs
+                .register_host_function("f", move || {
+                    if flight.fetch_add(1, Ordering::SeqCst) != 0 {
+                        overlap.fetch_add(1, Ordering::SeqCst);
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                    calls += 1;
+                    flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(calls)
+                })
+                .unwrap();
+
+            let results = call_from_threads(&registry(funcs));
+            assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+            let mut seen: Vec<_> = results
+                .into_iter()
+                .map(|r| i32::from_value(r).unwrap())
+                .collect();
+            seen.sort_unstable();
+            assert_eq!(seen, (1..=CALLERS as i32).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn unknown_function_is_an_error_result() {
+            let registry = registry(HostFunctions::empty());
+            assert!(invoke_host_function(&registry, "missing", Values::new()).is_err());
+        }
+
+        #[test]
+        fn canceled_by_host_survives_anyhow_downcast_without_stringification() {
+            let wrapped: anyhow::Result<()> = Err(GuestRequestError::CanceledByHost.into());
+            let recovered = wrapped.map_err(|err| match err.downcast::<GuestRequestError>() {
+                Ok(GuestRequestError::CanceledByHost) => GuestRequestError::CanceledByHost,
+                Ok(other) => GuestRequestError::WriteHostFunctionResponse(other.to_string()),
+                Err(err) => GuestRequestError::WriteHostFunctionResponse(err.to_string()),
+            });
+            assert!(matches!(recovered, Err(GuestRequestError::CanceledByHost)));
+        }
     }
 }

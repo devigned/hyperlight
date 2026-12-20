@@ -85,13 +85,13 @@ pub(crate) fn set_up_hypervisor_partition(
         && matches!(mgr.next_action, NextAction::Initialise(_))
         && _load_info.debug_vectors.is_none()
     {
-        #[cfg(kvm)]
-        let needs_vectors = !matches!(
-            crate::hypervisor::virtual_machine::get_available_hypervisor(),
-            Some(crate::hypervisor::virtual_machine::HypervisorType::Kvm)
-        );
-        #[cfg(not(kvm))]
-        let needs_vectors = true;
+        let needs_vectors = match crate::hypervisor::virtual_machine::get_available_hypervisor() {
+            #[cfg(kvm)]
+            Some(crate::hypervisor::virtual_machine::HypervisorType::Kvm) => false,
+            #[cfg(hvf)]
+            Some(crate::hypervisor::virtual_machine::HypervisorType::Hvf) => false,
+            _ => true,
+        };
         if needs_vectors {
             return Err(HyperlightVmError::Create(
                 crate::hypervisor::virtual_machine::VmError::Debug(
@@ -217,23 +217,21 @@ mod tests {
     }
 
     #[test]
-    fn busy_registry_during_startup_fails_initialization() {
-        use crate::hypervisor::hyperlight_vm::{HyperlightVmError, InitializeError};
-        use crate::sandbox::dispatch::GuestRequestError;
+    fn shared_registry_clone_does_not_block_startup_host_call() {
+        use crate::func::Registerable;
 
         let path = simple_guest_as_pathbuf().with_file_name("simpleguest-initial-data");
-        let sandbox = UninitializedSandbox::new(GuestBinary::FilePath(path), None).unwrap();
-        let registry = sandbox.host_funcs.clone();
-        let _guard = registry.lock().unwrap();
+        let mut sandbox = UninitializedSandbox::new(GuestBinary::FilePath(path), None).unwrap();
+        sandbox
+            .register_host_function("InitialData", || {
+                Ok::<_, HyperlightError>(vec![Bytes::copy_from_slice(b"shared")])
+            })
+            .unwrap();
+        let _shared_registry = sandbox.host_funcs.clone();
 
-        assert_matches!(
-            sandbox.evolve(),
-            Err(HyperlightError::HyperlightVmError(
-                HyperlightVmError::Initialize(InitializeError::GuestRequest(
-                    GuestRequestError::LockFailed(..)
-                ))
-            ))
-        );
+        let mut ready = sandbox.evolve().unwrap();
+        let data: Vec<Bytes> = ready.call("ReadInitialData", ()).unwrap();
+        assert_eq!(data.concat(), b"shared");
     }
 
     #[test]

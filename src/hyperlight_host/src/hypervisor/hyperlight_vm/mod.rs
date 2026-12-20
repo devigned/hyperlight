@@ -146,7 +146,10 @@ impl DispatchGuestCallError {
         let promoted_error = match self {
             DispatchGuestCallError::Run(
                 RunVmError::CancelledBeforeEntry | RunVmError::ExecutionCancelledByHost,
-            ) => HyperlightError::ExecutionCanceledByHost(),
+            )
+            | DispatchGuestCallError::GuestRequest(GuestRequestError::CanceledByHost) => {
+                HyperlightError::ExecutionCanceledByHost()
+            }
 
             DispatchGuestCallError::Run(RunVmError::HandleIo(HandleIoError::Outb(
                 HandleOutbError::GuestAborted { code, message },

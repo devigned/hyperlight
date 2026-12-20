@@ -15,7 +15,7 @@ use crate::HyperlightError::HostFunctionNotFound;
 use crate::Result;
 use crate::func::host_functions::TypeErasedHostFunction;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 /// A Wrapper around details of functions exposed by the Host
 pub struct FunctionRegistry {
     functions_map: HashMap<String, FunctionEntry>,
@@ -104,6 +104,7 @@ impl From<&FunctionRegistry> for HostFunctionDetails {
     }
 }
 
+#[derive(Clone)]
 pub struct FunctionEntry {
     pub function: TypeErasedHostFunction,
     pub parameter_types: &'static [ValueType],
@@ -125,6 +126,16 @@ impl FunctionRegistry {
         self.functions_map
             .get(name)
             .map(|entry| (entry.parameter_types, entry.return_types))
+    }
+
+    /// Return a shared handle to the function named `name`.
+    ///
+    /// Concurrent-safe functions invoked through the handle run in parallel.
+    pub(crate) fn host_function(&self, name: &str) -> Result<TypeErasedHostFunction> {
+        self.functions_map
+            .get(name)
+            .map(|entry| entry.function.clone())
+            .ok_or_else(|| HostFunctionNotFound(name.to_string()))
     }
 
     /// Create a registry with the default stdout function.
@@ -150,7 +161,7 @@ impl FunctionRegistry {
     /// and `Err` otherwise.
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
     #[allow(dead_code)]
-    pub(super) fn host_print(&mut self, msg: String) -> Result<i32> {
+    pub(super) fn host_print(&self, msg: String) -> Result<i32> {
         use crate::func::ValueTuple;
 
         let res = self.call_host_func_impl("HostPrint", smallvec![Value::String(msg)])?;
@@ -163,6 +174,7 @@ impl FunctionRegistry {
     /// Return `Err` if no such function exists,
     /// its parameter list doesn't match `args`, or there was another error
     /// getting, configuring or calling the function.
+    #[cfg(test)]
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
     pub(super) fn call_host_function(&self, name: &str, args: Values) -> Result<Values> {
         self.call_host_func_impl(name, args)

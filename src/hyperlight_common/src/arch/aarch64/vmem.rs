@@ -25,6 +25,8 @@ pub type PhysAddr = u64;
 const VA_BITS: usize = 48;
 pub const ATTR_INDEX_NORMAL: u8 = 0;
 const SOFTWARE_USE_COW: u8 = 0b1;
+const L1_BLOCK_RESERVED_MASK: u64 = 0x3ffe_f000; // Bits [29:17] and [15:12] on 1 GiB L1 block (bit 16 is nT)
+const L2_BLOCK_RESERVED_MASK: u64 = 0x001e_f000; // Bits [20:17] and [15:12] on 2 MiB L2 block (bit 16 is nT)
 
 const INVALID_KIND_MIN_BIT: u8 = 2;
 const INVALID_KIND_MAX_BIT: u8 = 2;
@@ -178,7 +180,8 @@ unsafe fn map_page<
             SOFTWARE_USE_COW,
             false,
         ),
-        MappingKind::Unmapped => 0,
+        // Device mappings are x86-64 only: leave the page unmapped.
+        MappingKind::Unmapped | MappingKind::Mmio(_) => 0,
         MappingKind::ZeroInit(bm) => {
             let mut desc = (INVALID_KIND_ZERO_INIT as u64) << INVALID_KIND_MIN_BIT;
             if bm.readable {
@@ -232,6 +235,27 @@ unsafe fn next_level_table_if_present<Op: TableReadOps>(
     }
 }
 
+#[inline(always)]
+fn decode_leaf_kind(desc: u64) -> MappingKind {
+    // The division of flags in the mapping structure does not perfectly
+    // capture separate EL0 and EL1 instruction permissions. Mark a leaf
+    // executable whenever PXN (bit 53) is clear.
+    let executable = bits::<53, 53>(desc) == 0;
+    let _user_accessible = bits::<6, 6>(desc) != 0; // AP[1]
+    if bits::<58, 55>(desc) == SOFTWARE_USE_COW as u64 {
+        MappingKind::Cow(CowMapping {
+            readable: true,
+            executable,
+        })
+    } else {
+        MappingKind::Basic(BasicMapping {
+            readable: true,
+            writable: bits::<7, 7>(desc) == 0, // AP[2]
+            executable,
+        })
+    }
+}
+
 unsafe fn read_final_level_descriptor<Op: TableReadOps, P: UpdateParent<Op>>(
     op: &Op,
     rq: &MapResponse<Op, P>,
@@ -244,32 +268,11 @@ unsafe fn read_final_level_descriptor<Op: TableReadOps, P: UpdateParent<Op>>(
         // now---VA_BITS does not include the bit that
         // selects between the ttbr0 and ttbr1 spaces.
         let virt_addr = rq.vmin;
-        // The division of flags in the mapping structure
-        // does not perfectly capture the fact that
-        // user-level data and instruction access
-        // permissions can be different.  For now, we just
-        // assume that the mapping should be marked as
-        // executable if it was executable to the kernel
-        // at all.
-        let executable = bits::<53, 53>(desc) == 0;
-        let _user_accessible = bits::<6, 6>(desc) != 0; // AP[1]
-        let kind = if bits::<58, 55>(desc) == SOFTWARE_USE_COW as u64 {
-            MappingKind::Cow(CowMapping {
-                readable: true,
-                executable,
-            })
-        } else {
-            MappingKind::Basic(BasicMapping {
-                readable: true,
-                writable: bits::<7, 7>(desc) == 0, // AP[2]
-                executable,
-            })
-        };
         Some(Mapping {
             phys_base: phys_addr,
             virt_base: virt_addr,
             len: PAGE_SIZE as u64,
-            kind,
+            kind: decode_leaf_kind(desc),
         })
     } else {
         let ik = bits::<INVALID_KIND_MAX_BIT, INVALID_KIND_MIN_BIT>(desc);
@@ -356,11 +359,13 @@ where
 enum WalkNextLevelResponse<Op: TableReadOps, P: UpdateParent<Op>> {
     WalkNextLevel(MapResponse<Op, P>),
     AlreadySeen(SpaceReferenceMapping),
+    Block(Mapping),
 }
 
 enum WalkNextLevelRequest<Op: TableReadOps, P: UpdateParent<Op>> {
     WalkNextLevel(MapRequest<Op, P>),
     AlreadySeen(SpaceReferenceMapping),
+    Block(Mapping),
 }
 fn walk_check_request_seen<Op: TableReadOps, P: UpdateParent<Op>>(
     seen_pts: &Option<Rc<RefCell<BTreeMap<u64, SpaceReferenceMapping>>>>,
@@ -395,10 +400,9 @@ fn walk_check_request_seen<Op: TableReadOps, P: UpdateParent<Op>>(
         }
     }
 }
-fn walk_next_level_table<Op: TableReadOps, P: UpdateParent<Op>>(
+fn walk_l0_table<Op: TableReadOps, P: UpdateParent<Op>>(
     op: &Op,
     x: WalkNextLevelResponse<Op, P>,
-    next_depth: usize,
     space: SpaceId,
     seen_pts: &Option<Rc<RefCell<BTreeMap<u64, SpaceReferenceMapping>>>>,
 ) -> Option<WalkNextLevelRequest<Op, P::ChildType>>
@@ -410,11 +414,86 @@ where
         WalkNextLevelResponse::AlreadySeen(sm) => {
             return Some(WalkNextLevelRequest::AlreadySeen(sm));
         }
+        WalkNextLevelResponse::Block(m) => {
+            return Some(WalkNextLevelRequest::Block(m));
+        }
     };
     let next_base = unsafe { require_table_exist(op, rq)? };
-    Some(walk_check_request_seen(
-        seen_pts, space, next_depth, next_base,
-    ))
+    Some(walk_check_request_seen(seen_pts, space, 1, next_base))
+}
+
+fn walk_block_or_table<const LOW_BIT: u8, Op: TableReadOps, P: UpdateParent<Op>>(
+    op: &Op,
+    x: WalkNextLevelResponse<Op, P>,
+    next_depth: usize,
+    space: SpaceId,
+    seen_pts: &Option<Rc<RefCell<BTreeMap<u64, SpaceReferenceMapping>>>>,
+    reserved_mask: u64,
+) -> Option<WalkNextLevelRequest<Op, P::ChildType>>
+where
+    P::ChildType: UpdateParent<Op>,
+{
+    let rq = match x {
+        WalkNextLevelResponse::WalkNextLevel(rq) => rq,
+        WalkNextLevelResponse::AlreadySeen(sm) => {
+            return Some(WalkNextLevelRequest::AlreadySeen(sm));
+        }
+        WalkNextLevelResponse::Block(m) => {
+            return Some(WalkNextLevelRequest::Block(m));
+        }
+    };
+    let desc: u64 = unsafe { op.read_entry(rq.entry_ptr) };
+    match early_level_descriptor_kind(desc)? {
+        EarlyLevelDescriptorKind::Table => {
+            let next_base = MapRequest {
+                table_base: Op::from_phys(bits::<47, 12>(desc) << 12),
+                vmin: rq.vmin,
+                len: rq.len,
+                update_parent: rq.update_parent.for_child_at_entry(rq.entry_ptr),
+            };
+            Some(walk_check_request_seen(
+                seen_pts, space, next_depth, next_base,
+            ))
+        }
+        EarlyLevelDescriptorKind::Block => {
+            if (desc & reserved_mask) != 0 {
+                return None;
+            }
+            let low_mask = (1u64 << LOW_BIT) - 1;
+            let block_phys = desc & PTE_ADDR_MASK & !low_mask;
+            let sub_off = rq.vmin & low_mask;
+            Some(WalkNextLevelRequest::Block(Mapping {
+                phys_base: block_phys + sub_off,
+                virt_base: rq.vmin,
+                len: rq.len,
+                kind: decode_leaf_kind(desc),
+            }))
+        }
+    }
+}
+
+enum DoWalkNextLevelIter<
+    const HIGH_BIT: u8,
+    const LOW_BIT: u8,
+    Op: TableReadOps,
+    P: UpdateParent<Op>,
+> {
+    Table(crate::vmem::ModifyPteIterator<HIGH_BIT, LOW_BIT, Op, P>),
+    Single(Option<WalkNextLevelResponse<Op, P>>),
+}
+
+impl<const HIGH_BIT: u8, const LOW_BIT: u8, Op: TableReadOps, P: UpdateParent<Op>> Iterator
+    for DoWalkNextLevelIter<HIGH_BIT, LOW_BIT, Op, P>
+{
+    type Item = WalkNextLevelResponse<Op, P>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Table(iter) => iter.next().map(WalkNextLevelResponse::WalkNextLevel),
+            Self::Single(slot) => slot.take(),
+        }
+    }
 }
 
 fn do_walk_next_level<
@@ -424,24 +503,18 @@ fn do_walk_next_level<
     P: UpdateParent<Op>,
 >(
     x: WalkNextLevelRequest<Op, P>,
-) -> impl Iterator<Item = WalkNextLevelResponse<Op, P>> {
-    let (iter_a, iter_b) = match x {
-        WalkNextLevelRequest::WalkNextLevel(rq) => (
-            Some(
-                modify_ptes::<HIGH_BIT, LOW_BIT, Op, P>(rq)
-                    .map(|r| WalkNextLevelResponse::WalkNextLevel(r)),
-            ),
-            None,
-        ),
-        WalkNextLevelRequest::AlreadySeen(sm) => (
-            None,
-            Some(core::iter::once(WalkNextLevelResponse::AlreadySeen(sm))),
-        ),
-    };
-    iter_a
-        .into_iter()
-        .flatten()
-        .chain(iter_b.into_iter().flatten())
+) -> DoWalkNextLevelIter<HIGH_BIT, LOW_BIT, Op, P> {
+    match x {
+        WalkNextLevelRequest::WalkNextLevel(rq) => {
+            DoWalkNextLevelIter::Table(modify_ptes::<HIGH_BIT, LOW_BIT, Op, P>(rq))
+        }
+        WalkNextLevelRequest::AlreadySeen(sm) => {
+            DoWalkNextLevelIter::Single(Some(WalkNextLevelResponse::AlreadySeen(sm)))
+        }
+        WalkNextLevelRequest::Block(m) => {
+            DoWalkNextLevelIter::Single(Some(WalkNextLevelResponse::Block(m)))
+        }
+    }
 }
 
 /// # Safety
@@ -517,6 +590,7 @@ pub unsafe fn virt_to_phys<'a, Op: TableReadOps + 'a>(
                 // false
                 SpaceAwareMapping::AnotherSpace(_) => None,
             })
+            .flat_map(crate::vmem::expand_mapping_pages)
     }
 }
 
@@ -534,9 +608,7 @@ unsafe fn internal_walk_va_spaces<'a, Op: TableReadOps + 'a>(
         impl Iterator<Item = crate::vmem::SpaceAwareMapping>,
     ),
 > + 'a {
-    let addr = address & ((1u64 << VA_BITS) - 1);
-    let vmin = addr & !((PAGE_SIZE as u64) - 1);
-    let vmax = core::cmp::min(addr + len, 1u64 << VA_BITS);
+    let (vmin, span_len) = crate::vmem::clamp_va_range::<VA_BITS>(address, len);
     let seen_pts: Option<Rc<RefCell<BTreeMap<u64, SpaceReferenceMapping>>>> = if do_dedup {
         Some(Rc::new(RefCell::new(BTreeMap::new())))
     } else {
@@ -551,7 +623,7 @@ unsafe fn internal_walk_va_spaces<'a, Op: TableReadOps + 'a>(
             MapRequest {
                 table_base: root,
                 vmin,
-                len: vmax.saturating_sub(vmin),
+                len: span_len,
                 update_parent: UpdateParentNone {},
             },
         );
@@ -559,22 +631,36 @@ unsafe fn internal_walk_va_spaces<'a, Op: TableReadOps + 'a>(
         let seen_pts_2 = seen_pts.clone();
         let seen_pts_3 = seen_pts.clone();
         let iter = do_walk_next_level::<47, 39, Op, _>(root_req)
-            .filter_map(move |r| walk_next_level_table(op.as_ref(), r, 1, root_id, &seen_pts_1))
+            .filter_map(move |r| walk_l0_table(op.as_ref(), r, root_id, &seen_pts_1))
             .flat_map(do_walk_next_level::<38, 30, Op, _>)
-            .filter_map(move |r| walk_next_level_table(op.as_ref(), r, 2, root_id, &seen_pts_2))
-            .flat_map(do_walk_next_level::<29, 21, Op, _>)
-            .filter_map(move |r| walk_next_level_table(op.as_ref(), r, 3, root_id, &seen_pts_3))
-            .flat_map(do_walk_next_level::<20, 12, Op, _>)
             .filter_map(move |r| {
-                let rq = match r {
-                    WalkNextLevelResponse::AlreadySeen(sm) => {
-                        return Some(SpaceAwareMapping::AnotherSpace(sm));
-                    }
-                    WalkNextLevelResponse::WalkNextLevel(rq) => rq,
-                };
-                unsafe {
+                walk_block_or_table::<30, Op, _>(
+                    op.as_ref(),
+                    r,
+                    2,
+                    root_id,
+                    &seen_pts_2,
+                    L1_BLOCK_RESERVED_MASK,
+                )
+            })
+            .flat_map(do_walk_next_level::<29, 21, Op, _>)
+            .filter_map(move |r| {
+                walk_block_or_table::<21, Op, _>(
+                    op.as_ref(),
+                    r,
+                    3,
+                    root_id,
+                    &seen_pts_3,
+                    L2_BLOCK_RESERVED_MASK,
+                )
+            })
+            .flat_map(do_walk_next_level::<20, 12, Op, _>)
+            .filter_map(move |r| match r {
+                WalkNextLevelResponse::AlreadySeen(sm) => Some(SpaceAwareMapping::AnotherSpace(sm)),
+                WalkNextLevelResponse::Block(m) => Some(SpaceAwareMapping::ThisSpace(m)),
+                WalkNextLevelResponse::WalkNextLevel(rq) => unsafe {
                     read_final_level_descriptor(op.as_ref(), &rq).map(SpaceAwareMapping::ThisSpace)
-                }
+                },
             });
         (root_id, iter)
     })
@@ -1054,5 +1140,322 @@ mod tests {
     fn test_to_phys_from_phys_roundtrip() {
         let addr = (3, 42);
         assert_eq!(MockTableOps::from_phys(MockTableOps::to_phys(addr)), addr);
+    }
+
+    // ==================== 2 MiB & 1 GiB Block descriptor tests ====================
+
+    fn encode_block_desc(phys_base: u64, kind: MappingKind, extra_bits: u64) -> u64 {
+        let (writable, executable, sw) = match kind {
+            MappingKind::Basic(bm) => (bm.writable, bm.executable, 0u8),
+            MappingKind::Cow(cm) => (false, cm.executable, SOFTWARE_USE_COW),
+            MappingKind::Unmapped | MappingKind::Mmio(_) | MappingKind::ZeroInit(_) => {
+                return 0;
+            }
+        };
+        let page = desc_for_page(phys_base, true, writable, executable, sw, false);
+        // Convert L3 page descriptor (`0b11`) into L1/L2 block descriptor (`0b01`).
+        (page & !0b11) | 0b01 | extra_bits
+    }
+
+    fn install_l2_2m_block(
+        ops: &MockTableOps,
+        virt_base: u64,
+        phys_base: u64,
+        kind: MappingKind,
+        extra_bits: u64,
+    ) {
+        assert_eq!(virt_base & ((1u64 << 21) - 1), 0);
+        assert_eq!(phys_base & ((1u64 << 21) - 1), 0);
+        let l0_entry = MockTableOps::entry_addr(ops.root_table(), bits::<47, 39>(virt_base) * 8);
+        let l1 = unsafe {
+            alloc_table_if_needed(
+                ops,
+                MapResponse {
+                    entry_ptr: l0_entry,
+                    vmin: virt_base,
+                    len: 1 << 21,
+                    update_parent: UpdateParentNone {},
+                },
+            )
+        }
+        .table_base;
+        let l1_entry = MockTableOps::entry_addr(l1, bits::<38, 30>(virt_base) * 8);
+        let l2 = unsafe {
+            alloc_table_if_needed(
+                ops,
+                MapResponse {
+                    entry_ptr: l1_entry,
+                    vmin: virt_base,
+                    len: 1 << 21,
+                    update_parent: UpdateParentNone {},
+                },
+            )
+        }
+        .table_base;
+        let l2_entry = MockTableOps::entry_addr(l2, bits::<29, 21>(virt_base) * 8);
+        unsafe { ops.write_entry(l2_entry, encode_block_desc(phys_base, kind, extra_bits)) };
+    }
+
+    fn install_l1_1g_block(
+        ops: &MockTableOps,
+        virt_base: u64,
+        phys_base: u64,
+        kind: MappingKind,
+        extra_bits: u64,
+    ) {
+        assert_eq!(virt_base & ((1u64 << 30) - 1), 0);
+        assert_eq!(phys_base & ((1u64 << 30) - 1), 0);
+        let l0_entry = MockTableOps::entry_addr(ops.root_table(), bits::<47, 39>(virt_base) * 8);
+        let l1 = unsafe {
+            alloc_table_if_needed(
+                ops,
+                MapResponse {
+                    entry_ptr: l0_entry,
+                    vmin: virt_base,
+                    len: 1 << 30,
+                    update_parent: UpdateParentNone {},
+                },
+            )
+        }
+        .table_base;
+        let l1_entry = MockTableOps::entry_addr(l1, bits::<38, 30>(virt_base) * 8);
+        unsafe { ops.write_entry(l1_entry, encode_block_desc(phys_base, kind, extra_bits)) };
+    }
+
+    #[test]
+    fn test_block_descriptors_2m_and_1g_walk_dedup_and_virt_to_phys() {
+        let ops = MockTableOps::new();
+        let rx = MappingKind::Basic(BasicMapping {
+            readable: true,
+            writable: false,
+            executable: true,
+        });
+        let cow = MappingKind::Cow(CowMapping {
+            readable: true,
+            executable: true,
+        });
+
+        // 4 KiB lead + 2 MiB L2 block (with `nT` bit 16 set!) + 4 KiB tail + 2 MiB CoW + 1 GiB L1 block.
+        unsafe {
+            map(
+                &ops,
+                Mapping {
+                    phys_base: 0x0fff_f000,
+                    virt_base: 0x001f_f000,
+                    len: PAGE_SIZE as u64,
+                    kind: rx,
+                },
+            );
+        }
+        install_l2_2m_block(&ops, 0x0020_0000, 0x1000_0000, rx, 1u64 << 16);
+        unsafe {
+            map(
+                &ops,
+                Mapping {
+                    phys_base: 0x1020_0000,
+                    virt_base: 0x0040_0000,
+                    len: PAGE_SIZE as u64,
+                    kind: rx,
+                },
+            );
+        }
+        install_l2_2m_block(&ops, 0x0060_0000, 0x2000_0000, cow, 0);
+        install_l1_1g_block(&ops, 0x4000_0000, 0x8000_0000, rx, 1u64 << 16);
+
+        // Second L0 root sharing L1 table (entry 0) with root 0.
+        let root2 = unsafe { ops.alloc_table() };
+        let l0_e0 = ops.get_entry(0, 0);
+        unsafe { ops.write_entry(root2, l0_e0) };
+
+        let walked = unsafe { walk_va_spaces(&ops, &[ops.root_table(), root2], 0, 0x8000_0000) };
+        assert_eq!(walked.len(), 2);
+        assert_eq!(walked[0].1.len(), 3);
+        let SpaceAwareMapping::ThisSpace(m0) = walked[0].1[0] else {
+            panic!("expected ThisSpace");
+        };
+        assert_eq!(
+            (m0.virt_base, m0.phys_base, m0.len, m0.kind),
+            (0x001f_f000, 0x0fff_f000, 0x20_2000, rx)
+        );
+        let SpaceAwareMapping::ThisSpace(m1) = walked[0].1[1] else {
+            panic!("expected ThisSpace");
+        };
+        assert_eq!(
+            (m1.virt_base, m1.phys_base, m1.len, m1.kind),
+            (0x0060_0000, 0x2000_0000, 0x20_0000, cow)
+        );
+        let SpaceAwareMapping::ThisSpace(m2) = walked[0].1[2] else {
+            panic!("expected ThisSpace");
+        };
+        assert_eq!(
+            (m2.virt_base, m2.phys_base, m2.len, m2.kind),
+            (0x4000_0000, 0x8000_0000, 0x4000_0000, rx)
+        );
+        assert!(matches!(walked[1].1[0], SpaceAwareMapping::AnotherSpace(_)));
+
+        // Point query at non-zero page offset inside 2 MiB and 1 GiB blocks.
+        let pt_2m = unsafe { virt_to_phys(&ops, 0x0021_7abc, 1).collect::<Vec<_>>() };
+        assert_eq!(pt_2m.len(), 1);
+        assert_eq!(pt_2m[0].virt_base, 0x0021_7000);
+        assert_eq!(pt_2m[0].phys_base, 0x1001_7000);
+        assert_eq!(pt_2m[0].len, PAGE_SIZE as u64);
+        assert_eq!(pt_2m[0].kind, rx);
+
+        let pt_1g = unsafe { virt_to_phys(&ops, 0x5234_5678, PAGE_SIZE as u64).next() }.unwrap();
+        assert_eq!(pt_1g.virt_base, 0x5234_5000);
+        assert_eq!(pt_1g.phys_base, 0x8000_0000 + 0x1234_5000);
+        assert_eq!(pt_1g.len, PAGE_SIZE as u64);
+        assert_eq!(pt_1g.kind, rx);
+    }
+
+    #[test]
+    fn test_reserved_bits_and_l0_block_rejected() {
+        let kind = MappingKind::Basic(BasicMapping {
+            readable: true,
+            writable: true,
+            executable: false,
+        });
+
+        // L2 2 MiB block: bits [20:17] and [15:12] (`0x001e_f000`) must be rejected; `nT` (bit 16) allowed.
+        for bit in (12..=15).chain(17..=20) {
+            let ops = MockTableOps::new();
+            install_l2_2m_block(&ops, 0x0020_0000, 0x1000_0000, kind, 1u64 << bit);
+            assert!(
+                unsafe { virt_to_phys(&ops, 0x0020_0000, 0x20_0000).next() }.is_none(),
+                "L2 block reserved bit {bit} should be rejected"
+            );
+            let walked = unsafe { walk_va_spaces(&ops, &[ops.root_table()], 0, 0x0060_0000) };
+            assert!(walked[0].1.is_empty());
+        }
+
+        // L1 1 GiB block: bits [29:17] and [15:12] (`0x3ffe_f000`) must be rejected; `nT` (bit 16) allowed.
+        for bit in (12..=15).chain(17..=29) {
+            let ops = MockTableOps::new();
+            install_l1_1g_block(&ops, 0x4000_0000, 0x8000_0000, kind, 1u64 << bit);
+            assert!(
+                unsafe { virt_to_phys(&ops, 0x4000_0000, PAGE_SIZE as u64).next() }.is_none(),
+                "L1 block reserved bit {bit} should be rejected"
+            );
+            let walked =
+                unsafe { walk_va_spaces(&ops, &[ops.root_table()], 0x4000_0000, 0x4000_0000) };
+            assert!(walked[0].1.is_empty());
+        }
+
+        // L0 block descriptor (`0b01`) is architecturally invalid with 4 KiB granule.
+        let ops = MockTableOps::new();
+        ops.tables.borrow_mut()[0][0] = encode_block_desc(0x8000_0000, kind, 0);
+        assert!(unsafe { virt_to_phys(&ops, 0x1000, 1).next() }.is_none());
+        let walked = unsafe { walk_va_spaces(&ops, &[ops.root_table()], 0, 0x10_0000) };
+        assert!(walked[0].1.is_empty());
+    }
+
+    #[test]
+    fn prop_walk_va_spaces_and_virt_to_phys_equivalence_across_mixed_blocks() {
+        fn decode_slot_kind(code: u8) -> Option<MappingKind> {
+            match code % 5 {
+                0 => None,
+                1 => Some(MappingKind::Basic(BasicMapping {
+                    readable: true,
+                    writable: false,
+                    executable: true,
+                })),
+                2 => Some(MappingKind::Basic(BasicMapping {
+                    readable: true,
+                    writable: true,
+                    executable: false,
+                })),
+                3 => Some(MappingKind::Cow(CowMapping {
+                    readable: true,
+                    executable: false,
+                })),
+                _ => Some(MappingKind::Cow(CowMapping {
+                    readable: true,
+                    executable: true,
+                })),
+            }
+        }
+
+        fn check(slots: Vec<u8>, use_1g: bool, q_start: u32, q_len: u32) -> bool {
+            let ops = MockTableOps::new();
+            for slot_idx in 0..4usize {
+                let b = slots.get(slot_idx).copied().unwrap_or(0);
+                let slot_va = (slot_idx as u64) << 21;
+                let slot_pa = 0x1000_0000 + ((slot_idx as u64) << 21);
+                if b & 0x80 != 0 {
+                    if let Some(kind) = decode_slot_kind(b & 0x7f) {
+                        let nt = if b & 0x40 != 0 { 1u64 << 16 } else { 0 };
+                        install_l2_2m_block(&ops, slot_va, slot_pa, kind, nt);
+                    }
+                } else {
+                    for p in [0usize, 1, 2, 255, 256, 510, 511] {
+                        let pb = slots
+                            .get(4 + slot_idx * 7 + p % 7)
+                            .copied()
+                            .unwrap_or(b.wrapping_add(p as u8));
+                        if let Some(kind) = decode_slot_kind(pb) {
+                            let off = (p as u64) * PAGE_SIZE as u64;
+                            unsafe {
+                                map(
+                                    &ops,
+                                    Mapping {
+                                        phys_base: slot_pa + off,
+                                        virt_base: slot_va + off,
+                                        len: PAGE_SIZE as u64,
+                                        kind,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if use_1g {
+                install_l1_1g_block(
+                    &ops,
+                    0x4000_0000,
+                    0x8000_0000,
+                    MappingKind::Basic(BasicMapping {
+                        readable: true,
+                        writable: false,
+                        executable: true,
+                    }),
+                    0,
+                );
+            }
+
+            let base_va = if use_1g && (q_start & 1 == 1) {
+                0x4000_0000u64 + (u64::from(q_start) % 0x0040_0000)
+            } else {
+                u64::from(q_start) % 0x0088_0000
+            };
+            let len = u64::from(q_len) % 0x0048_0000;
+
+            let v2p: Vec<Mapping> = unsafe { virt_to_phys(&ops, base_va, len).collect() };
+            if v2p.iter().any(|m| m.len != PAGE_SIZE as u64) {
+                return false;
+            }
+
+            let walked = unsafe { walk_va_spaces(&ops, &[ops.root_table()], base_va, len) };
+            let expanded_walk: Vec<Mapping> = walked[0]
+                .1
+                .iter()
+                .flat_map(|saw| match saw {
+                    SpaceAwareMapping::ThisSpace(m) => crate::vmem::expand_mapping_pages(*m),
+                    SpaceAwareMapping::AnotherSpace(_) => unreachable!(),
+                })
+                .collect();
+
+            v2p.len() == expanded_walk.len()
+                && v2p.iter().zip(&expanded_walk).all(|(a, b)| {
+                    a.virt_base == b.virt_base
+                        && a.phys_base == b.phys_base
+                        && a.len == b.len
+                        && a.kind == b.kind
+                })
+        }
+
+        quickcheck::QuickCheck::new()
+            .tests(100)
+            .quickcheck(check as fn(Vec<u8>, bool, u32, u32) -> bool);
     }
 }

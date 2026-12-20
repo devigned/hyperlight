@@ -108,7 +108,6 @@ impl ExeInfo {
     }
     /// Returns the capabilities declared by the guest's optional
     /// `.note.hyperlight-features` note, or `None` if it has none.
-    #[cfg_attr(not(smp_backend), allow(dead_code))]
     pub fn guest_features(&self) -> Option<hyperlight_common::version_note::GuestFeatures> {
         match self {
             ExeInfo::Elf(elf) => elf.guest_features(),
