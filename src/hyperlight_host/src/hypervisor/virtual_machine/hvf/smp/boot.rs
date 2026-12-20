@@ -16,7 +16,9 @@ use hyperlight_common::layout::{
 };
 use hyperlight_common::outb::VmAction;
 
-use super::super::{HvfCpu, MemorySpace, TimeoutableError, bindings};
+use super::super::{
+    HvfCpu, MemorySpace, TimeoutableError, bindings, host_cntfrq_hz, host_mach_absolute_time,
+};
 use super::image::{ApStart, Image, Initrd, Privatization, SealedHvfSmpInitrd};
 use super::{HvfKicks, Partition, TargetGuard, VcpuExitStats};
 use crate::hypervisor::InterruptHandle;
@@ -26,13 +28,17 @@ use crate::hypervisor::epoch::{
 };
 use crate::hypervisor::regs::{CommonRegisters, CommonSpecialRegisters};
 use crate::hypervisor::virtual_machine::VmExit;
-use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory};
+use crate::mem::shared_mem::{ExclusiveSharedMemory, FrozenScratch, HostSharedMemory};
 use crate::mem::virtq::{G2hConsumer, H2gConsumer, VirtqSnapshot, bind_smp_queues};
 #[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
 use crate::sandbox::host_funcs::FunctionRegistry;
 use crate::sandbox::snapshot::paused::{
-    FrozenContinuation, HVF_CPSR_SS, HVF_MDSCR_FORBIDDEN, KvmSmpExitStats,
+    ContinuationTag, FrozenContinuation, HVF_CPSR_SS, HVF_MDSCR_FORBIDDEN, KvmSmpExitStats,
+    MT_PAUSED_MACHINE_CONFIG_V1, MT_PAUSED_MACHINE_IMAGE_V1, MT_PAUSED_MACHINE_SCRATCH_V1,
+    PAUSED_MACHINE_FORMAT_VERSION, PausedBackendKind, PausedBackendState, PausedHvfVcpuState,
+    PausedMachine, PausedMachineConfig, PausedMachineInner, StoppedMoveGuestProfile,
+    verify_no_open_external_resources,
 };
 use crate::{Result, new_error};
 
@@ -60,22 +66,12 @@ struct ApState {
     last_continuation: Option<FrozenContinuation>,
 }
 
-#[cfg(any(crashdump, gdb))]
-#[derive(Clone)]
-struct CachedVcpuState {
-    regs: CommonRegisters,
-    sregs: CommonSpecialRegisters,
-    fpu: CommonFpu,
-}
-
 struct VcpuSlot {
     ipi_controls: Box<[HostSharedMemory]>,
     queue: G2hConsumer,
     g2h_bufs: crate::sandbox::dispatch::G2hBuffers,
     ap: Option<ApState>,
     stats: VcpuExitStats,
-    #[cfg(any(crashdump, gdb))]
-    cached_state: Option<CachedVcpuState>,
 }
 
 struct ApOwnerLocal {
@@ -449,14 +445,6 @@ fn bsp_owner_loop(shared: Arc<BspOwnerShared>, mut cpu: HvfCpu) {
                 &mut slot.stats,
             )
         })());
-        #[cfg(any(crashdump, gdb))]
-        if let (Ok(regs), Ok(sregs), Ok(fpu)) = (
-            cpu.get_vcpu_regs(),
-            cpu.get_vcpu_sregs(),
-            cpu.get_vcpu_fpregs(),
-        ) {
-            slot.cached_state = Some(CachedVcpuState { regs, sregs, fpu });
-        }
         let mut state = shared.state.lock();
         let shutting_down = matches!(*state, BspOwnerState::Shutdown);
         if !shutting_down {
@@ -596,49 +584,13 @@ fn run_ap_worker(
             if let Some(ap) = slot.ap.as_mut() {
                 ap.continuation = *cont;
                 ap.last_continuation = Some(*frozen);
-                #[cfg(any(crashdump, gdb))]
-                if let (Ok(mut regs), Ok(mut sregs), Ok(fpu)) = (
-                    local.cpu.get_vcpu_regs(),
-                    local.cpu.get_vcpu_sregs(),
-                    local.cpu.get_vcpu_fpregs(),
-                ) {
-                    if matches!(cont, ApContinuation::Parked { .. }) {
-                        regs.pc = ap.start.resume;
-                        regs.sp = ap.start.stack;
-                        regs.x[0] = u64::from(ap_id);
-                        regs.x[1] = ap.start.argument;
-                        regs.pstate = PSTATE_EL1H_MASKED;
-                        sregs.sp_el0 = ap.start.stack;
-                        sregs.sp_el1 = ap.start.stack;
-                        sregs.tpidr_el1 = ap.start.percpu_base;
-                        sregs.tpidrro_el0 = u64::from(ap_id);
-                    }
-                    slot.cached_state = Some(CachedVcpuState { regs, sregs, fpu });
-                }
             }
             cancel_peers.active = false;
         }
         Err(crate::HyperlightError::ExecutionCanceledByHost()) => {
-            #[cfg(any(crashdump, gdb))]
-            if let (Ok(regs), Ok(sregs), Ok(fpu)) = (
-                local.cpu.get_vcpu_regs(),
-                local.cpu.get_vcpu_sregs(),
-                local.cpu.get_vcpu_fpregs(),
-            ) {
-                slot.cached_state = Some(CachedVcpuState { regs, sregs, fpu });
-            }
             cancel_peers.active = false;
         }
-        Err(_) => {
-            #[cfg(any(crashdump, gdb))]
-            if let (Ok(regs), Ok(sregs), Ok(fpu)) = (
-                local.cpu.get_vcpu_regs(),
-                local.cpu.get_vcpu_sregs(),
-                local.cpu.get_vcpu_fpregs(),
-            ) {
-                slot.cached_state = Some(CachedVcpuState { regs, sregs, fpu });
-            }
-        }
+        Err(_) => {}
     }
     result.map(|(cont, _)| cont)
 }
@@ -898,7 +850,7 @@ impl EpochContext {
                     VmExit::Unknown(reason) => {
                         Err(new_error!("unexpected HVF SMP exit on vCPU {id}: {reason}"))
                     }
-                }
+                                    }
             },
         )?
     }
@@ -1259,8 +1211,6 @@ impl Image {
                 g2h_bufs: crate::sandbox::dispatch::G2hBuffers::default(),
                 ap: None,
                 stats: VcpuExitStats::default(),
-                #[cfg(any(crashdump, gdb))]
-                cached_state: None,
             })
             .collect();
 
@@ -1289,6 +1239,16 @@ impl Machine {
         for slot in &self.cpus {
             slot.stats.fold_into(dst);
         }
+    }
+
+    fn freeze_scratch(&self) -> Result<FrozenScratch> {
+        if (0..self.partition.count).any(|id| self.partition.kicks.has_active_target(id)) {
+            return Err(new_error!("stopped HVF cut retains an active kick target"));
+        }
+        Ok(self
+            .partition
+            .scratch
+            .freeze_partition(&self.start_blocks)?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1650,6 +1610,8 @@ struct PreparedHvfPaused {
 pub(crate) struct SmpSandbox {
     initrd: Option<Initrd>,
     registry: Arc<FunctionRegistry>,
+    approved_stopped_move_profile: Option<StoppedMoveGuestProfile>,
+    external_resources_clean: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
     pub(super) wait_for_park: bool,
     retired_stats: KvmSmpExitStats,
@@ -1664,11 +1626,732 @@ impl SmpSandbox {
         &self.registry
     }
 
+    pub(crate) fn set_approved_stopped_move_profile(
+        &mut self,
+        profile: Option<StoppedMoveGuestProfile>,
+    ) {
+        self.approved_stopped_move_profile = profile;
+    }
+
+    pub(crate) fn set_external_resources_clean_guard(
+        &mut self,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
+        self.external_resources_clean = guard;
+    }
+
     fn take_machine(&mut self) -> Option<Machine> {
         self.interrupt.wake_slot().revoke(false);
         let m = self.machine.take()?;
         m.fold_stats_into(&mut self.retired_stats);
         Some(m)
+    }
+
+    fn quarantine_source(&mut self) {
+        if let Some(m) = self.take_machine() {
+            m.partition.epoch.close_tombstone();
+            m.partition.kicks.tombstone_kicks();
+        }
+    }
+
+    fn restore_stopped_wake_slot_if_ready<T>(&self, res: &Result<T>) {
+        if res.is_err()
+            && !matches!(res, Err(crate::HyperlightError::ExecutionCanceledByHost()))
+            && let Some(m) = self.machine.as_ref()
+        {
+            let bounds = self.user_scratch_gpa_bounds();
+            self.interrupt
+                .wake_slot()
+                .set_stopped(m.user_scratch.clone(), bounds, false);
+        }
+    }
+
+    /// Capture a linear 1-to-1 [`PausedMachine`] and drop `self.machine` (`CpuReservation(N)`)
+    /// before returning so 8-core Macs (`MAX_CPUS == 8`) can cold-restore immediately.
+    pub(crate) fn pause_to_token(&mut self) -> Result<PausedMachine> {
+        if self.machine.is_none() {
+            return Err(crate::HyperlightError::UnrecoverableSandbox);
+        }
+        let interrupt = self.interrupt.clone();
+        interrupt.wake_slot().revoke(false);
+        let res = interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
+            let (src_epoch, src_kicks) = {
+                let m = this
+                    .machine
+                    .as_ref()
+                    .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+                (m.partition.epoch.clone(), m.partition.kicks.clone())
+            };
+            let dyn_kicks: Arc<dyn EpochKicker> = src_kicks.clone();
+            interrupt.begin_staging(
+                op_id,
+                Arc::downgrade(&src_epoch),
+                Arc::downgrade(&dyn_kicks),
+            )?;
+            let inner = this.capture_stopped_inner()?;
+            let paused = PausedMachine::new(inner)?;
+            interrupt.commit_replacing(op_id, Some(&src_epoch), Some(&*src_kicks))?;
+            let _ = this.take_machine();
+            interrupt.check_not_cancelled(op_id)?;
+            Ok(paused)
+        });
+        self.restore_stopped_wake_slot_if_ready(&res);
+        res
+    }
+
+    /// Consume a linear [`PausedMachine`] into this HVF SMP sandbox, running all fallible
+    /// preflight checks before dropping any existing `self.machine` (`CpuReservation(N)`)
+    /// and reserving replacement vCPU slots strictly after drop (`8`-core `MAX_CPUS` safe).
+    pub(crate) fn resume_from_token(&mut self, paused: PausedMachine) -> Result<()> {
+        if paused.backend_kind() != Some(PausedBackendKind::HvfAarch64) {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "paused machine backend does not match destination HVF hypervisor",
+            });
+        }
+        let interrupt = self.interrupt.clone();
+        interrupt.wake_slot().revoke(false);
+        let res = interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
+            let inner = paused.consume()?;
+            let prev = this
+                .machine
+                .as_ref()
+                .map(|m| (m.partition.epoch.clone(), m.partition.kicks.clone()));
+            let (src_epoch_weak, src_kicks_weak) = match &prev {
+                Some((e, k)) => {
+                    let dyn_k: Arc<dyn EpochKicker> = k.clone();
+                    (Arc::downgrade(e), Arc::downgrade(&dyn_k))
+                }
+                None => (
+                    std::sync::Weak::new(),
+                    std::sync::Weak::<HvfKicks>::new() as _,
+                ),
+            };
+            interrupt.begin_staging(op_id, src_epoch_weak, src_kicks_weak)?;
+
+            // Run all fallible preflight checks and memory staging before
+            // dropping any existing `this.machine` so preflight refusals leave `this` intact.
+            let prep = this.prepare_paused_memory(&inner)?;
+
+            interrupt.commit_replacing(
+                op_id,
+                prev.as_ref().map(|(e, _)| e.as_ref()),
+                prev.as_ref().map(|(_, k)| k.as_ref() as &dyn EpochKicker),
+            )?;
+            // Drop any existing `Machine` (`CpuReservation(N)`) before calling
+            // `Partition::new` (`reserve_cpus(N)`) so 8-vCPU resume on 8-core Macs never deadlocks.
+            let _ = this.take_machine();
+
+            let candidate = this.finish_spawning_paused_machine(&inner, prep)?;
+            let dst_kicks: Arc<dyn EpochKicker> = candidate.partition.kicks.clone();
+            interrupt.enter_destination_barrier(
+                op_id,
+                Arc::downgrade(&candidate.partition.epoch),
+                Arc::downgrade(&dst_kicks),
+            )?;
+            interrupt.check_not_cancelled(op_id)?;
+            let bounds = this.user_scratch_gpa_bounds();
+            interrupt
+                .wake_slot()
+                .set_stopped(candidate.user_scratch.clone(), bounds, true);
+            this.machine = Some(candidate);
+            Ok(())
+        });
+        self.restore_stopped_wake_slot_if_ready(&res);
+        res
+    }
+
+    /// Atomically move this stopped HVF SMP sandbox onto fresh Stage-2 memory backings
+    /// while reusing its resident owner threads in place without dropping `CpuReservation(N)`.
+    pub(crate) fn live_move(&mut self) -> Result<()> {
+        if self.machine.is_none() {
+            return Err(crate::HyperlightError::UnrecoverableSandbox);
+        }
+        let interrupt = self.interrupt.clone();
+        interrupt.wake_slot().revoke(false);
+        let res = interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
+            let prev = {
+                let m = this
+                    .machine
+                    .as_ref()
+                    .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+                (m.partition.epoch.clone(), m.partition.kicks.clone())
+            };
+            let dyn_src: Arc<dyn EpochKicker> = prev.1.clone();
+            interrupt.begin_staging(op_id, Arc::downgrade(&prev.0), Arc::downgrade(&dyn_src))?;
+            let inner = this.capture_stopped_inner()?;
+            let prep = this.prepare_paused_memory(&inner)?;
+
+            interrupt.commit_replacing(op_id, Some(&prev.0), Some(&*prev.1))?;
+            if let Err(err) = this.install_paused_in_place(&inner, prep) {
+                this.quarantine_source();
+                return Err(err);
+            }
+            let (dst_epoch_weak, dst_kicks_weak, dst_user_scratch) = {
+                let m = this
+                    .machine
+                    .as_ref()
+                    .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+                let dyn_dst: Arc<dyn EpochKicker> = m.partition.kicks.clone();
+                (
+                    Arc::downgrade(&m.partition.epoch),
+                    Arc::downgrade(&dyn_dst),
+                    m.user_scratch.clone(),
+                )
+            };
+            interrupt.enter_destination_barrier(op_id, dst_epoch_weak, dst_kicks_weak)?;
+            interrupt.check_not_cancelled(op_id)?;
+            let bounds = this.user_scratch_gpa_bounds();
+            interrupt
+                .wake_slot()
+                .set_stopped(dst_user_scratch, bounds, true);
+            Ok(())
+        });
+        self.restore_stopped_wake_slot_if_ready(&res);
+        res
+    }
+
+    fn capture_stopped_inner(&mut self) -> Result<PausedMachineInner> {
+        let invalid = |reason| crate::HyperlightError::InvalidPausedMachine { reason };
+        verify_no_open_external_resources(
+            &self.registry,
+            self.external_resources_clean.as_deref(),
+        )?;
+
+        let (
+            dispatch,
+            wakes,
+            next_cid,
+            continuations,
+            cont_tags,
+            percpu_bases,
+            virtq,
+            scratch,
+            image,
+        ) = {
+            let m = self
+                .machine
+                .as_mut()
+                .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+            let dispatch = m
+                .dispatch
+                .ok_or_else(|| invalid("HVF BSP has not initialized"))?;
+            let count = self.image.layout.get_transport_arena().num_vcpus();
+            if m.cpus.len() != count || m.continuations.len() != count {
+                return Err(invalid("HVF partition vCPU count mismatch"));
+            }
+            let mut continuations = Vec::with_capacity(count);
+            let mut cont_tags = Vec::with_capacity(count);
+            let mut percpu_bases = Vec::with_capacity(count);
+            for (id, (slot, cont)) in m.cpus.iter().zip(&m.continuations).enumerate() {
+                let cont =
+                    (*cont).ok_or_else(|| invalid("HVF vCPU lacks a stopped continuation"))?;
+                let (tag, percpu) = match (id, cont, slot.ap.as_ref()) {
+                    (0, FrozenContinuation::CompletedBspHalt, None) => (
+                        ContinuationTag::CompletedBspHalt {
+                            dispatch_rip: dispatch.0,
+                            dispatch_rsp: dispatch.1,
+                        },
+                        None,
+                    ),
+                    (i, FrozenContinuation::RunningOrInterrupted, Some(ap)) if i > 0 => (
+                        ContinuationTag::RunningOrInterrupted {
+                            resume_rip: ap.start.resume,
+                            resume_rsp: ap.start.stack,
+                            argument: ap.start.argument,
+                        },
+                        Some(ap.start.percpu_base),
+                    ),
+                    (i, FrozenContinuation::RetiredParkUnclaimed { deadline }, Some(ap))
+                        if i > 0 =>
+                    {
+                        (
+                            ContinuationTag::RetiredParkUnclaimed {
+                                timed: deadline.is_some(),
+                                resume_rip: ap.start.resume,
+                                resume_rsp: ap.start.stack,
+                                argument: ap.start.argument,
+                            },
+                            Some(ap.start.percpu_base),
+                        )
+                    }
+                    (i, FrozenContinuation::ClaimedWakeInstalled, Some(ap)) if i > 0 => (
+                        ContinuationTag::ClaimedWakeInstalled {
+                            resume_rip: ap.start.resume,
+                            resume_rsp: ap.start.stack,
+                            argument: ap.start.argument,
+                        },
+                        Some(ap.start.percpu_base),
+                    ),
+                    _ => {
+                        return Err(invalid(
+                            "offline HVF AP or invalid per-vCPU continuation role",
+                        ));
+                    }
+                };
+                continuations.push(cont);
+                cont_tags.push(tag);
+                percpu_bases.push(percpu);
+            }
+
+            let epoch = m.partition.epoch.clone();
+            let _idle = epoch.freeze_idle()?;
+            let virtq = crate::mem::virtq::export_smp_queues(
+                &self.image.layout,
+                &m.h2g,
+                m.cpus.iter().map(|slot| &slot.queue),
+            )?;
+            let frozen = m.freeze_scratch()?;
+            let scratch = frozen.with_slice(
+                crate::sandbox::snapshot::paused::SparsePageBlob::from_host_aligned_slice,
+            )?;
+            // SAFETY: `_idle` and `frozen` exclude all workers and callbacks.
+            let image = unsafe {
+                self.image
+                    .capture_live_image_sparse(&mut m.partition.backing)?
+            };
+            (
+                dispatch,
+                m.wakes,
+                m.next_cid,
+                continuations,
+                cont_tags,
+                percpu_bases,
+                virtq,
+                scratch,
+                image,
+            )
+        };
+
+        let read_result = (|| -> Result<(u64, u64, [u64; 8], Vec<PausedHvfVcpuState>)> {
+            let m = self
+                .machine
+                .as_ref()
+                .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+            let _idle = m.partition.epoch.freeze_idle()?;
+            let count = m.cpus.len();
+            let cntfrq_hz = host_cntfrq_hz();
+            let host_cnt_at_cut = host_mach_absolute_time();
+
+            let bsp_tag = cont_tags[0];
+            let (bsp_state, bsp_ids, bsp_vtimer_offset) = m
+                .bsp_owner
+                .with_cpu(move |cpu| cpu.capture_paused_vcpu_state(0, bsp_tag, None))?;
+
+            let mut vcpus = Vec::with_capacity(count);
+            vcpus.push(bsp_state);
+            for id in 1..count {
+                let tag = cont_tags[id];
+                let percpu = percpu_bases[id];
+                let id_u32 = u32::try_from(id)?;
+                let (ap_state, ap_ids, ap_vtimer_offset) =
+                    m.ap_pool.with_local(id, move |local| {
+                        local.cpu.capture_paused_vcpu_state(id_u32, tag, percpu)
+                    })?;
+                if ap_ids != bsp_ids || ap_vtimer_offset != bsp_vtimer_offset {
+                    return Err(invalid(
+                        "HVF AP ID registers or vtimer_offset differ from BSP",
+                    ));
+                }
+                vcpus.push(ap_state);
+            }
+
+            let cntvct_at_cut = host_cnt_at_cut.wrapping_sub(bsp_vtimer_offset);
+            Ok((cntfrq_hz, cntvct_at_cut, bsp_ids, vcpus))
+        })();
+
+        let (cntfrq_hz, cntvct_at_cut, id_regs, vcpus) = match read_result {
+            Ok(res) => res,
+            Err(err) => {
+                if !matches!(
+                    err,
+                    crate::HyperlightError::InvalidPausedMachine { .. }
+                        | crate::HyperlightError::NotSupported { .. }
+                ) {
+                    self.quarantine_source();
+                }
+                return Err(err);
+            }
+        };
+
+        let layout = &self.image.layout;
+        let config = PausedMachineConfig {
+            media_type: MT_PAUSED_MACHINE_CONFIG_V1.into(),
+            image_media_type: MT_PAUSED_MACHINE_IMAGE_V1.into(),
+            scratch_media_type: MT_PAUSED_MACHINE_SCRATCH_V1.into(),
+            format_version: PAUSED_MACHINE_FORMAT_VERSION,
+            guest_features: self.image.guest_features,
+            elf_sha256: self.image.elf_sha256,
+            image_sha256: image.sha256(),
+            scratch_sha256: scratch.sha256(),
+            initrd_gpa_and_sha256: self.initrd.as_ref().map(Initrd::gpa_and_sha256),
+            scratch_size: layout.get_scratch_size(),
+            transport: [
+                layout.get_g2h_queue_size(),
+                layout.get_h2g_queue_size(),
+                layout.get_g2h_pool_pages(),
+                layout.get_h2g_pool_pages(),
+                layout.get_g2h_buffer_size(),
+                layout.get_h2g_buffer_size(),
+            ],
+            num_vcpus: vcpus.len() as u32,
+            wakes,
+            next_cid,
+            dispatch,
+            virtq,
+            backend: PausedBackendState::HvfAarch64 {
+                cntfrq_hz,
+                cntvct_at_cut,
+                midr_el1: id_regs[0],
+                id_aa64pfr0_el1: id_regs[1],
+                id_aa64pfr1_el1: id_regs[2],
+                id_aa64isar0_el1: id_regs[3],
+                id_aa64isar1_el1: id_regs[4],
+                id_aa64mmfr0_el1: id_regs[5],
+                id_aa64mmfr1_el1: id_regs[6],
+                id_aa64mmfr2_el1: id_regs[7],
+                vcpus,
+            },
+        };
+        config.validate_with_image(
+            layout,
+            self.image.elf_sha256,
+            self.image.stopped_move_capable,
+            self.approved_stopped_move_profile,
+            |va, writable, executable| self.image.contains(va, writable, executable),
+        )?;
+
+        Ok(PausedMachineInner {
+            config,
+            host_functions: self.registry.as_ref().into(),
+            image,
+            scratch,
+            continuations,
+        })
+    }
+
+    fn prepare_paused_memory(&self, inner: &PausedMachineInner) -> Result<PreparedHvfPaused> {
+        let invalid = |reason| crate::HyperlightError::InvalidPausedMachine { reason };
+        let PausedBackendState::HvfAarch64 {
+            cntfrq_hz,
+            cntvct_at_cut,
+            midr_el1,
+            id_aa64pfr0_el1,
+            id_aa64pfr1_el1,
+            id_aa64isar0_el1,
+            id_aa64isar1_el1,
+            id_aa64mmfr0_el1,
+            id_aa64mmfr1_el1,
+            id_aa64mmfr2_el1,
+            ..
+        } = &inner.config.backend
+        else {
+            return Err(invalid(
+                "paused machine backend does not match destination HVF hypervisor",
+            ));
+        };
+
+        crate::sandbox::snapshot::validate_host_functions(&inner.host_functions, &self.registry)?;
+        verify_no_open_external_resources(
+            &self.registry,
+            self.external_resources_clean.as_deref(),
+        )?;
+        inner.config.validate_with_image(
+            &self.image.layout,
+            self.image.elf_sha256,
+            self.image.stopped_move_capable,
+            self.approved_stopped_move_profile,
+            |va, writable, executable| self.image.contains(va, writable, executable),
+        )?;
+        if self.initrd.as_ref().map(Initrd::gpa_and_sha256) != inner.config.initrd_gpa_and_sha256 {
+            return Err(invalid(
+                "destination HVF initrd differs from paused machine",
+            ));
+        }
+        if *cntfrq_hz != host_cntfrq_hz() {
+            return Err(invalid(
+                "destination HVF CNTFRQ_EL0 differs from paused machine",
+            ));
+        }
+        let expected_ids = [
+            *midr_el1,
+            *id_aa64pfr0_el1,
+            *id_aa64pfr1_el1,
+            *id_aa64isar0_el1,
+            *id_aa64isar1_el1,
+            *id_aa64mmfr0_el1,
+            *id_aa64mmfr1_el1,
+            *id_aa64mmfr2_el1,
+        ];
+        // When `self.machine.is_some()`, verify CPU ID registers on the live owner thread
+        // BEFORE dropping `self.machine` so ID mismatches leave the live sandbox intact.
+        if let Some(m) = self.machine.as_ref() {
+            let live_ids = m.bsp_owner.with_cpu(|cpu| {
+                cpu.read_id_feature_regs()
+                    .map_err(|e| new_error!("read HVF BSP ID registers: {e}"))
+            })?;
+            if live_ids != expected_ids {
+                return Err(invalid(
+                    "destination HVF CPU ID/feature registers differ from paused machine",
+                ));
+            }
+        }
+
+        let size = self.image.layout.get_scratch_size();
+        inner.scratch.validate_with_len(size)?;
+        inner.image.validate_with_len(self.image.baseline_len())?;
+        let mut scratch = ExclusiveSharedMemory::new_for_gpa(size, scratch_base_gpa(size))?;
+        inner
+            .scratch
+            .apply_to_fresh_zeroed(scratch.as_mut_slice())?;
+        let host = scratch.build().0;
+        let lease = host.acquire_scratch_lease()?;
+        let (mut queues, mut h2g, start_blocks, ipi_controls, mailbox, user_scratch) =
+            bind_smp_queues(&self.image.layout, &host, lease)?;
+        crate::mem::virtq::import_smp_queues(
+            &self.image.layout,
+            &inner.config.virtq,
+            &mut h2g,
+            queues.iter_mut(),
+        )?;
+        let ipi_shared: Box<[HostSharedMemory]> = ipi_controls.into_boxed_slice();
+        let (space, backing) =
+            self.image
+                .attach_paused(&host, &inner.image, self.initrd.as_ref())?;
+
+        Ok(PreparedHvfPaused {
+            space,
+            backing,
+            host,
+            queues,
+            h2g,
+            start_blocks,
+            ipi_shared,
+            mailbox,
+            user_scratch,
+            expected_ids,
+            cntvct_at_cut: *cntvct_at_cut,
+        })
+    }
+
+    fn build_paused_vcpu_slots(
+        &self,
+        inner: &PausedMachineInner,
+        queues: Vec<G2hConsumer>,
+        ipi_shared: &[HostSharedMemory],
+        ap_generations: &[u64],
+    ) -> Result<Vec<VcpuSlot>> {
+        let invalid = |reason| crate::HyperlightError::InvalidPausedMachine { reason };
+        let PausedBackendState::HvfAarch64 { vcpus, .. } = &inner.config.backend else {
+            return Err(invalid("expected HvfAarch64 backend"));
+        };
+        let mut cpus = Vec::with_capacity(vcpus.len());
+        for (id, ((queue, &cont), vcpu_cfg)) in queues
+            .into_iter()
+            .zip(&inner.continuations)
+            .zip(vcpus)
+            .enumerate()
+        {
+            let ap = if id == 0 {
+                None
+            } else {
+                let (resume, stack, argument) = vcpu_cfg
+                    .continuation
+                    .ap_resume_tuple()
+                    .ok_or_else(|| invalid("HVF AP lacks resume tuple"))?;
+                let percpu_base = vcpu_cfg
+                    .ap_percpu_base
+                    .ok_or_else(|| invalid("HVF AP lacks ap_percpu_base"))?;
+                let continuation = match (cont, vcpu_cfg.continuation) {
+                    (
+                        FrozenContinuation::RetiredParkUnclaimed { deadline },
+                        ContinuationTag::RetiredParkUnclaimed { .. },
+                    ) => ApContinuation::Parked { deadline },
+                    (
+                        FrozenContinuation::RunningOrInterrupted,
+                        ContinuationTag::RunningOrInterrupted { .. },
+                    )
+                    | (
+                        FrozenContinuation::ClaimedWakeInstalled,
+                        ContinuationTag::ClaimedWakeInstalled { .. },
+                    ) => ApContinuation::RunningOrInterrupted,
+                    _ => {
+                        return Err(invalid(
+                            "HVF FrozenContinuation does not match ContinuationTag",
+                        ));
+                    }
+                };
+                Some(ApState {
+                    start: ApStart {
+                        entry: resume,
+                        resume,
+                        stack,
+                        percpu_base,
+                        argument,
+                    },
+                    generation: ap_generations[id - 1],
+                    continuation,
+                    last_continuation: Some(cont),
+                })
+            };
+            cpus.push(VcpuSlot {
+                ipi_controls: ipi_shared.to_vec().into_boxed_slice(),
+                queue,
+                g2h_bufs: crate::sandbox::dispatch::G2hBuffers::default(),
+                ap,
+                stats: VcpuExitStats::default(),
+            });
+        }
+        Ok(cpus)
+    }
+
+    fn finish_spawning_paused_machine(
+        &self,
+        inner: &PausedMachineInner,
+        prep: PreparedHvfPaused,
+    ) -> Result<Machine> {
+        let PausedBackendState::HvfAarch64 { vcpus, .. } = &inner.config.backend else {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "expected HvfAarch64 backend",
+            });
+        };
+        let count = self.image.layout.get_transport_arena().num_vcpus();
+        let partition = Partition::new(count, prep.space, prep.backing, prep.host)?;
+        let root_pt_gpa = self.image.layout.get_pt_base_gpa();
+        let (bsp_owner, _, _) = BspOwner::new(root_pt_gpa)?;
+
+        // Sample `host_cnt_now = mach_absolute_time()` once and install
+        // `dst_vtimer_offset` across BSP and all AP owner threads.
+        let dst_vtimer_offset = host_mach_absolute_time().wrapping_sub(prep.cntvct_at_cut);
+        let expected_ids = prep.expected_ids;
+        let bsp_cfg = vcpus[0].clone();
+        bsp_owner.with_cpu(move |cpu| {
+            cpu.install_paused_vcpu_state(&bsp_cfg, dst_vtimer_offset, expected_ids)
+        })?;
+
+        let (ap_pool, _) = ApPool::new_eager_local(
+            count - 1,
+            move |ap_id| {
+                let (cpu, _) = init_owner_cpu(ap_id, root_pt_gpa, Some(dst_vtimer_offset))?;
+                Ok((
+                    ApOwnerLocal {
+                        cpu,
+                        root_pt_gpa,
+                        applied_generation: 1,
+                    },
+                    (),
+                ))
+            },
+            run_ap_worker,
+        )?;
+        let mut ap_generations = Vec::with_capacity(count - 1);
+        for (idx, vcpu_cfg) in vcpus.iter().enumerate().skip(1) {
+            let ap_cfg = vcpu_cfg.clone();
+            ap_pool.with_local(idx, move |local| {
+                local.root_pt_gpa = ap_cfg.sys_regs.ttbr0_el1 & 0x0000_ffff_ffff_f000;
+                local.applied_generation = 1;
+                local
+                    .cpu
+                    .install_paused_vcpu_state(&ap_cfg, dst_vtimer_offset, expected_ids)
+            })?;
+            ap_generations.push(1);
+        }
+
+        let cpus =
+            self.build_paused_vcpu_slots(inner, prep.queues, &prep.ipi_shared, &ap_generations)?;
+        Ok(Machine {
+            watchdog: DeadlineWatchdog::new(),
+            bsp_owner,
+            ap_pool,
+            continuations: inner.continuations.iter().copied().map(Some).collect(),
+            cpus,
+            h2g: prep.h2g,
+            start_blocks: prep.start_blocks,
+            mailbox: prep.mailbox,
+            user_scratch: prep.user_scratch,
+            dispatch: Some(inner.config.dispatch),
+            next_cid: inner.config.next_cid,
+            wakes: inner.config.wakes,
+            dormant_ap_epochs: 0,
+            partition,
+        })
+    }
+
+    fn install_paused_in_place(
+        &mut self,
+        inner: &PausedMachineInner,
+        prep: PreparedHvfPaused,
+    ) -> Result<()> {
+        let PausedBackendState::HvfAarch64 { vcpus, .. } = &inner.config.backend else {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "expected HvfAarch64 backend",
+            });
+        };
+        let count = self.image.layout.get_transport_arena().num_vcpus();
+        let dst_vtimer_offset = host_mach_absolute_time().wrapping_sub(prep.cntvct_at_cut);
+        let expected_ids = prep.expected_ids;
+
+        let ap_generations = {
+            let m = self
+                .machine
+                .as_ref()
+                .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+            let bsp_cfg = vcpus[0].clone();
+            m.bsp_owner.with_cpu(move |cpu| {
+                cpu.install_paused_vcpu_state(&bsp_cfg, dst_vtimer_offset, expected_ids)
+            })?;
+
+            let mut gens = Vec::with_capacity(count - 1);
+            for (idx, vcpu_cfg) in vcpus.iter().enumerate().skip(1) {
+                let ap_cfg = vcpu_cfg.clone();
+                let next_gen = m.ap_pool.with_local(idx, move |local| {
+                    local.root_pt_gpa = ap_cfg.sys_regs.ttbr0_el1 & 0x0000_ffff_ffff_f000;
+                    local.applied_generation = local.applied_generation.wrapping_add(1).max(1);
+                    local.cpu.install_paused_vcpu_state(
+                        &ap_cfg,
+                        dst_vtimer_offset,
+                        expected_ids,
+                    )?;
+                    Ok(local.applied_generation)
+                })?;
+                gens.push(next_gen);
+            }
+            gens
+        };
+
+        let new_cpus =
+            self.build_paused_vcpu_slots(inner, prep.queues, &prep.ipi_shared, &ap_generations)?;
+        let new_epoch = Arc::new(Epoch::new(count, &prep.host)?);
+        let new_kicks = Arc::new(HvfKicks::new());
+        let new_pacers: Vec<parking_lot::Mutex<IpiPacer>> = (0..count)
+            .map(|_| parking_lot::Mutex::new(IpiPacer::default()))
+            .collect();
+
+        let m = self
+            .machine
+            .as_mut()
+            .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+        m.fold_stats_into(&mut self.retired_stats);
+        let old_space = std::mem::replace(&mut m.partition.space, prep.space);
+        let old_backing = std::mem::replace(&mut m.partition.backing, prep.backing);
+        let old_scratch = std::mem::replace(&mut m.partition.scratch, prep.host);
+        m.partition.epoch = new_epoch;
+        m.partition.kicks = new_kicks;
+        m.partition.ipi_pacers = new_pacers.into();
+        m.cpus = new_cpus;
+        m.h2g = prep.h2g;
+        m.start_blocks = prep.start_blocks;
+        m.mailbox = prep.mailbox;
+        m.user_scratch = prep.user_scratch;
+        m.dispatch = Some(inner.config.dispatch);
+        m.next_cid = inner.config.next_cid;
+        m.wakes = inner.config.wakes;
+        m.dormant_ap_epochs = 0;
+        m.continuations = inner.continuations.iter().copied().map(Some).collect();
+        // Drop `old_space` strictly before `old_backing` and `old_scratch` so Stage-2
+        // IPA mappings unmap from `hv_vm` before host memory unmaps.
+        drop(old_space);
+        drop((old_backing, old_scratch));
+        Ok(())
     }
 
     pub(crate) fn new(
@@ -1696,6 +2379,8 @@ impl SmpSandbox {
         Ok(Self {
             initrd,
             registry: Arc::new(registry),
+            approved_stopped_move_profile: None,
+            external_resources_clean: None,
             #[cfg(test)]
             wait_for_park: false,
             retired_stats: KvmSmpExitStats::default(),
@@ -1858,6 +2543,8 @@ impl SmpSandbox {
         Self {
             initrd: self.initrd.clone(),
             registry: self.registry.clone(),
+            approved_stopped_move_profile: self.approved_stopped_move_profile,
+            external_resources_clean: self.external_resources_clean.clone(),
             wait_for_park: self.wait_for_park,
             retired_stats: KvmSmpExitStats::default(),
             machine: None,

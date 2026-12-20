@@ -15,13 +15,17 @@ use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 use hyperlight_common::layout::{SCRATCH_TOP_EXN_STACK_OFFSET, SCRATCH_TOP_GVA, scratch_base_gpa};
 use hyperlight_common::outb::VmAction;
 use mshv_bindings::{
-    HV_STATUS_INVALID_HYPERCALL_CODE, HV_X64_REGISTER_CLASS_FLAGS, HV_X64_REGISTER_CLASS_GENERAL,
-    HV_X64_REGISTER_CLASS_IP, StandardRegisters, get_gp_regs_field_ptr,
-    hv_message_type_HVMSG_GPA_INTERCEPT, hv_message_type_HVMSG_HYPERCALL_INTERCEPT,
-    hv_message_type_HVMSG_UNMAPPED_GPA, hv_message_type_HVMSG_X64_HALT,
-    hv_message_type_HVMSG_X64_IO_PORT_INTERCEPT, hv_register_assoc,
-    hv_register_name_HV_X64_REGISTER_RAX, hv_register_name_HV_X64_REGISTER_RFLAGS,
-    hv_register_name_HV_X64_REGISTER_RIP, hv_register_value, set_gp_regs_field_ptr,
+    DebugRegisters, HV_STATUS_INVALID_HYPERCALL_CODE, HV_X64_REGISTER_CLASS_FLAGS,
+    HV_X64_REGISTER_CLASS_GENERAL, HV_X64_REGISTER_CLASS_IP, LapicState, StandardRegisters, XSave,
+    get_gp_regs_field_ptr, hv_message_type_HVMSG_GPA_INTERCEPT,
+    hv_message_type_HVMSG_HYPERCALL_INTERCEPT, hv_message_type_HVMSG_UNMAPPED_GPA,
+    hv_message_type_HVMSG_X64_HALT, hv_message_type_HVMSG_X64_IO_PORT_INTERCEPT,
+    hv_partition_property_code_HV_PARTITION_PROPERTY_REFERENCE_TIME, hv_register_assoc,
+    hv_register_name_HV_REGISTER_GUEST_OS_ID, hv_register_name_HV_REGISTER_REFERENCE_TSC,
+    hv_register_name_HV_X64_REGISTER_HYPERCALL, hv_register_name_HV_X64_REGISTER_RAX,
+    hv_register_name_HV_X64_REGISTER_RFLAGS, hv_register_name_HV_X64_REGISTER_RIP,
+    hv_register_name_HV_X64_REGISTER_TSC, hv_register_name_HV_X64_REGISTER_TSC_ADJUST,
+    hv_register_value, set_gp_regs_field_ptr,
 };
 use mshv_ioctls::{Mshv, VcpuFd, VmFd};
 
@@ -29,20 +33,25 @@ use super::image::{Image, Initrd, Privatization, SealedMshvSmpInitrd};
 use super::{MshvKicks, Partition, Registered, VcpuExitStats, boot_long_mode};
 use crate::hypervisor::InterruptHandle;
 use crate::hypervisor::epoch::{
-    ApPool, ApPoolHandle, ApRunOutcome, Epoch, ParkExit, SmpEpochWaker, SmpInterrupt,
+    ApPool, ApPoolHandle, ApRunOutcome, Epoch, EpochKicker, ParkExit, SmpEpochWaker, SmpInterrupt,
     SmpWakeHandle, SmpWakeSlot, Worker,
 };
-use crate::hypervisor::regs::CommonRegisters;
+use crate::hypervisor::regs::{CommonRegisters, MSR_TSC_DEADLINE};
 use crate::hypervisor::virtual_machine::x86_64::smp_common::{
     FORBIDDEN_PIO_PORT, SmpDeadlineWatchdog, SmpWatchdogArmGuard, decode_x86_smp_port_value,
 };
-use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory};
+use crate::mem::shared_mem::{ExclusiveSharedMemory, FrozenScratch, HostSharedMemory};
 use crate::mem::virtq::{G2hConsumer, H2gConsumer, bind_smp_queues};
 #[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
 use crate::sandbox::host_funcs::FunctionRegistry;
 use crate::sandbox::snapshot::paused::{
-    FrozenContinuation, KvmSmpExitStats, X86_EFLAGS_RF, verify_scalar_out_hygiene,
+    ContinuationTag, FrozenContinuation, KvmSmpExitStats, MSHV_STOPPED_MOVE_MSR_MANIFEST,
+    MT_PAUSED_MACHINE_CONFIG_V1, MT_PAUSED_MACHINE_IMAGE_V1, MT_PAUSED_MACHINE_SCRATCH_V1,
+    PAUSED_MACHINE_FORMAT_VERSION, PausedBackendKind, PausedBackendState, PausedDebugRegs,
+    PausedMachine, PausedMachineConfig, PausedMachineInner, PausedMshvVcpuState, PausedMsrEntry,
+    StoppedMoveGuestProfile, X86_EFLAGS_RF, verify_no_open_external_resources,
+    verify_scalar_out_hygiene,
 };
 use crate::{Result, new_error};
 
@@ -715,6 +724,19 @@ impl Machine {
         }
     }
 
+    fn freeze_scratch(&self) -> Result<FrozenScratch> {
+        if self
+            .partition
+            .kicks
+            .targets
+            .iter()
+            .any(|target| target.lock().is_some())
+        {
+            return Err(new_error!("stopped MSHV cut retains a signal target"));
+        }
+        Ok(self.host.freeze_partition(&self.partition.scratch)?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
@@ -1123,6 +1145,8 @@ impl Image {
 pub(crate) struct SmpSandbox {
     initrd: Option<Initrd>,
     registry: Arc<FunctionRegistry>,
+    approved_stopped_move_profile: Option<StoppedMoveGuestProfile>,
+    external_resources_clean: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
     pub(super) wait_for_park: bool,
     retired_stats: KvmSmpExitStats,
@@ -1162,6 +1186,8 @@ impl SmpSandbox {
         Ok(Self {
             initrd,
             registry: Arc::new(registry),
+            approved_stopped_move_profile: None,
+            external_resources_clean: None,
             #[cfg(test)]
             wait_for_park: false,
             retired_stats: KvmSmpExitStats::default(),
@@ -1175,6 +1201,960 @@ impl SmpSandbox {
 
     pub(crate) fn registry(&self) -> &Arc<FunctionRegistry> {
         &self.registry
+    }
+
+    pub(crate) fn set_approved_stopped_move_profile(
+        &mut self,
+        profile: Option<StoppedMoveGuestProfile>,
+    ) {
+        self.approved_stopped_move_profile = profile;
+    }
+
+    pub(crate) fn set_external_resources_clean_guard(
+        &mut self,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
+        self.external_resources_clean = guard;
+    }
+
+    fn quarantine_source(&mut self) {
+        if let Some(m) = self.take_machine() {
+            m.partition.epoch.close_tombstone();
+            m.partition.kicks.tombstone_kicks();
+        }
+    }
+
+    fn restore_stopped_wake_slot_if_ready<T>(&self, res: &Result<T>) {
+        if res.is_err()
+            && !matches!(res, Err(crate::HyperlightError::ExecutionCanceledByHost()))
+            && let Some(m) = self.machine.as_ref()
+        {
+            let bounds = self.user_scratch_gpa_bounds();
+            self.interrupt
+                .wake_slot()
+                .set_stopped(m.user_scratch.clone(), bounds, false);
+        }
+    }
+
+    /// Capture a linear 1-to-1 [`PausedMachine`] from this stopped MSHV SMP partition.
+    pub(crate) fn pause_to_token(&mut self) -> Result<PausedMachine> {
+        if self.machine.is_none() {
+            return Err(crate::HyperlightError::UnrecoverableSandbox);
+        }
+        let interrupt = self.interrupt.clone();
+        interrupt.wake_slot().revoke(false);
+        let res = interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
+            let (src_epoch, src_kicks) = {
+                let m = this
+                    .machine
+                    .as_ref()
+                    .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+                (m.partition.epoch.clone(), m.partition.kicks.clone())
+            };
+            let dyn_kicks: Arc<dyn EpochKicker> = src_kicks.clone();
+            interrupt.begin_staging(
+                op_id,
+                Arc::downgrade(&src_epoch),
+                Arc::downgrade(&dyn_kicks),
+            )?;
+            let inner = this.capture_stopped_inner()?;
+            let paused = PausedMachine::new(inner)?;
+            interrupt.commit_replacing(op_id, Some(&src_epoch), Some(&*src_kicks))?;
+            let _ = this.take_machine();
+            interrupt.check_not_cancelled(op_id)?;
+            Ok(paused)
+        });
+        self.restore_stopped_wake_slot_if_ready(&res);
+        res
+    }
+
+    /// Consume a linear [`PausedMachine`] and install its destination MSHV partition.
+    pub(crate) fn resume_from_token(&mut self, paused: PausedMachine) -> Result<()> {
+        if paused.backend_kind() != Some(PausedBackendKind::MshvX86_64) {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "paused machine backend does not match destination MSHV hypervisor",
+            });
+        }
+        let interrupt = self.interrupt.clone();
+        interrupt.wake_slot().revoke(false);
+        let res = interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
+            let inner = paused.consume()?;
+            let prev = this
+                .machine
+                .as_ref()
+                .map(|m| (m.partition.epoch.clone(), m.partition.kicks.clone()));
+            let (src_epoch_weak, src_kicks_weak) = match &prev {
+                Some((e, k)) => {
+                    let dyn_k: Arc<dyn EpochKicker> = k.clone();
+                    (Arc::downgrade(e), Arc::downgrade(&dyn_k))
+                }
+                None => (
+                    std::sync::Weak::new(),
+                    std::sync::Weak::<MshvKicks>::new() as _,
+                ),
+            };
+            interrupt.begin_staging(op_id, src_epoch_weak, src_kicks_weak)?;
+            let candidate = this.stage_paused_inner(&inner)?;
+            this.install_staged_machine(&interrupt, op_id, prev.as_ref(), candidate)
+        });
+        self.restore_stopped_wake_slot_if_ready(&res);
+        res
+    }
+
+    /// Atomically move this stopped MSHV SMP partition to a fresh MSHV partition.
+    pub(crate) fn live_move(&mut self) -> Result<()> {
+        if self.machine.is_none() {
+            return Err(crate::HyperlightError::UnrecoverableSandbox);
+        }
+        let interrupt = self.interrupt.clone();
+        interrupt.wake_slot().revoke(false);
+        let res = interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
+            let prev = {
+                let m = this
+                    .machine
+                    .as_ref()
+                    .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+                (m.partition.epoch.clone(), m.partition.kicks.clone())
+            };
+            let dyn_src: Arc<dyn EpochKicker> = prev.1.clone();
+            interrupt.begin_staging(op_id, Arc::downgrade(&prev.0), Arc::downgrade(&dyn_src))?;
+            let inner = this.capture_stopped_inner()?;
+            let candidate = this.stage_paused_inner(&inner)?;
+            this.install_staged_machine(&interrupt, op_id, Some(&prev), candidate)
+        });
+        self.restore_stopped_wake_slot_if_ready(&res);
+        res
+    }
+
+    fn install_staged_machine(
+        &mut self,
+        interrupt: &SmpInterrupt,
+        op_id: u64,
+        prev: Option<&(Arc<Epoch>, Arc<MshvKicks>)>,
+        candidate: Machine,
+    ) -> Result<()> {
+        interrupt.commit_replacing(
+            op_id,
+            prev.map(|(e, _)| e.as_ref()),
+            prev.map(|(_, k)| k.as_ref() as &dyn EpochKicker),
+        )?;
+        let _ = self.take_machine();
+        let dst_kicks: Arc<dyn EpochKicker> = candidate.partition.kicks.clone();
+        interrupt.enter_destination_barrier(
+            op_id,
+            Arc::downgrade(&candidate.partition.epoch),
+            Arc::downgrade(&dst_kicks),
+        )?;
+        interrupt.check_not_cancelled(op_id)?;
+        let bounds = self.user_scratch_gpa_bounds();
+        interrupt
+            .wake_slot()
+            .set_stopped(candidate.user_scratch.clone(), bounds, true);
+        self.machine = Some(candidate);
+        Ok(())
+    }
+
+    fn capture_stopped_inner(&mut self) -> Result<PausedMachineInner> {
+        use hyperlight_common::flatbuffer_wrappers::function_types::ValueType;
+
+        let invalid = |reason| crate::HyperlightError::InvalidPausedMachine { reason };
+        PausedMachineConfig::verify_cpl0_policy(
+            self.image.cpl0_syscall_entry,
+            self.image.stopped_move_capable,
+            self.image.elf_sha256,
+            self.approved_stopped_move_profile,
+        )?;
+        verify_no_open_external_resources(
+            &self.registry,
+            self.external_resources_clean.as_deref(),
+        )?;
+        let has_get_tsc_hz = self.registry.function_signature("GetTscHz")
+            == Some((&[], &[ValueType::ULong] as &[ValueType]));
+
+        let (xcomp_bv, dispatch, wakes, next_cid, continuations, cont_tags, virtq, scratch, image) = {
+            let m = self
+                .machine
+                .as_mut()
+                .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+            let dispatch = m
+                .dispatch
+                .ok_or_else(|| invalid("MSHV BSP has not initialized"))?;
+            let count = self.image.layout.get_transport_arena().num_vcpus();
+            if m.cpus.len() != count || m.continuations.len() != count {
+                return Err(invalid("MSHV partition vCPU count mismatch"));
+            }
+            let mut continuations = Vec::with_capacity(count);
+            let mut cont_tags = Vec::with_capacity(count);
+            for (id, (slot, cont)) in m.cpus.iter().zip(&m.continuations).enumerate() {
+                let cont =
+                    (*cont).ok_or_else(|| invalid("MSHV vCPU lacks a stopped continuation"))?;
+                let tag = match (id, cont, slot.ap.as_ref()) {
+                    (0, FrozenContinuation::CompletedBspHalt, None) => {
+                        ContinuationTag::CompletedBspHalt {
+                            dispatch_rip: dispatch.0,
+                            dispatch_rsp: dispatch.1,
+                        }
+                    }
+                    (i, FrozenContinuation::RunningOrInterrupted, Some(ap)) if i > 0 => {
+                        ContinuationTag::RunningOrInterrupted {
+                            resume_rip: ap.resume,
+                            resume_rsp: ap.stack,
+                            argument: ap.argument,
+                        }
+                    }
+                    (i, FrozenContinuation::RetiredParkUnclaimed { deadline }, Some(ap))
+                        if i > 0 =>
+                    {
+                        ContinuationTag::RetiredParkUnclaimed {
+                            timed: deadline.is_some(),
+                            resume_rip: ap.resume,
+                            resume_rsp: ap.stack,
+                            argument: ap.argument,
+                        }
+                    }
+                    (i, FrozenContinuation::ClaimedWakeInstalled, Some(ap)) if i > 0 => {
+                        ContinuationTag::ClaimedWakeInstalled {
+                            resume_rip: ap.resume,
+                            resume_rsp: ap.stack,
+                            argument: ap.argument,
+                        }
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "offline MSHV AP or invalid per-vCPU continuation role",
+                        ));
+                    }
+                };
+                continuations.push(cont);
+                cont_tags.push(tag);
+            }
+
+            let epoch = m.partition.epoch.clone();
+            let _idle = epoch.freeze_idle()?;
+            let virtq = crate::mem::virtq::export_smp_queues(
+                &self.image.layout,
+                &m.h2g,
+                m.cpus.iter().map(|slot| &slot.queue),
+            )?;
+            let frozen = m.freeze_scratch()?;
+            let scratch = frozen.with_slice(
+                crate::sandbox::snapshot::paused::SparsePageBlob::from_host_aligned_slice,
+            )?;
+            // SAFETY: `_idle` and `frozen` exclude all workers and callbacks.
+            let image = unsafe { m.partition.capture_live_image_sparse(&self.image)? };
+            (
+                m.partition.xcomp_bv,
+                dispatch,
+                m.wakes,
+                m.next_cid,
+                continuations,
+                cont_tags,
+                virtq,
+                scratch,
+                image,
+            )
+        };
+
+        let read_result = (|| -> Result<(u32, u64, u64, u64, u64, Vec<PausedMshvVcpuState>)> {
+            let m = self
+                .machine
+                .as_ref()
+                .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+            let _idle = m.partition.epoch.freeze_idle()?;
+            let count = m.cpus.len();
+            let partition_ref_time_100ns = m
+                .partition
+                .vm
+                .get_partition_property(
+                    hv_partition_property_code_HV_PARTITION_PROPERTY_REFERENCE_TIME,
+                )
+                .unwrap_or(0);
+
+            // Sample per-VP `HV_X64_REGISTER_TSC` against one host `rdtsc` anchor.
+            // SAFETY: `_rdtsc` reads the unprivileged x86-64 time-stamp counter.
+            let anchor_host_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            let mut guest_tscs = Vec::with_capacity(count);
+            for (id, slot) in m.cpus.iter().enumerate() {
+                let mut tsc_assoc = [hv_register_assoc {
+                    name: hv_register_name_HV_X64_REGISTER_TSC,
+                    ..Default::default()
+                }];
+                // SAFETY: `_rdtsc` has no preconditions.
+                let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+                slot.fd
+                    .get_reg(&mut tsc_assoc)
+                    .map_err(|e| new_error!("capture MSHV TSC vCPU {id}: {e}"))?;
+                // SAFETY: `_rdtsc` has no preconditions.
+                let t1 = unsafe { core::arch::x86_64::_rdtsc() };
+                let mid = t0.wrapping_add(t1.wrapping_sub(t0) / 2);
+                // SAFETY: `get_reg` populated `reg64` for `HV_X64_REGISTER_TSC`.
+                let raw_tsc = unsafe { tsc_assoc[0].value.reg64 };
+                guest_tscs.push(raw_tsc.wrapping_sub(mid.wrapping_sub(anchor_host_tsc)));
+            }
+
+            // Step 1: `VcpuEvents` across VPs `0..count`.
+            let mut events_vec = Vec::with_capacity(count);
+            for (id, slot) in m.cpus.iter().enumerate() {
+                let ev = slot
+                    .fd
+                    .get_vcpu_events()
+                    .map_err(|e| new_error!("capture MSHV VcpuEvents vCPU {id}: {e}"))?;
+                let paused_ev = super::events_to_paused(&ev);
+                if paused_ev.internal_activity_state != 0 {
+                    return Err(invalid(
+                        "source MSHV vCPU has non-runnable internal_activity_state",
+                    ));
+                }
+                let pending_exn = (paused_ev.pending_interruption & 1) != 0
+                    && ((paused_ev.pending_interruption >> 1) & 0x7) == 3;
+                let pending_ev0_exn = (paused_ev.pending_event0[0] & 1) != 0
+                    && ((paused_ev.pending_event0[0] >> 1) & 0x7) == 0;
+                if !matches!(cont_tags[id], ContinuationTag::RunningOrInterrupted { .. })
+                    && (pending_exn || pending_ev0_exn)
+                {
+                    return Err(invalid(
+                        "CompletedBspHalt/Park MSHV continuation has pending exception",
+                    ));
+                }
+                events_vec.push(paused_ev);
+            }
+
+            // Step 2: 1024-byte `LapicState` across VPs `0..count`, asserting `TMICT == 0 && TMCCT == 0`.
+            let mut lapics = Vec::with_capacity(count);
+            for (id, slot) in m.cpus.iter().enumerate() {
+                let lapic = slot
+                    .fd
+                    .get_lapic()
+                    .map_err(|e| new_error!("capture MSHV LAPIC vCPU {id}: {e}"))?;
+                if lapic.regs[0x380..0x384] != [0; 4] || lapic.regs[0x390..0x394] != [0; 4] {
+                    return Err(invalid("source MSHV vCPU has nonzero LAPIC TMICT or TMCCT"));
+                }
+                lapics.push(lapic.regs.map(|b| b as u8).to_vec());
+            }
+
+            // Step 3: `get_regs`, `get_sregs`, and `get_xcrs` (which honor mapped `vp_reg_page`
+            // dirty registers when `isvalid != 0` — never raw `get_reg` for `VP_PAGE_*`!).
+            let mut regs_sregs_xcrs = Vec::with_capacity(count);
+            for (id, slot) in m.cpus.iter().enumerate() {
+                let regs = slot
+                    .fd
+                    .get_regs()
+                    .map_err(|e| new_error!("capture MSHV REGS vCPU {id}: {e}"))?;
+                let sregs = slot
+                    .fd
+                    .get_sregs()
+                    .map_err(|e| new_error!("capture MSHV SREGS vCPU {id}: {e}"))?;
+                let xcrs = slot
+                    .fd
+                    .get_xcrs()
+                    .map_err(|e| new_error!("capture MSHV XCRS vCPU {id}: {e}"))?;
+                regs_sregs_xcrs.push((
+                    super::regs_to_paused(&regs),
+                    super::sregs_to_paused(&sregs),
+                    xcrs.xcr0,
+                ));
+            }
+
+            let (_, tsc_khz, _, has_tsc_deadline) = super::query_mshv_cpuid_and_tsc_khz(
+                &m.partition.vm,
+                &m.cpus[0].fd,
+                regs_sregs_xcrs[0].2,
+            )?;
+
+            let mut per_vp_msr_names = Vec::with_capacity(MSHV_STOPPED_MOVE_MSR_MANIFEST.len() + 4);
+            for &msr_idx in &MSHV_STOPPED_MOVE_MSR_MANIFEST {
+                let reg = super::super::msr_to_hv_register_name(msr_idx)
+                    .map_err(|e| new_error!("map MSHV manifest MSR {msr_idx:#x}: {e}"))?;
+                per_vp_msr_names.push(reg);
+            }
+            let deadline_reg = if has_tsc_deadline {
+                Some(
+                    super::super::msr_to_hv_register_name(MSR_TSC_DEADLINE)
+                        .map_err(|e| new_error!("map MSHV MSR_TSC_DEADLINE: {e}"))?,
+                )
+            } else {
+                None
+            };
+            if let Some(reg) = deadline_reg {
+                per_vp_msr_names.push(reg);
+            }
+            let part_msr_offset = per_vp_msr_names.len();
+            per_vp_msr_names.push(hv_register_name_HV_REGISTER_GUEST_OS_ID);
+            per_vp_msr_names.push(hv_register_name_HV_X64_REGISTER_HYPERCALL);
+            per_vp_msr_names.push(hv_register_name_HV_REGISTER_REFERENCE_TSC);
+
+            let mut guest_os_id_msr = 0u64;
+            let mut hypercall_msr = 0u64;
+            let mut reference_tsc_msr = 0u64;
+            let mut vcpus = Vec::with_capacity(count);
+            for id in 0..count {
+                let fd = &m.cpus[id].fd;
+                let (regs, sregs, xcr0) = regs_sregs_xcrs[id];
+                let xsave = fd
+                    .get_xsave()
+                    .map_err(|e| new_error!("capture MSHV XSAVE vCPU {id}: {e}"))?;
+                if xsave.buffer[520..528] != xcomp_bv {
+                    return Err(invalid("source MSHV XSAVE xcomp_bv differs from partition"));
+                }
+                let dregs = fd
+                    .get_debug_regs()
+                    .map_err(|e| new_error!("capture MSHV DEBUGREGS vCPU {id}: {e}"))?;
+
+                let mut assocs: Vec<hv_register_assoc> = per_vp_msr_names
+                    .iter()
+                    .map(|&name| hv_register_assoc {
+                        name,
+                        ..Default::default()
+                    })
+                    .collect();
+                fd.get_reg(&mut assocs)
+                    .map_err(|e| new_error!("capture MSHV MSRs vCPU {id}: {e}"))?;
+
+                let manifest_len = MSHV_STOPPED_MOVE_MSR_MANIFEST.len();
+                let manifest_msrs: Vec<PausedMsrEntry> = MSHV_STOPPED_MOVE_MSR_MANIFEST
+                    .into_iter()
+                    .zip(&assocs[..manifest_len])
+                    .map(|(index, assoc)| PausedMsrEntry {
+                        index,
+                        // SAFETY: `get_reg` populated `reg64` for every scalar 64-bit MSR.
+                        data: unsafe { assoc.value.reg64 },
+                    })
+                    .collect();
+                let tsc_adjust = super::probe_mshv_tsc_adjust(fd)?.unwrap_or(0);
+                // SAFETY: `get_reg` populated `reg64` for each scalar 64-bit register.
+                let (tsc_deadline, vp_os_id, vp_hc, vp_ref_tsc) = unsafe {
+                    let ddl = if deadline_reg.is_some() {
+                        assocs[manifest_len].value.reg64
+                    } else {
+                        0
+                    };
+                    let os_id = assocs[part_msr_offset].value.reg64;
+                    let hc = assocs[part_msr_offset + 1].value.reg64;
+                    let ref_tsc = assocs[part_msr_offset + 2].value.reg64;
+                    (ddl, os_id, hc, ref_tsc)
+                };
+                if tsc_adjust != 0 {
+                    return Err(invalid("source MSHV MSR_IA32_TSC_ADJUST (0x3B) is nonzero"));
+                }
+                if tsc_deadline != 0 {
+                    return Err(invalid("source MSHV MSR_TSC_DEADLINE (0x6e0) is armed"));
+                }
+                if id == 0 {
+                    guest_os_id_msr = vp_os_id;
+                    hypercall_msr = vp_hc;
+                    reference_tsc_msr = vp_ref_tsc;
+                } else if (vp_os_id, vp_hc, vp_ref_tsc)
+                    != (guest_os_id_msr, hypercall_msr, reference_tsc_msr)
+                {
+                    return Err(invalid(
+                        "partition-wide Hyper-V synthetic MSRs differ across MSHV VPs",
+                    ));
+                }
+
+                let (cpuid, _, _, _) =
+                    super::query_mshv_cpuid_and_tsc_khz(&m.partition.vm, fd, xcr0)?;
+
+                vcpus.push(PausedMshvVcpuState {
+                    id: u32::try_from(id)?,
+                    online: true,
+                    continuation: cont_tags[id],
+                    guest_tsc_at_cut: guest_tscs[id],
+                    regs,
+                    sregs,
+                    debug_regs: PausedDebugRegs {
+                        db: [dregs.dr0, dregs.dr1, dregs.dr2, dregs.dr3],
+                        dr6: dregs.dr6,
+                        dr7: dregs.dr7,
+                        flags: 0,
+                    },
+                    xcrs: xcr0,
+                    xsave_bytes: xsave.buffer.to_vec(),
+                    lapic_bytes: std::mem::take(&mut lapics[id]),
+                    events: events_vec[id],
+                    msrs: manifest_msrs,
+                    tsc_adjust,
+                    tsc_deadline,
+                    cpuid,
+                });
+            }
+
+            Ok((
+                tsc_khz,
+                guest_os_id_msr,
+                hypercall_msr,
+                reference_tsc_msr,
+                partition_ref_time_100ns,
+                vcpus,
+            ))
+        })();
+
+        let (
+            tsc_khz,
+            guest_os_id_msr,
+            hypercall_msr,
+            reference_tsc_msr,
+            partition_ref_time_100ns,
+            vcpus,
+        ) = match read_result {
+            Ok(res) => res,
+            Err(err) => {
+                if !matches!(
+                    err,
+                    crate::HyperlightError::InvalidPausedMachine { .. }
+                        | crate::HyperlightError::NotSupported { .. }
+                ) {
+                    self.quarantine_source();
+                }
+                return Err(err);
+            }
+        };
+
+        let layout = &self.image.layout;
+        let config = PausedMachineConfig {
+            media_type: MT_PAUSED_MACHINE_CONFIG_V1.into(),
+            image_media_type: MT_PAUSED_MACHINE_IMAGE_V1.into(),
+            scratch_media_type: MT_PAUSED_MACHINE_SCRATCH_V1.into(),
+            format_version: PAUSED_MACHINE_FORMAT_VERSION,
+            guest_features: self.image.guest_features,
+            elf_sha256: self.image.elf_sha256,
+            image_sha256: image.sha256(),
+            scratch_sha256: scratch.sha256(),
+            initrd_gpa_and_sha256: self.initrd.as_ref().map(Initrd::gpa_and_sha256),
+            scratch_size: layout.get_scratch_size(),
+            transport: [
+                layout.get_g2h_queue_size(),
+                layout.get_h2g_queue_size(),
+                layout.get_g2h_pool_pages(),
+                layout.get_h2g_pool_pages(),
+                layout.get_g2h_buffer_size(),
+                layout.get_h2g_buffer_size(),
+            ],
+            num_vcpus: vcpus.len() as u32,
+            wakes,
+            next_cid,
+            dispatch,
+            virtq,
+            backend: PausedBackendState::MshvX86_64 {
+                cpl0_syscall_entry: self.image.cpl0_syscall_entry,
+                has_get_tsc_hz,
+                tsc_khz,
+                xcomp_bv,
+                guest_os_id_msr,
+                hypercall_msr,
+                reference_tsc_msr,
+                partition_ref_time_100ns,
+                vcpus,
+            },
+        };
+        config.validate_with_image(
+            layout,
+            self.image.elf_sha256,
+            self.image.stopped_move_capable,
+            self.approved_stopped_move_profile,
+            |va, writable, executable| self.image.contains(va, writable, executable),
+        )?;
+
+        Ok(PausedMachineInner {
+            config,
+            host_functions: self.registry.as_ref().into(),
+            image,
+            scratch,
+            continuations,
+        })
+    }
+
+    fn stage_paused_inner(&self, inner: &PausedMachineInner) -> Result<Machine> {
+        let invalid = |reason| crate::HyperlightError::InvalidPausedMachine { reason };
+        let PausedBackendState::MshvX86_64 {
+            tsc_khz,
+            xcomp_bv,
+            guest_os_id_msr,
+            hypercall_msr,
+            reference_tsc_msr,
+            partition_ref_time_100ns,
+            vcpus,
+            ..
+        } = &inner.config.backend
+        else {
+            return Err(invalid(
+                "paused machine backend does not match destination MSHV hypervisor",
+            ));
+        };
+
+        crate::sandbox::snapshot::validate_host_functions(&inner.host_functions, &self.registry)?;
+        verify_no_open_external_resources(
+            &self.registry,
+            self.external_resources_clean.as_deref(),
+        )?;
+        inner.config.validate_with_image(
+            &self.image.layout,
+            self.image.elf_sha256,
+            self.image.stopped_move_capable,
+            self.approved_stopped_move_profile,
+            |va, writable, executable| self.image.contains(va, writable, executable),
+        )?;
+        if self.initrd.as_ref().map(Initrd::gpa_and_sha256) != inner.config.initrd_gpa_and_sha256 {
+            return Err(invalid(
+                "destination MSHV initrd differs from paused machine",
+            ));
+        }
+
+        let size = self.image.layout.get_scratch_size();
+        inner.scratch.validate_with_len(size)?;
+        inner.image.validate_with_len(self.image.baseline_len())?;
+        let count = self.image.layout.get_transport_arena().num_vcpus();
+        let gpa = scratch_base_gpa(size);
+        let mut scratch = ExclusiveSharedMemory::new_for_gpa(size, gpa)?;
+        inner
+            .scratch
+            .apply_to_fresh_zeroed(scratch.as_mut_slice())?;
+        let (host, _) = scratch.build();
+        let token = host.acquire_scratch_lease()?;
+        let (mut queues, mut h2g, start_blocks, ipi_controls, mailbox, user_scratch) =
+            bind_smp_queues(&self.image.layout, &host, token)?;
+        crate::mem::virtq::import_smp_queues(
+            &self.image.layout,
+            &inner.config.virtq,
+            &mut h2g,
+            queues.iter_mut(),
+        )?;
+
+        let (partition, fds) = Partition::new(&self.mshv, count, start_blocks, gpa, &self.cfg)?;
+        if partition.xcomp_bv != *xcomp_bv {
+            return Err(invalid("destination MSHV partition xcomp_bv mismatch"));
+        }
+        let (_, dst_khz, dst_exact, _) =
+            super::query_mshv_cpuid_and_tsc_khz(&partition.vm, &fds[0], vcpus[0].xcrs)?;
+        let khz_tol = if dst_exact {
+            1
+        } else {
+            (*tsc_khz / 200).max(1)
+        };
+        if dst_khz.abs_diff(*tsc_khz) > khz_tol {
+            return Err(crate::HyperlightError::NotSupported {
+                reason: "destination MSHV host TSC rate differs from paused machine",
+            });
+        }
+
+        let partition = self
+            .image
+            .attach_paused(partition, &inner.image, self.initrd.as_ref())?;
+        if *partition_ref_time_100ns != 0 {
+            let _ = partition.vm.set_partition_property(
+                hv_partition_property_code_HV_PARTITION_PROPERTY_REFERENCE_TIME,
+                *partition_ref_time_100ns,
+            );
+        }
+
+        // Fresh destination VcpuFds must have `dirty == 0` before install.
+        for fd in &fds {
+            super::verify_fresh_vp_reg_page_clean(fd)?;
+        }
+
+        // Install partition-wide Hyper-V synthetic MSRs once on VP 0
+        // (`GUEST_OS_ID` strictly before `HYPERCALL`, and `REFERENCE_TSC` after memslots).
+        if *guest_os_id_msr != 0 || *hypercall_msr != 0 || *reference_tsc_msr != 0 {
+            let mut part_assocs = Vec::with_capacity(3);
+            part_assocs.push(hv_register_assoc {
+                name: hv_register_name_HV_REGISTER_GUEST_OS_ID,
+                value: hv_register_value {
+                    reg64: *guest_os_id_msr,
+                },
+                ..Default::default()
+            });
+            if *hypercall_msr != 0 {
+                part_assocs.push(hv_register_assoc {
+                    name: hv_register_name_HV_X64_REGISTER_HYPERCALL,
+                    value: hv_register_value {
+                        reg64: *hypercall_msr,
+                    },
+                    ..Default::default()
+                });
+            }
+            if *reference_tsc_msr != 0 {
+                part_assocs.push(hv_register_assoc {
+                    name: hv_register_name_HV_REGISTER_REFERENCE_TSC,
+                    value: hv_register_value {
+                        reg64: *reference_tsc_msr,
+                    },
+                    ..Default::default()
+                });
+            }
+            fds[0]
+                .set_reg(&part_assocs)
+                .map_err(|e| new_error!("install MSHV partition-wide synthetic MSRs: {e}"))?;
+        }
+
+        // Restore `HV_X64_REGISTER_TSC` anchored to a single host `rdtsc` sample.
+        // SAFETY: `_rdtsc` has no preconditions.
+        let anchor_install = unsafe { core::arch::x86_64::_rdtsc() };
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
+            let need_write = if id == 0 {
+                true
+            } else {
+                let mut cur = [hv_register_assoc {
+                    name: hv_register_name_HV_X64_REGISTER_TSC,
+                    ..Default::default()
+                }];
+                fd.get_reg(&mut cur)
+                    .map_err(|e| new_error!("probe MSHV TSC on VP {id}: {e}"))?;
+                // SAFETY: `get_reg` populated `reg64`.
+                let cur_tsc = unsafe { cur[0].value.reg64 };
+                let cur_adj = super::probe_mshv_tsc_adjust(fd)?.unwrap_or(0);
+                !(cur_adj == 0
+                    && cur_tsc >= vcpu_cfg.guest_tsc_at_cut
+                    && cur_tsc.wrapping_sub(vcpu_cfg.guest_tsc_at_cut)
+                        < u64::from(*tsc_khz).saturating_mul(5_000))
+            };
+            if need_write {
+                // SAFETY: `_rdtsc` has no preconditions.
+                let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                let target_tsc = vcpu_cfg
+                    .guest_tsc_at_cut
+                    .wrapping_add(now_tsc.wrapping_sub(anchor_install));
+                fd.set_reg(&[hv_register_assoc {
+                    name: hv_register_name_HV_X64_REGISTER_TSC,
+                    value: hv_register_value { reg64: target_tsc },
+                    ..Default::default()
+                }])
+                .map_err(|e| new_error!("install MSHV TSC on VP {id}: {e}"))?;
+                // Ensure `MSR_IA32_TSC_ADJUST` stays zero if Hyper-V exposes and synthesized it.
+                if super::probe_mshv_tsc_adjust(fd)?.unwrap_or(0) != 0 {
+                    fd.set_reg(&[hv_register_assoc {
+                        name: hv_register_name_HV_X64_REGISTER_TSC_ADJUST,
+                        value: hv_register_value { reg64: 0 },
+                        ..Default::default()
+                    }])
+                    .map_err(|e| new_error!("clear MSHV TSC_ADJUST on VP {id}: {e}"))?;
+                }
+            }
+        }
+
+        // Per-VP 5-step install: `set_sregs` -> `set_xcrs` strictly before `set_xsave` ->
+        // 10-MSR manifest + `set_debug_regs` + `set_regs` -> `set_lapic` -> `set_vcpu_events` last.
+        let manifest_reg_names: Vec<u32> = MSHV_STOPPED_MOVE_MSR_MANIFEST
+            .into_iter()
+            .map(|idx| {
+                super::super::msr_to_hv_register_name(idx)
+                    .map_err(|e| new_error!("map MSHV MSR {idx:#x}: {e}"))
+            })
+            .collect::<Result<_>>()?;
+
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
+            super::install_mshv_sregs_coherent(fd, &super::paused_to_sregs(&vcpu_cfg.sregs))
+                .map_err(|e| new_error!("install MSHV SREGS on VP {id}: {e}"))?;
+            super::install_mshv_xcrs_coherent(fd, vcpu_cfg.xcrs)
+                .map_err(|e| new_error!("install MSHV XCRS on VP {id}: {e}"))?;
+            let mut xsave = XSave::default();
+            xsave.buffer.copy_from_slice(&vcpu_cfg.xsave_bytes);
+            fd.set_xsave(&xsave)
+                .map_err(|e| new_error!("install MSHV XSAVE on VP {id}: {e}"))?;
+
+            let msr_assocs: Vec<hv_register_assoc> = manifest_reg_names
+                .iter()
+                .zip(&vcpu_cfg.msrs)
+                .map(|(&name, entry)| hv_register_assoc {
+                    name,
+                    value: hv_register_value { reg64: entry.data },
+                    ..Default::default()
+                })
+                .collect();
+            fd.set_reg(&msr_assocs)
+                .map_err(|e| new_error!("install MSHV MSRs on VP {id}: {e}"))?;
+
+            let dregs = DebugRegisters {
+                dr0: vcpu_cfg.debug_regs.db[0],
+                dr1: vcpu_cfg.debug_regs.db[1],
+                dr2: vcpu_cfg.debug_regs.db[2],
+                dr3: vcpu_cfg.debug_regs.db[3],
+                dr6: vcpu_cfg.debug_regs.dr6,
+                dr7: vcpu_cfg.debug_regs.dr7,
+            };
+            fd.set_debug_regs(&dregs)
+                .map_err(|e| new_error!("install MSHV DEBUGREGS on VP {id}: {e}"))?;
+            fd.set_regs(&super::paused_to_regs(&vcpu_cfg.regs))
+                .map_err(|e| new_error!("install MSHV REGS on VP {id}: {e}"))?;
+        }
+
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
+            let mut lapic = LapicState::default();
+            for (dst, &src) in lapic.regs.iter_mut().zip(&vcpu_cfg.lapic_bytes) {
+                *dst = src as i8;
+            }
+            fd.set_lapic(&lapic)
+                .map_err(|e| new_error!("install MSHV LAPIC on VP {id}: {e}"))?;
+        }
+
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
+            fd.set_vcpu_events(&super::paused_to_events(&vcpu_cfg.events))
+                .map_err(|e| new_error!("install MSHV VcpuEvents on VP {id}: {e}"))?;
+        }
+
+        // Assert `vp_reg_page` coherence after install and perform semantic readback across all VPs.
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
+            super::verify_installed_vp_reg_page_coherent(fd)?;
+            let ev = fd
+                .get_vcpu_events()
+                .map_err(|e| new_error!("readback MSHV VcpuEvents on VP {id}: {e}"))?;
+            if super::events_to_paused(&ev) != vcpu_cfg.events {
+                return Err(invalid("staged MSHV VcpuEvents semantic readback mismatch"));
+            }
+            let lapic = fd
+                .get_lapic()
+                .map_err(|e| new_error!("readback MSHV LAPIC on VP {id}: {e}"))?;
+            if lapic.regs[0x380..0x384] != [0; 4] || lapic.regs[0x390..0x394] != [0; 4] {
+                return Err(invalid("staged MSHV VP armed LAPIC timer on readback"));
+            }
+            for reg in [0x20usize, 0x80, 0xf0, 0x320]
+                .into_iter()
+                .chain((0..8).map(|w| 0x100 + 16 * w))
+                .chain((0..8).map(|w| 0x180 + 16 * w))
+                .chain((0..8).map(|w| 0x200 + 16 * w))
+            {
+                let got = [
+                    lapic.regs[reg] as u8,
+                    lapic.regs[reg + 1] as u8,
+                    lapic.regs[reg + 2] as u8,
+                    lapic.regs[reg + 3] as u8,
+                ];
+                if got != vcpu_cfg.lapic_bytes[reg..reg + 4] {
+                    return Err(invalid("staged MSHV LAPIC register readback mismatch"));
+                }
+            }
+            let regs = fd
+                .get_regs()
+                .map_err(|e| new_error!("readback MSHV REGS on VP {id}: {e}"))?;
+            if super::regs_to_paused(&regs) != vcpu_cfg.regs {
+                return Err(invalid("staged MSHV REGS readback mismatch"));
+            }
+            let xcrs = fd
+                .get_xcrs()
+                .map_err(|e| new_error!("readback MSHV XCRS on VP {id}: {e}"))?;
+            if xcrs.xcr0 != vcpu_cfg.xcrs {
+                return Err(invalid("staged MSHV XCRS readback mismatch"));
+            }
+            let got_adj = super::probe_mshv_tsc_adjust(fd)?.unwrap_or(0);
+            let mut tsc_check = [
+                hv_register_assoc {
+                    name: hv_register_name_HV_X64_REGISTER_TSC,
+                    ..Default::default()
+                },
+                hv_register_assoc {
+                    name: mshv_bindings::hv_register_name_HV_X64_REGISTER_XFEM,
+                    ..Default::default()
+                },
+                hv_register_assoc {
+                    name: hv_register_name_HV_REGISTER_GUEST_OS_ID,
+                    ..Default::default()
+                },
+                hv_register_assoc {
+                    name: hv_register_name_HV_X64_REGISTER_HYPERCALL,
+                    ..Default::default()
+                },
+                hv_register_assoc {
+                    name: hv_register_name_HV_REGISTER_REFERENCE_TSC,
+                    ..Default::default()
+                },
+            ];
+            fd.get_reg(&mut tsc_check)
+                .map_err(|e| new_error!("readback MSHV TSC/XFEM/synthetic MSRs on VP {id}: {e}"))?;
+            // SAFETY: `get_reg` populated all 5 scalar `reg64` entries.
+            let (got_tsc, got_xfem, got_os_id, got_hc, got_ref_tsc) = unsafe {
+                (
+                    tsc_check[0].value.reg64,
+                    tsc_check[1].value.reg64,
+                    tsc_check[2].value.reg64,
+                    tsc_check[3].value.reg64,
+                    tsc_check[4].value.reg64,
+                )
+            };
+            if got_adj != 0
+                || got_tsc < vcpu_cfg.guest_tsc_at_cut
+                || got_xfem != vcpu_cfg.xcrs
+                || got_os_id != *guest_os_id_msr
+                || got_hc != *hypercall_msr
+                || got_ref_tsc != *reference_tsc_msr
+            {
+                return Err(invalid(
+                    "staged MSHV TSC, TSC_ADJUST, XFEM, or synthetic Hyper-V MSR readback mismatch",
+                ));
+            }
+        }
+
+        let mut cpus = Vec::with_capacity(count);
+        for (id, (((fd, queue), ipi_ctl), (&cont, vcpu_cfg))) in fds
+            .into_iter()
+            .zip(queues)
+            .zip(ipi_controls)
+            .zip(inner.continuations.iter().zip(vcpus))
+            .enumerate()
+        {
+            let ap = if id == 0 {
+                None
+            } else {
+                let (resume, stack, argument) = vcpu_cfg
+                    .continuation
+                    .ap_resume_tuple()
+                    .ok_or_else(|| invalid("MSHV AP lacks resume tuple"))?;
+                let continuation = match (cont, vcpu_cfg.continuation) {
+                    (
+                        FrozenContinuation::RetiredParkUnclaimed { deadline },
+                        ContinuationTag::RetiredParkUnclaimed { .. },
+                    ) => ApContinuation::Parked { deadline },
+                    (
+                        FrozenContinuation::RunningOrInterrupted,
+                        ContinuationTag::RunningOrInterrupted { .. },
+                    )
+                    | (
+                        FrozenContinuation::ClaimedWakeInstalled,
+                        ContinuationTag::ClaimedWakeInstalled { .. },
+                    ) => ApContinuation::RunningOrInterrupted,
+                    _ => {
+                        return Err(invalid(
+                            "MSHV FrozenContinuation does not match ContinuationTag",
+                        ));
+                    }
+                };
+                Some(ApState {
+                    resume,
+                    stack,
+                    argument,
+                    continuation,
+                    last_continuation: Some(cont),
+                })
+            };
+            cpus.push(VcpuSlot {
+                fd,
+                scratch: ipi_ctl,
+                queue,
+                g2h_bufs: crate::sandbox::dispatch::G2hBuffers::default(),
+                ap,
+                stats: VcpuExitStats::default(),
+            });
+        }
+
+        let pool = ApPool::new(count - 1, ap_worker_entry);
+        for (id, slot) in cpus.iter().enumerate().skip(1) {
+            if slot.ap.is_some() {
+                pool.ensure_spawned(id)?;
+            }
+        }
+
+        Ok(Machine {
+            watchdog: SmpDeadlineWatchdog::new(),
+            pool,
+            continuations: inner.continuations.iter().copied().map(Some).collect(),
+            cpus,
+            mailbox,
+            user_scratch,
+            host,
+            h2g,
+            wakes: inner.config.wakes,
+            next_cid: inner.config.next_cid,
+            dispatch: Some(inner.config.dispatch),
+            dormant_ap_epochs: 0,
+            partition,
+        })
     }
 
     pub(crate) fn interrupt_handle(&self) -> Arc<dyn InterruptHandle> {

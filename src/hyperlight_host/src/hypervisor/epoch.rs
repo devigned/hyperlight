@@ -3,8 +3,6 @@
 
 //! Single-use admission gate and `AllEffectsSettled` barrier for host vCPU workers.
 
-#![allow(dead_code)]
-
 use std::time::{Duration, Instant};
 
 use sync::{AtomicOrdering, AtomicU64, Condvar, Mutex};
@@ -816,7 +814,7 @@ impl Epoch {
 
     /// Fence external/window host copies and drain in-flight `CopyPermit`s while
     /// servicing GDB all-stop commands over partition memory.
-    #[cfg_attr(not(any(test, all(gdb, not(loom)))), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn fence_copies_for_debug(&self) -> DebugCopyFence<'_> {
         let mut state = self.state.lock();
         state.debug_copies_fenced += 1;
@@ -1017,6 +1015,7 @@ impl Drop for CopyPermit<'_> {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) struct DebugCopyFence<'a> {
     epoch: &'a Epoch,
 }
@@ -1388,7 +1387,7 @@ struct ApJob<S, C> {
     worker: Worker<'static, ()>,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
 type InspectLocalFn<L> = Box<dyn FnOnce(&mut L) + Send>;
 
 enum ApWorkerState<S, C, T, L = ()> {
@@ -1399,7 +1398,7 @@ enum ApWorkerState<S, C, T, L = ()> {
     },
     Starting,
     Running(Option<ApJob<S, C>>),
-    #[allow(dead_code)]
+    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
     InspectLocal(Option<InspectLocalFn<L>>),
     Finished {
         slot: S,
@@ -1727,7 +1726,7 @@ where
         Ok((pool, out))
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
     pub(crate) fn stage_running_eager(
         &self,
         id: usize,
@@ -1743,7 +1742,7 @@ where
     }
 
     /// Execute `f` synchronously on AP `id`'s resident owner thread while the worker is `Idle`.
-    #[allow(dead_code)]
+    #[cfg_attr(not(all(hvf, target_arch = "aarch64")), allow(dead_code))]
     pub(crate) fn with_local<R: Send + 'static>(
         &self,
         id: usize,

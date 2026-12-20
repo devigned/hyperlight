@@ -3,6 +3,8 @@
 
 //! Multi-vCPU KVM boot and call execution loop across `Epoch` workers.
 
+#![allow(dead_code)]
+
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -20,13 +22,20 @@ use crate::hypervisor::epoch::{
     ApPool, ApPoolHandle, ApRunOutcome, EpochKicker, ParkExit, SmpEpochWaker, SmpInterrupt,
     SmpWakeHandle, SmpWakeSlot, Worker,
 };
-use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory, SharedMemory};
+use crate::mem::shared_mem::{
+    ExclusiveSharedMemory, FrozenScratch, HostSharedMemory, SharedMemory,
+};
 use crate::mem::virtq::{G2hConsumer, H2gConsumer, bind_smp_queues};
 #[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
 use crate::sandbox::host_funcs::FunctionRegistry;
 use crate::sandbox::snapshot::paused::{
-    FORBIDDEN_PIO_PORT, FrozenContinuation, KvmSmpExitStats, POISON_GPRS,
+    ContinuationTag, FORBIDDEN_PIO_PORT, FrozenContinuation, KvmSmpExitStats,
+    MSR_IA32_TSC_ADJUST_INDEX, MT_PAUSED_MACHINE_CONFIG_V1, MT_PAUSED_MACHINE_IMAGE_V1,
+    MT_PAUSED_MACHINE_SCRATCH_V1, PAUSED_MACHINE_FORMAT_VERSION, POISON_GPRS, PausedBackendKind,
+    PausedBackendState, PausedCpuidEntry, PausedDebugRegs, PausedMachine, PausedMachineConfig,
+    PausedMachineInner, PausedMsrEntry, PausedVcpuEvents, PausedVcpuState, PausedXcr,
+    STOPPED_MOVE_MSR_MANIFEST, StoppedMoveGuestProfile, verify_no_open_external_resources,
 };
 use crate::{Result, new_error};
 
@@ -849,6 +858,19 @@ impl Machine {
         }
     }
 
+    fn freeze_scratch(&self) -> Result<FrozenScratch> {
+        if self
+            .partition
+            .kicks
+            .targets
+            .iter()
+            .any(|target| target.lock().is_some())
+        {
+            return Err(new_error!("stopped cut retains a signal target"));
+        }
+        Ok(self.host.freeze_partition(&self.partition.scratch)?)
+    }
+
     fn into_backing(self) -> Option<super::image::Backing> {
         let Self {
             watchdog,
@@ -1291,6 +1313,8 @@ impl Machine {
 pub(crate) struct SmpSandbox {
     initrd: Option<Initrd>,
     registry: std::sync::Arc<FunctionRegistry>,
+    approved_stopped_move_profile: Option<StoppedMoveGuestProfile>,
+    external_resources_clean: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
     pub(super) wait_for_park: bool,
     retired_stats: KvmSmpExitStats,
@@ -1305,6 +1329,20 @@ pub(crate) struct SmpSandbox {
 impl SmpSandbox {
     pub(crate) fn registry(&self) -> &std::sync::Arc<FunctionRegistry> {
         &self.registry
+    }
+
+    pub(crate) fn set_approved_stopped_move_profile(
+        &mut self,
+        profile: Option<StoppedMoveGuestProfile>,
+    ) {
+        self.approved_stopped_move_profile = profile;
+    }
+
+    pub(crate) fn set_external_resources_clean_guard(
+        &mut self,
+        guard: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
+        self.external_resources_clean = guard;
     }
 
     pub(crate) fn new(
@@ -1335,6 +1373,8 @@ impl SmpSandbox {
         Ok(Self {
             initrd,
             registry: std::sync::Arc::new(registry),
+            approved_stopped_move_profile: None,
+            external_resources_clean: None,
             #[cfg(test)]
             wait_for_park: false,
             retired_stats: KvmSmpExitStats::default(),
@@ -1351,6 +1391,8 @@ impl SmpSandbox {
         Ok(Self {
             initrd: self.initrd.clone(),
             registry: self.registry.clone(),
+            approved_stopped_move_profile: self.approved_stopped_move_profile,
+            external_resources_clean: self.external_resources_clean.clone(),
             wait_for_park: self.wait_for_park,
             retired_stats: KvmSmpExitStats::default(),
             machine: None,
@@ -1576,6 +1618,1045 @@ impl SmpSandbox {
 
     pub(crate) fn ready(&self) -> bool {
         self.machine.is_some()
+    }
+
+    fn restore_stopped_wake_slot_if_ready<T>(&self, res: &Result<T>) {
+        if res.is_err()
+            && !matches!(res, Err(crate::HyperlightError::ExecutionCanceledByHost()))
+            && let Some(m) = self.machine.as_ref()
+        {
+            let bounds = self.user_scratch_gpa_bounds();
+            self.interrupt
+                .wake_slot()
+                .set_stopped(m.user_scratch.clone(), bounds, false);
+        }
+    }
+
+    /// Capture a linear 1-to-1 [`PausedMachine`] and revoke the source partition.
+    pub(crate) fn pause_to_token(&mut self) -> Result<PausedMachine> {
+        if self.machine.is_none() {
+            return Err(crate::HyperlightError::UnrecoverableSandbox);
+        }
+        let interrupt = self.interrupt.clone();
+        interrupt.wake_slot().revoke(false);
+        let res = interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
+            let (src_epoch, src_kicks) = {
+                let m = this
+                    .machine
+                    .as_ref()
+                    .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+                (m.partition.epoch.clone(), m.partition.kicks.clone())
+            };
+            let dyn_kicks: std::sync::Arc<dyn EpochKicker> = src_kicks.clone();
+            interrupt.begin_staging(
+                op_id,
+                std::sync::Arc::downgrade(&src_epoch),
+                std::sync::Arc::downgrade(&dyn_kicks),
+            )?;
+            let inner = this.capture_stopped_inner()?;
+            let paused = PausedMachine::new(inner)?;
+            interrupt.commit_replacing(op_id, Some(&src_epoch), Some(&*src_kicks))?;
+            this.take_machine();
+            interrupt.check_not_cancelled(op_id)?;
+            Ok(paused)
+        });
+        self.restore_stopped_wake_slot_if_ready(&res);
+        res
+    }
+
+    /// Consume a linear [`PausedMachine`] and install its destination VM under this
+    /// sandbox's persistent [`InterruptHandle`], preserving `snapshot_generation`.
+    pub(crate) fn resume_from_token(&mut self, paused: PausedMachine) -> Result<()> {
+        if paused.backend_kind() != Some(PausedBackendKind::KvmX86_64) {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "paused machine backend does not match destination KVM hypervisor",
+            });
+        }
+        let interrupt = self.interrupt.clone();
+        interrupt.wake_slot().revoke(false);
+        let res = interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
+            let inner = paused.consume()?;
+            let prev = this
+                .machine
+                .as_ref()
+                .map(|m| (m.partition.epoch.clone(), m.partition.kicks.clone()));
+            let (src_epoch_weak, src_kicks_weak) = match &prev {
+                Some((e, k)) => {
+                    let dyn_k: std::sync::Arc<dyn EpochKicker> = k.clone();
+                    (
+                        std::sync::Arc::downgrade(e),
+                        std::sync::Arc::downgrade(&dyn_k),
+                    )
+                }
+                None => (
+                    std::sync::Weak::new(),
+                    std::sync::Weak::<super::Kicks>::new() as _,
+                ),
+            };
+            interrupt.begin_staging(op_id, src_epoch_weak, src_kicks_weak)?;
+            let candidate = this.stage_paused_inner(&inner)?;
+            this.install_staged_machine(&interrupt, op_id, prev.as_ref(), candidate)
+        });
+        self.restore_stopped_wake_slot_if_ready(&res);
+        res
+    }
+
+    /// Atomically move the stopped partition to an independent KVM VM instance
+    /// under the persistent [`InterruptHandle`].
+    pub(crate) fn live_move(&mut self) -> Result<()> {
+        if self.machine.is_none() {
+            return Err(crate::HyperlightError::UnrecoverableSandbox);
+        }
+        let interrupt = self.interrupt.clone();
+        interrupt.wake_slot().revoke(false);
+        let res = interrupt.move_operation(self, Self::quarantine_source, |this, op_id| {
+            let prev = {
+                let m = this
+                    .machine
+                    .as_ref()
+                    .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+                (m.partition.epoch.clone(), m.partition.kicks.clone())
+            };
+            let dyn_src: std::sync::Arc<dyn EpochKicker> = prev.1.clone();
+            interrupt.begin_staging(
+                op_id,
+                std::sync::Arc::downgrade(&prev.0),
+                std::sync::Arc::downgrade(&dyn_src),
+            )?;
+            let inner = this.capture_stopped_inner()?;
+            let candidate = this.stage_paused_inner(&inner)?;
+            this.install_staged_machine(&interrupt, op_id, Some(&prev), candidate)
+        });
+        self.restore_stopped_wake_slot_if_ready(&res);
+        res
+    }
+
+    fn install_staged_machine(
+        &mut self,
+        interrupt: &SmpInterrupt,
+        op_id: u64,
+        prev: Option<&(std::sync::Arc<super::Epoch>, std::sync::Arc<super::Kicks>)>,
+        candidate: Machine,
+    ) -> Result<()> {
+        interrupt.commit_replacing(
+            op_id,
+            prev.map(|(e, _)| e.as_ref()),
+            prev.map(|(_, k)| k.as_ref() as &dyn EpochKicker),
+        )?;
+        self.take_machine();
+        let dst_kicks: std::sync::Arc<dyn EpochKicker> = candidate.partition.kicks.clone();
+        interrupt.enter_destination_barrier(
+            op_id,
+            std::sync::Arc::downgrade(&candidate.partition.epoch),
+            std::sync::Arc::downgrade(&dst_kicks),
+        )?;
+        interrupt.check_not_cancelled(op_id)?;
+        let bounds = self.user_scratch_gpa_bounds();
+        interrupt
+            .wake_slot()
+            .set_stopped(candidate.user_scratch.clone(), bounds, true);
+        self.machine = Some(candidate);
+        Ok(())
+    }
+
+    fn quarantine_source(&mut self) {
+        if let Some(m) = self.take_machine() {
+            m.partition.epoch.close_tombstone();
+            m.partition.kicks.tombstone_kicks();
+        }
+    }
+
+    fn capture_stopped_inner(&mut self) -> Result<PausedMachineInner> {
+        use hyperlight_common::flatbuffer_wrappers::function_types::ValueType;
+        use kvm_bindings::{KVM_MAX_CPUID_ENTRIES, Msrs, kvm_msr_entry};
+
+        use crate::hypervisor::regs::MSR_TSC_DEADLINE;
+
+        let invalid = |reason| crate::HyperlightError::InvalidPausedMachine { reason };
+        PausedMachineConfig::verify_cpl0_policy(
+            self.image.cpl0_syscall_entry,
+            self.image.stopped_move_capable,
+            self.image.elf_sha256,
+            self.approved_stopped_move_profile,
+        )?;
+        verify_no_open_external_resources(
+            &self.registry,
+            self.external_resources_clean.as_deref(),
+        )?;
+        let has_get_tsc_hz = self.registry.function_signature("GetTscHz")
+            == Some((&[], &[ValueType::ULong] as &[ValueType]));
+        let supported_msrs = self
+            .kvm
+            .get_msr_index_list()
+            .map_err(|e| new_error!("list KVM MSRs for stopped capture: {e}"))?;
+        let check_tsc_deadline = supported_msrs.as_slice().contains(&MSR_TSC_DEADLINE);
+
+        let (profile, dispatch, wakes, next_cid, continuations, cont_tags, virtq, scratch, image) = {
+            let m = self
+                .machine
+                .as_mut()
+                .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+            let profile = m.partition.capability_profile();
+            if !profile.apicv_disabled {
+                return Err(crate::HyperlightError::NotSupported {
+                    reason: "stopped-machine live move requires x86-64 KVM split-irqchip with enable_apicv=N",
+                });
+            }
+            let dispatch = m
+                .dispatch
+                .ok_or_else(|| invalid("BSP has not initialized"))?;
+            let count = self.image.layout.get_transport_arena().num_vcpus();
+            if m.cpus.len() != count || m.continuations.len() != count {
+                return Err(invalid("partition vCPU count mismatch"));
+            }
+            let mut continuations = Vec::with_capacity(count);
+            let mut cont_tags = Vec::with_capacity(count);
+            for (id, (slot, cont)) in m.cpus.iter().zip(&m.continuations).enumerate() {
+                if !super::has_vcpu_tsc_offset(&slot.fd) {
+                    return Err(crate::HyperlightError::NotSupported {
+                        reason: "KVM vCPU lacks KVM_VCPU_TSC_OFFSET device attribute",
+                    });
+                }
+                let cont = (*cont).ok_or_else(|| invalid("vCPU lacks a stopped continuation"))?;
+                let tag = match (id, cont, slot.ap.as_ref()) {
+                    (0, FrozenContinuation::CompletedBspHalt, None) => {
+                        ContinuationTag::CompletedBspHalt {
+                            dispatch_rip: dispatch.0,
+                            dispatch_rsp: dispatch.1,
+                        }
+                    }
+                    (i, FrozenContinuation::RunningOrInterrupted, Some(ap)) if i > 0 => {
+                        ContinuationTag::RunningOrInterrupted {
+                            resume_rip: ap.resume,
+                            resume_rsp: ap.stack,
+                            argument: ap.argument,
+                        }
+                    }
+                    (i, FrozenContinuation::RetiredParkUnclaimed { deadline }, Some(ap))
+                        if i > 0 =>
+                    {
+                        ContinuationTag::RetiredParkUnclaimed {
+                            timed: deadline.is_some(),
+                            resume_rip: ap.resume,
+                            resume_rsp: ap.stack,
+                            argument: ap.argument,
+                        }
+                    }
+                    (i, FrozenContinuation::ClaimedWakeInstalled, Some(ap)) if i > 0 => {
+                        ContinuationTag::ClaimedWakeInstalled {
+                            resume_rip: ap.resume,
+                            resume_rsp: ap.stack,
+                            argument: ap.argument,
+                        }
+                    }
+                    _ => return Err(invalid("offline AP or invalid per-vCPU continuation role")),
+                };
+                continuations.push(cont);
+                cont_tags.push(tag);
+            }
+
+            let epoch = m.partition.epoch.clone();
+            let _idle = epoch.freeze_idle()?;
+            let virtq = crate::mem::virtq::export_smp_queues(
+                &self.image.layout,
+                &m.h2g,
+                m.cpus.iter().map(|slot| &slot.queue),
+            )?;
+            let frozen = m.freeze_scratch()?;
+            let scratch = frozen.with_slice(
+                crate::sandbox::snapshot::paused::SparsePageBlob::from_host_aligned_slice,
+            )?;
+            // SAFETY: `_idle` and `frozen` exclude all workers and callbacks.
+            let image = unsafe { m.partition.capture_live_image_sparse(&self.image)? };
+            (
+                profile,
+                dispatch,
+                m.wakes,
+                m.next_cid,
+                continuations,
+                cont_tags,
+                virtq,
+                scratch,
+                image,
+            )
+        };
+
+        let read_result = (|| -> Result<Vec<PausedVcpuState>> {
+            let m = self
+                .machine
+                .as_ref()
+                .ok_or(crate::HyperlightError::UnrecoverableSandbox)?;
+            let _idle = m.partition.epoch.freeze_idle()?;
+            let count = m.cpus.len();
+
+            // Step 1: `KVM_GET_MP_STATE` across CPU 0..count.
+            let mut mp_states = Vec::with_capacity(count);
+            for (id, slot) in m.cpus.iter().enumerate() {
+                let mp = slot
+                    .fd
+                    .get_mp_state()
+                    .map_err(|e| new_error!("capture Step 1 MP_STATE vCPU {id}: {e}"))?
+                    .mp_state;
+                if mp != kvm_bindings::KVM_MP_STATE_RUNNABLE {
+                    return Err(invalid("source vCPU is not KVM_MP_STATE_RUNNABLE"));
+                }
+                mp_states.push(mp);
+            }
+
+            // Step 2: `KVM_GET_VCPU_EVENTS` across CPU 0..count.
+            let mut events_vec = Vec::with_capacity(count);
+            for (id, slot) in m.cpus.iter().enumerate() {
+                let ev = slot
+                    .fd
+                    .get_vcpu_events()
+                    .map_err(|e| new_error!("capture Step 2 VCPU_EVENTS vCPU {id}: {e}"))?;
+                let paused_ev = PausedVcpuEvents {
+                    exception_injected: ev.exception.injected,
+                    exception_nr: ev.exception.nr,
+                    exception_has_error_code: ev.exception.has_error_code,
+                    exception_pending: ev.exception.pending,
+                    exception_error_code: ev.exception.error_code,
+                    exception_has_payload: ev.exception_has_payload,
+                    exception_payload: ev.exception_payload,
+                    interrupt_injected: ev.interrupt.injected,
+                    interrupt_nr: ev.interrupt.nr,
+                    interrupt_soft: ev.interrupt.soft,
+                    interrupt_shadow: ev.interrupt.shadow,
+                    nmi_injected: ev.nmi.injected,
+                    nmi_pending: ev.nmi.pending,
+                    nmi_masked: ev.nmi.masked,
+                    sipi_vector: ev.sipi_vector,
+                    flags: ev.flags,
+                    smi_smm: ev.smi.smm,
+                    smi_pending: ev.smi.pending,
+                    smi_smm_inside_nmi: ev.smi.smm_inside_nmi,
+                    smi_latched_init: ev.smi.latched_init,
+                    triple_fault_pending: ev.triple_fault.pending,
+                };
+                if !matches!(cont_tags[id], ContinuationTag::RunningOrInterrupted { .. })
+                    && (paused_ev.exception_pending != 0 || paused_ev.exception_injected != 0)
+                {
+                    return Err(invalid(
+                        "CompletedBspHalt/Park continuation has pending or injected exception",
+                    ));
+                }
+                events_vec.push(paused_ev);
+            }
+
+            // Step 3: `KVM_GET_LAPIC` across CPU 0..count, asserting `TMICT == 0 && TMCCT == 0`.
+            let mut lapics = Vec::with_capacity(count);
+            for (id, slot) in m.cpus.iter().enumerate() {
+                let lapic = slot
+                    .fd
+                    .get_lapic()
+                    .map_err(|e| new_error!("capture Step 3 LAPIC vCPU {id}: {e}"))?;
+                if lapic.regs[0x380..0x384] != [0; 4] || lapic.regs[0x390..0x394] != [0; 4] {
+                    return Err(invalid("source vCPU has nonzero LAPIC TMICT or TMCCT"));
+                }
+                lapics.push(lapic.regs.map(|b| b as u8).to_vec());
+            }
+
+            // Step 4: `KVM_GET_REGS` + raw `KVM_GET_SREGS2` across CPU 0..count.
+            let mut regs_and_sregs2 = Vec::with_capacity(count);
+            for (id, slot) in m.cpus.iter().enumerate() {
+                let regs = slot
+                    .fd
+                    .get_regs()
+                    .map_err(|e| new_error!("capture Step 4 REGS vCPU {id}: {e}"))?;
+                let sregs2 = super::get_sregs2(&slot.fd)?;
+                // SAFETY: `get_sregs2` zero-initializes all 320 bytes before the ioctl.
+                let raw = unsafe {
+                    std::slice::from_raw_parts(
+                        (&raw const sregs2).cast::<u8>(),
+                        size_of::<kvm_bindings::kvm_sregs2>(),
+                    )
+                }
+                .to_vec();
+                regs_and_sregs2.push((super::regs_to_paused(&regs), raw));
+            }
+
+            // Step 5: `XCRS`, `max(4096, xsave2_len)` `XSAVE2`, `DEBUGREGS`, 11-MSR manifest + `0x3B == 0`,
+            // recorded `CPUID2`, and per-vCPU `KVM_GET_TSC_KHZ` + `KVM_VCPU_TSC_OFFSET`.
+            let mut query_indices = Vec::with_capacity(STOPPED_MOVE_MSR_MANIFEST.len() + 2);
+            query_indices.extend_from_slice(&STOPPED_MOVE_MSR_MANIFEST);
+            query_indices.push(MSR_IA32_TSC_ADJUST_INDEX);
+            if check_tsc_deadline {
+                query_indices.push(MSR_TSC_DEADLINE);
+            }
+
+            let mut vcpus = Vec::with_capacity(count);
+            for id in 0..count {
+                let fd = &m.cpus[id].fd;
+                let xcrs = fd
+                    .get_xcrs()
+                    .map_err(|e| new_error!("capture Step 5 XCRS vCPU {id}: {e}"))?;
+                let nr_xcrs = usize::try_from(xcrs.nr_xcrs)?;
+                if nr_xcrs > xcrs.xcrs.len() {
+                    return Err(invalid("KVM returned out-of-bounds nr_xcrs"));
+                }
+                let xcrs_list = xcrs.xcrs[..nr_xcrs]
+                    .iter()
+                    .map(|x| PausedXcr {
+                        xcr: x.xcr,
+                        value: x.value,
+                    })
+                    .collect();
+                let xsave_words = super::get_xsave2(fd, profile.xsave2_len)?;
+                let dregs = fd
+                    .get_debug_regs()
+                    .map_err(|e| new_error!("capture Step 5 DEBUGREGS vCPU {id}: {e}"))?;
+                let msr_req: Vec<kvm_msr_entry> = query_indices
+                    .iter()
+                    .map(|&index| kvm_msr_entry {
+                        index,
+                        ..Default::default()
+                    })
+                    .collect();
+                let mut msrs = Msrs::from_entries(&msr_req)
+                    .map_err(|e| new_error!("build Step 5 MSR request: {e}"))?;
+                if fd
+                    .get_msrs(&mut msrs)
+                    .map_err(|e| new_error!("capture Step 5 MSRS vCPU {id}: {e}"))?
+                    != query_indices.len()
+                {
+                    return Err(invalid("incomplete Step 5 MSR read"));
+                }
+                let msr_slice = msrs.as_slice();
+                let tsc_adjust = msr_slice[STOPPED_MOVE_MSR_MANIFEST.len()].data;
+                if tsc_adjust != 0 {
+                    return Err(invalid("source MSR_IA32_TSC_ADJUST (0x3B) is nonzero"));
+                }
+                if check_tsc_deadline && msr_slice[STOPPED_MOVE_MSR_MANIFEST.len() + 1].data != 0 {
+                    return Err(invalid("source MSR_TSC_DEADLINE is armed"));
+                }
+                let manifest_msrs = msr_slice[..STOPPED_MOVE_MSR_MANIFEST.len()]
+                    .iter()
+                    .map(|e| PausedMsrEntry {
+                        index: e.index,
+                        data: e.data,
+                    })
+                    .collect();
+                let cpuid = fd
+                    .get_cpuid2(KVM_MAX_CPUID_ENTRIES)
+                    .map_err(|e| new_error!("capture Step 5 CPUID2 vCPU {id}: {e}"))?
+                    .as_slice()
+                    .iter()
+                    .map(|e| PausedCpuidEntry {
+                        function: e.function,
+                        index: e.index,
+                        flags: e.flags,
+                        eax: e.eax,
+                        ebx: e.ebx,
+                        ecx: e.ecx,
+                        edx: e.edx,
+                    })
+                    .collect();
+                let tsc_khz = fd
+                    .get_tsc_khz()
+                    .map_err(|e| new_error!("capture Step 5 TSC_KHZ vCPU {id}: {e}"))?;
+                let tsc_offset = super::get_vcpu_tsc_offset(fd)?;
+                let (regs, ref sregs2_bytes) = regs_and_sregs2[id];
+                vcpus.push(PausedVcpuState {
+                    id: u32::try_from(id)?,
+                    mp_state: mp_states[id],
+                    continuation: cont_tags[id],
+                    events: events_vec[id],
+                    lapic_bytes: std::mem::take(&mut lapics[id]),
+                    regs,
+                    sregs2_bytes: sregs2_bytes.clone(),
+                    xcrs_flags: xcrs.flags,
+                    xcrs: xcrs_list,
+                    xsave_words,
+                    debug_regs: PausedDebugRegs {
+                        db: dregs.db,
+                        dr6: dregs.dr6,
+                        dr7: dregs.dr7,
+                        flags: dregs.flags,
+                    },
+                    msrs: manifest_msrs,
+                    tsc_adjust,
+                    cpuid,
+                    tsc_khz,
+                    tsc_offset,
+                });
+            }
+            Ok(vcpus)
+        })();
+
+        let vcpus = match read_result {
+            Ok(vcpus) => vcpus,
+            Err(err) => {
+                self.quarantine_source();
+                return Err(err);
+            }
+        };
+
+        let layout = &self.image.layout;
+        let config = PausedMachineConfig {
+            media_type: MT_PAUSED_MACHINE_CONFIG_V1.into(),
+            image_media_type: MT_PAUSED_MACHINE_IMAGE_V1.into(),
+            scratch_media_type: MT_PAUSED_MACHINE_SCRATCH_V1.into(),
+            format_version: PAUSED_MACHINE_FORMAT_VERSION,
+            guest_features: self.image.guest_features,
+            elf_sha256: self.image.elf_sha256,
+            image_sha256: image.sha256(),
+            scratch_sha256: scratch.sha256(),
+            initrd_gpa_and_sha256: self.initrd.as_ref().map(Initrd::gpa_and_sha256),
+            scratch_size: layout.get_scratch_size(),
+            transport: [
+                layout.get_g2h_queue_size(),
+                layout.get_h2g_queue_size(),
+                layout.get_g2h_pool_pages(),
+                layout.get_h2g_pool_pages(),
+                layout.get_g2h_buffer_size(),
+                layout.get_h2g_buffer_size(),
+            ],
+            num_vcpus: vcpus.len() as u32,
+            wakes,
+            next_cid,
+            dispatch,
+            virtq,
+            backend: PausedBackendState::KvmX86_64 {
+                cpl0_syscall_entry: self.image.cpl0_syscall_entry,
+                has_get_tsc_hz,
+                profile,
+                vcpus,
+            },
+        };
+        if let Err(err) = config.validate_with_image(
+            layout,
+            self.image.elf_sha256,
+            self.image.stopped_move_capable,
+            self.approved_stopped_move_profile,
+            |va, writable, executable| self.image.contains(va, writable, executable),
+        ) {
+            self.quarantine_source();
+            return Err(err);
+        }
+
+        Ok(PausedMachineInner {
+            config,
+            host_functions: self.registry.as_ref().into(),
+            image,
+            scratch,
+            continuations,
+        })
+    }
+
+    fn stage_paused_inner(&self, inner: &PausedMachineInner) -> Result<Machine> {
+        use kvm_bindings::{
+            CpuId, KVM_CAP_XSAVE2, KVM_MP_STATE_RUNNABLE, Msrs, kvm_cpuid_entry2, kvm_debugregs,
+            kvm_lapic_state, kvm_mp_state, kvm_msr_entry, kvm_sregs2, kvm_vcpu_events, kvm_xcr,
+            kvm_xcrs,
+        };
+        use kvm_ioctls::Cap;
+
+        let invalid = |reason| crate::HyperlightError::InvalidPausedMachine { reason };
+        if !super::probe_intel_apicv_disabled() {
+            return Err(crate::HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip with enable_apicv=N",
+            });
+        }
+        let PausedBackendState::KvmX86_64 { profile, vcpus, .. } = &inner.config.backend else {
+            return Err(invalid(
+                "paused machine backend does not match destination KVM hypervisor",
+            ));
+        };
+        crate::sandbox::snapshot::validate_host_functions(&inner.host_functions, &self.registry)?;
+        verify_no_open_external_resources(
+            &self.registry,
+            self.external_resources_clean.as_deref(),
+        )?;
+        inner.config.validate_with_image(
+            &self.image.layout,
+            self.image.elf_sha256,
+            self.image.stopped_move_capable,
+            self.approved_stopped_move_profile,
+            |va, writable, executable| self.image.contains(va, writable, executable),
+        )?;
+        if self.initrd.as_ref().map(Initrd::gpa_and_sha256) != inner.config.initrd_gpa_and_sha256 {
+            return Err(invalid("destination initrd differs from paused machine"));
+        }
+
+        let size = self.image.layout.get_scratch_size();
+        inner.scratch.validate_with_len(size)?;
+        inner.image.validate_with_len(self.image.baseline_len())?;
+        let count = self.image.layout.get_transport_arena().num_vcpus();
+        let gpa = scratch_base_gpa(size);
+        let mut scratch = ExclusiveSharedMemory::new_for_gpa(size, gpa)?;
+        inner
+            .scratch
+            .apply_to_fresh_zeroed(scratch.as_mut_slice())?;
+        let host = scratch.build().0;
+        let token = host.acquire_scratch_lease()?;
+        let (mut queues, mut h2g, start_blocks, ipi_controls, mailbox, user_scratch) =
+            bind_smp_queues(&self.image.layout, &host, token)?;
+        crate::mem::virtq::import_smp_queues(
+            &self.image.layout,
+            &inner.config.virtq,
+            &mut h2g,
+            queues.iter_mut(),
+        )?;
+
+        // Step 1: Create destination VM with matched capabilities and DISABLE_QUIRKS2.
+        let partition = Partition::new_with_quirks(
+            &self.kvm,
+            count,
+            start_blocks,
+            gpa,
+            &self.cfg,
+            Some(profile.disabled_quirks2),
+        )?;
+        if !partition.apicv_disabled || partition.xsave2_len != profile.xsave2_len {
+            return Err(invalid(
+                "destination VM XSAVE2 length or APICv profile mismatch",
+            ));
+        }
+
+        // Step 2: Register independent same-GPA memslots, create vCPUs, install recorded CPUID2,
+        // and install per-vCPU `KVM_SET_TSC_KHZ` strictly before `KVM_VCPU_TSC_OFFSET`.
+        let partition = self
+            .image
+            .attach_paused(partition, &inner.image, self.initrd.as_ref())?;
+        let mut fds = Vec::with_capacity(count);
+        for (id, vcpu_cfg) in vcpus.iter().enumerate() {
+            let mut fd = partition.create_vcpu(id as u8)?;
+            {
+                let run = fd.get_kvm_run();
+                let _reset = super::ResetKvmRunControls(run);
+            }
+            let cpuid_entries: Vec<kvm_cpuid_entry2> = vcpu_cfg
+                .cpuid
+                .iter()
+                .map(|e| kvm_cpuid_entry2 {
+                    function: e.function,
+                    index: e.index,
+                    flags: e.flags,
+                    eax: e.eax,
+                    ebx: e.ebx,
+                    ecx: e.ecx,
+                    edx: e.edx,
+                    ..Default::default()
+                })
+                .collect();
+            let cpuid =
+                CpuId::from_entries(&cpuid_entries).map_err(|e| new_error!("build CPUID2: {e}"))?;
+            fd.set_cpuid2(&cpuid)
+                .map_err(|e| new_error!("install recorded CPUID2 on vCPU {id}: {e}"))?;
+            let post_cpuid_xsave2 = partition.vm.check_extension_raw(KVM_CAP_XSAVE2.into());
+            if post_cpuid_xsave2 <= 0 || post_cpuid_xsave2 as usize != profile.xsave2_len {
+                return Err(invalid(
+                    "destination XSAVE2 size changed after KVM_SET_CPUID2",
+                ));
+            }
+            if !super::has_vcpu_tsc_offset(&fd) {
+                return Err(crate::HyperlightError::NotSupported {
+                    reason: "destination KVM vCPU lacks KVM_VCPU_TSC_OFFSET",
+                });
+            }
+            let fresh_khz = fd
+                .get_tsc_khz()
+                .map_err(|e| new_error!("read fresh destination TSC_KHZ: {e}"))?;
+            if fresh_khz != vcpu_cfg.tsc_khz && !self.kvm.check_extension(Cap::TscControl) {
+                return Err(crate::HyperlightError::NotSupported {
+                    reason: "destination host TSC rate differs without hardware KVM_CAP_TSC_CONTROL",
+                });
+            }
+            fd.set_tsc_khz(vcpu_cfg.tsc_khz)
+                .map_err(|e| new_error!("set per-vCPU TSC_KHZ on vCPU {id}: {e}"))?;
+            super::set_vcpu_tsc_offset(&fd, vcpu_cfg.tsc_offset)?;
+            fds.push(fd);
+        }
+
+        // Step 3: Per-vCPU `SREGS2`, `XCRS`, `max(4096, xsave2_len)` `XSAVE`,
+        // 11-MSR manifest (excluding `0x3B`), `DEBUGREGS`, then `REGS`.
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
+            // SAFETY: `kvm_sregs2` is a 320-byte plain C struct, and `validate_with_image` checked `sregs2_bytes.len() == 320`.
+            let sregs2: kvm_sregs2 = unsafe {
+                let mut zeroed: kvm_sregs2 = std::mem::MaybeUninit::zeroed().assume_init();
+                std::ptr::copy_nonoverlapping(
+                    vcpu_cfg.sregs2_bytes.as_ptr(),
+                    (&raw mut zeroed).cast::<u8>(),
+                    size_of::<kvm_sregs2>(),
+                );
+                zeroed
+            };
+            super::set_sregs2(fd, &sregs2)?;
+
+            let mut xcrs = kvm_xcrs {
+                nr_xcrs: u32::try_from(vcpu_cfg.xcrs.len())?,
+                flags: 0,
+                ..Default::default()
+            };
+            if vcpu_cfg.xcrs.len() > xcrs.xcrs.len() {
+                return Err(invalid("too many XCR entries for KVM_SET_XCRS"));
+            }
+            for (dst, src) in xcrs.xcrs.iter_mut().zip(&vcpu_cfg.xcrs) {
+                *dst = kvm_xcr {
+                    xcr: src.xcr,
+                    reserved: 0,
+                    value: src.value,
+                };
+            }
+            fd.set_xcrs(&xcrs)
+                .map_err(|e| new_error!("install XCRS on vCPU {id}: {e}"))?;
+            super::set_xsave_dynamic(fd, profile.xsave2_len, &vcpu_cfg.xsave_words)?;
+
+            let msr_entries: Vec<kvm_msr_entry> = vcpu_cfg
+                .msrs
+                .iter()
+                .map(|e| kvm_msr_entry {
+                    index: e.index,
+                    data: e.data,
+                    ..Default::default()
+                })
+                .collect();
+            let msrs =
+                Msrs::from_entries(&msr_entries).map_err(|e| new_error!("build MSRS: {e}"))?;
+            if fd
+                .set_msrs(&msrs)
+                .map_err(|e| new_error!("install MSRS on vCPU {id}: {e}"))?
+                != STOPPED_MOVE_MSR_MANIFEST.len()
+            {
+                return Err(invalid("KVM_SET_MSRS wrote fewer than manifest entries"));
+            }
+
+            let dregs = kvm_debugregs {
+                db: vcpu_cfg.debug_regs.db,
+                dr6: vcpu_cfg.debug_regs.dr6,
+                dr7: vcpu_cfg.debug_regs.dr7,
+                flags: 0,
+                reserved: [0; 9],
+            };
+            fd.set_debug_regs(&dregs)
+                .map_err(|e| new_error!("install DEBUGREGS on vCPU {id}: {e}"))?;
+            fd.set_regs(&super::paused_to_regs(&vcpu_cfg.regs))
+                .map_err(|e| new_error!("install REGS on vCPU {id}: {e}"))?;
+        }
+        if let Some(vcpu0) = fds.first() {
+            let initrd_span = self.initrd.as_ref().map(Initrd::gpa_and_len);
+            self.image.pre_fault_readonly_ept(vcpu0, initrd_span);
+            for (run_gpa, run_len) in inner.scratch.nonzero_gpa_ranges(gpa) {
+                super::super::pre_fault_gpa_range(vcpu0, run_gpa, run_len);
+            }
+        }
+
+        // Step 4: `KVM_SET_LAPIC` on all vCPUs after `SREGS2`, with zero `signal_msi`.
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
+            let mut lapic = kvm_lapic_state::default();
+            for (dst, &src) in lapic.regs.iter_mut().zip(&vcpu_cfg.lapic_bytes) {
+                *dst = src as i8;
+            }
+            fd.set_lapic(&lapic)
+                .map_err(|e| new_error!("install LAPIC on vCPU {id}: {e}"))?;
+        }
+
+        // Step 5: `KVM_SET_MP_STATE(RUNNABLE)` then `KVM_SET_VCPU_EVENTS` last.
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
+            fd.set_mp_state(kvm_mp_state {
+                mp_state: KVM_MP_STATE_RUNNABLE,
+            })
+            .map_err(|e| new_error!("install MP_STATE on vCPU {id}: {e}"))?;
+            let ev = &vcpu_cfg.events;
+            // SAFETY: Zeroing initializes union/padding bytes of `kvm_vcpu_events`.
+            let mut kvm_ev: kvm_vcpu_events =
+                unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
+            kvm_ev.exception.injected = ev.exception_injected;
+            kvm_ev.exception.nr = ev.exception_nr;
+            kvm_ev.exception.has_error_code = ev.exception_has_error_code;
+            kvm_ev.exception.pending = ev.exception_pending;
+            kvm_ev.exception.error_code = ev.exception_error_code;
+            kvm_ev.exception_has_payload = ev.exception_has_payload;
+            kvm_ev.exception_payload = ev.exception_payload;
+            kvm_ev.interrupt.injected = ev.interrupt_injected;
+            kvm_ev.interrupt.nr = ev.interrupt_nr;
+            kvm_ev.interrupt.soft = ev.interrupt_soft;
+            kvm_ev.interrupt.shadow = ev.interrupt_shadow;
+            kvm_ev.nmi.injected = ev.nmi_injected;
+            kvm_ev.nmi.pending = ev.nmi_pending;
+            kvm_ev.nmi.masked = ev.nmi_masked;
+            kvm_ev.sipi_vector = ev.sipi_vector;
+            kvm_ev.flags = ev.flags;
+            kvm_ev.smi.smm = ev.smi_smm;
+            kvm_ev.smi.pending = ev.smi_pending;
+            kvm_ev.smi.smm_inside_nmi = ev.smi_smm_inside_nmi;
+            kvm_ev.smi.latched_init = ev.smi_latched_init;
+            kvm_ev.triple_fault.pending = ev.triple_fault_pending;
+            fd.set_vcpu_events(&kvm_ev)
+                .map_err(|e| new_error!("install VCPU_EVENTS on vCPU {id}: {e}"))?;
+        }
+
+        // Semantic readback in 5-step getter order plus per-vCPU TSC kHz and offset.
+        let mut query_indices = Vec::with_capacity(STOPPED_MOVE_MSR_MANIFEST.len() + 1);
+        query_indices.extend_from_slice(&STOPPED_MOVE_MSR_MANIFEST);
+        query_indices.push(MSR_IA32_TSC_ADJUST_INDEX);
+        for (id, (fd, vcpu_cfg)) in fds.iter().zip(vcpus).enumerate() {
+            if fd
+                .get_mp_state()
+                .map_err(|e| new_error!("readback MP_STATE vCPU {id}: {e}"))?
+                .mp_state
+                != KVM_MP_STATE_RUNNABLE
+            {
+                return Err(invalid("staged vCPU MP_STATE readback is not RUNNABLE"));
+            }
+            let ev = fd
+                .get_vcpu_events()
+                .map_err(|e| new_error!("readback VCPU_EVENTS vCPU {id}: {e}"))?;
+            if (
+                ev.exception.injected,
+                ev.exception.pending,
+                ev.exception.nr,
+                ev.exception.has_error_code,
+                ev.exception.error_code,
+                ev.exception_has_payload,
+                ev.exception_payload,
+                ev.interrupt.injected,
+                ev.interrupt.nr,
+                ev.interrupt.shadow,
+                ev.nmi.injected,
+                ev.nmi.pending,
+            ) != (
+                vcpu_cfg.events.exception_injected,
+                vcpu_cfg.events.exception_pending,
+                vcpu_cfg.events.exception_nr,
+                vcpu_cfg.events.exception_has_error_code,
+                vcpu_cfg.events.exception_error_code,
+                vcpu_cfg.events.exception_has_payload,
+                vcpu_cfg.events.exception_payload,
+                vcpu_cfg.events.interrupt_injected,
+                vcpu_cfg.events.interrupt_nr,
+                vcpu_cfg.events.interrupt_shadow,
+                vcpu_cfg.events.nmi_injected,
+                vcpu_cfg.events.nmi_pending,
+            ) {
+                return Err(invalid(
+                    "staged vCPU VCPU_EVENTS semantic readback mismatch",
+                ));
+            }
+            let lapic = fd
+                .get_lapic()
+                .map_err(|e| new_error!("readback LAPIC vCPU {id}: {e}"))?;
+            if lapic.regs[0x380..0x384] != [0; 4] || lapic.regs[0x390..0x394] != [0; 4] {
+                return Err(invalid("staged vCPU armed LAPIC timer on readback"));
+            }
+            for reg in [0x20usize, 0x80, 0xf0, 0x320]
+                .into_iter()
+                .chain((0..8).map(|w| 0x100 + 16 * w))
+                .chain((0..8).map(|w| 0x180 + 16 * w))
+                .chain((0..8).map(|w| 0x200 + 16 * w))
+            {
+                let got = [
+                    lapic.regs[reg] as u8,
+                    lapic.regs[reg + 1] as u8,
+                    lapic.regs[reg + 2] as u8,
+                    lapic.regs[reg + 3] as u8,
+                ];
+                if got != vcpu_cfg.lapic_bytes[reg..reg + 4] {
+                    return Err(invalid("staged vCPU LAPIC register readback mismatch"));
+                }
+            }
+            let regs = fd
+                .get_regs()
+                .map_err(|e| new_error!("readback REGS vCPU {id}: {e}"))?;
+            if super::regs_to_paused(&regs) != vcpu_cfg.regs {
+                return Err(invalid("staged vCPU REGS readback mismatch"));
+            }
+            let sregs2 = super::get_sregs2(fd)?;
+            // SAFETY: `kvm_sregs2` is a 320-byte plain C struct, and `validate_with_image` checked length 320.
+            let expected_sregs2: kvm_sregs2 = unsafe {
+                let mut zeroed: kvm_sregs2 = std::mem::MaybeUninit::zeroed().assume_init();
+                std::ptr::copy_nonoverlapping(
+                    vcpu_cfg.sregs2_bytes.as_ptr(),
+                    (&raw mut zeroed).cast::<u8>(),
+                    size_of::<kvm_sregs2>(),
+                );
+                zeroed
+            };
+            let seg_eq = |a: &kvm_bindings::kvm_segment, b: &kvm_bindings::kvm_segment| {
+                (
+                    a.base, a.limit, a.selector, a.type_, a.present, a.dpl, a.db, a.s, a.l, a.g,
+                    a.avl, a.unusable,
+                ) == (
+                    b.base, b.limit, b.selector, b.type_, b.present, b.dpl, b.db, b.s, b.l, b.g,
+                    b.avl, b.unusable,
+                )
+            };
+            if [
+                sregs2.apic_base,
+                sregs2.cr0,
+                sregs2.cr2,
+                sregs2.cr3,
+                sregs2.cr4,
+                sregs2.cr8,
+                sregs2.efer,
+                sregs2.fs.base,
+                sregs2.gs.base,
+            ] != [
+                expected_sregs2.apic_base,
+                expected_sregs2.cr0,
+                expected_sregs2.cr2,
+                expected_sregs2.cr3,
+                expected_sregs2.cr4,
+                expected_sregs2.cr8,
+                expected_sregs2.efer,
+                expected_sregs2.fs.base,
+                expected_sregs2.gs.base,
+            ] || (
+                sregs2.cs.base,
+                sregs2.cs.l,
+                sregs2.cs.dpl,
+                sregs2.cs.present,
+                sregs2.gdt.base,
+                sregs2.gdt.limit,
+                sregs2.idt.base,
+                sregs2.idt.limit,
+            ) != (
+                expected_sregs2.cs.base,
+                expected_sregs2.cs.l,
+                expected_sregs2.cs.dpl,
+                expected_sregs2.cs.present,
+                expected_sregs2.gdt.base,
+                expected_sregs2.gdt.limit,
+                expected_sregs2.idt.base,
+                expected_sregs2.idt.limit,
+            ) || !seg_eq(&sregs2.tr, &expected_sregs2.tr)
+            {
+                return Err(invalid("staged vCPU SREGS2 readback mismatch"));
+            }
+            let xcrs = fd
+                .get_xcrs()
+                .map_err(|e| new_error!("readback XCRS vCPU {id}: {e}"))?;
+            for expected in &vcpu_cfg.xcrs {
+                let nr = usize::try_from(xcrs.nr_xcrs)?;
+                if !xcrs.xcrs[..nr.min(xcrs.xcrs.len())]
+                    .iter()
+                    .any(|x| x.xcr == expected.xcr && x.value == expected.value)
+                {
+                    return Err(invalid("staged vCPU XCRS readback mismatch"));
+                }
+            }
+            let xsave_readback = super::get_xsave2(fd, profile.xsave2_len)?;
+            if xsave_readback != vcpu_cfg.xsave_words {
+                return Err(invalid("staged vCPU XSAVE2 readback mismatch"));
+            }
+            let dregs = fd
+                .get_debug_regs()
+                .map_err(|e| new_error!("readback DEBUGREGS vCPU {id}: {e}"))?;
+            if (dregs.db, dregs.dr6, dregs.dr7)
+                != (
+                    vcpu_cfg.debug_regs.db,
+                    vcpu_cfg.debug_regs.dr6,
+                    vcpu_cfg.debug_regs.dr7,
+                )
+            {
+                return Err(invalid("staged vCPU DEBUGREGS readback mismatch"));
+            }
+            let msr_req: Vec<kvm_msr_entry> = query_indices
+                .iter()
+                .map(|&index| kvm_msr_entry {
+                    index,
+                    ..Default::default()
+                })
+                .collect();
+            let mut msrs =
+                Msrs::from_entries(&msr_req).map_err(|e| new_error!("build readback MSRS: {e}"))?;
+            if fd
+                .get_msrs(&mut msrs)
+                .map_err(|e| new_error!("readback MSRS vCPU {id}: {e}"))?
+                != query_indices.len()
+            {
+                return Err(invalid("incomplete MSRS readback"));
+            }
+            let msr_slice = msrs.as_slice();
+            if msr_slice[STOPPED_MOVE_MSR_MANIFEST.len()].data != 0
+                || msr_slice[..STOPPED_MOVE_MSR_MANIFEST.len()]
+                    .iter()
+                    .zip(&vcpu_cfg.msrs)
+                    .any(|(got, exp)| got.index != exp.index || got.data != exp.data)
+            {
+                return Err(invalid("staged vCPU MSRS or TSC_ADJUST readback mismatch"));
+            }
+            let got_khz = fd
+                .get_tsc_khz()
+                .map_err(|e| new_error!("readback TSC_KHZ vCPU {id}: {e}"))?;
+            let got_offset = super::get_vcpu_tsc_offset(fd)?;
+            if got_khz != vcpu_cfg.tsc_khz || got_offset != vcpu_cfg.tsc_offset {
+                return Err(invalid(
+                    "staged vCPU TSC_KHZ or TSC_OFFSET readback mismatch",
+                ));
+            }
+        }
+
+        let mut cpus = Vec::with_capacity(count);
+        for (id, (((fd, queue), ipi_ctl), (&cont, vcpu_cfg))) in fds
+            .into_iter()
+            .zip(queues)
+            .zip(ipi_controls)
+            .zip(inner.continuations.iter().zip(vcpus))
+            .enumerate()
+        {
+            let ap = if id == 0 {
+                None
+            } else {
+                let (resume, stack, argument) = vcpu_cfg
+                    .continuation
+                    .ap_resume_tuple()
+                    .ok_or_else(|| invalid("AP lacks resume tuple"))?;
+                let park = match (cont, vcpu_cfg.continuation) {
+                    (
+                        FrozenContinuation::RetiredParkUnclaimed { deadline },
+                        ContinuationTag::RetiredParkUnclaimed { .. },
+                    ) => Some(ApPark::RetiredUnclaimed { deadline }),
+                    (
+                        FrozenContinuation::ClaimedWakeInstalled,
+                        ContinuationTag::ClaimedWakeInstalled { .. },
+                    )
+                    | (
+                        FrozenContinuation::RunningOrInterrupted,
+                        ContinuationTag::RunningOrInterrupted { .. },
+                    ) => None,
+                    _ => return Err(invalid("inconsistent AP continuation metadata")),
+                };
+                Some(Ap {
+                    resume,
+                    stack,
+                    argument,
+                    park,
+                    last_continuation: Some(cont),
+                })
+            };
+            cpus.push(VcpuSlot {
+                fd,
+                scratch: ipi_ctl,
+                queue,
+                g2h_bufs: crate::sandbox::dispatch::G2hBuffers::default(),
+                ap,
+                stats: super::VcpuExitStats::default(),
+            });
+        }
+
+        let pool = ApPool::new(count - 1, run_ap_worker);
+        for (id, slot) in cpus.iter().enumerate().skip(1) {
+            if slot.ap.is_some() {
+                pool.ensure_spawned(id)?;
+            }
+        }
+
+        Ok(Machine {
+            watchdog: DeadlineWatchdog::new(),
+            pool,
+            continuations: inner.continuations.iter().copied().map(Some).collect(),
+            cpus,
+            mailbox,
+            user_scratch,
+            partition,
+            host,
+            h2g,
+            wakes: inner.config.wakes,
+            next_cid: inner.config.next_cid,
+            dispatch: Some(inner.config.dispatch),
+            dormant_ap_epochs: 0,
+        })
     }
 }
 

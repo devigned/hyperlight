@@ -1589,7 +1589,6 @@ impl ScratchRuns {
     all(mshv3, target_arch = "x86_64"),
     all(hvf, target_arch = "aarch64")
 ))]
-#[allow(dead_code)]
 pub(crate) struct FrozenScratch {
     owner: HostSharedMemory,
     window: Arc<HostWindow>,
@@ -1602,7 +1601,6 @@ pub(crate) struct FrozenScratch {
     all(mshv3, target_arch = "x86_64"),
     all(hvf, target_arch = "aarch64")
 ))]
-#[allow(dead_code)]
 impl FrozenScratch {
     #[cfg(test)]
     pub(crate) fn copy_to_slice(&self, dst: &mut [u8], offset: usize) -> Result<()> {
@@ -1680,7 +1678,7 @@ impl HostSharedMemory {
         all(mshv3, target_arch = "x86_64"),
         all(hvf, target_arch = "aarch64")
     ))]
-    #[allow(dead_code)]
+    #[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
     pub(crate) fn freeze_partition(&self, control: &Self) -> Result<FrozenScratch> {
         let window = control
             .window
@@ -2645,7 +2643,6 @@ impl ReadonlySharedMemory {
 }
 
 #[cfg(all(hvf, target_arch = "aarch64"))]
-#[cfg_attr(not(smp_backend), allow(dead_code))]
 impl ReadonlySharedMemory {
     /// Store `contents` zero-padded to host-page-aligned `padded_len` in an unlinked
     /// backing file and map it read-only so `PrivateFileView` mappings share clean pages.
@@ -2718,7 +2715,6 @@ unsafe impl Send for PrivateFileView {}
 unsafe impl Sync for PrivateFileView {}
 
 #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
-#[allow(dead_code)]
 impl PrivateFileView {
     pub(crate) fn new(file: &std::fs::File, offset: usize, len: usize) -> Result<Self> {
         let page = page_size::get();

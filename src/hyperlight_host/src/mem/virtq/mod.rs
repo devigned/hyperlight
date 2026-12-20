@@ -234,7 +234,6 @@ pub(crate) fn bind_smp_queues(
 /// Serializable host consumer state for one stopped SMP partition (`H2G` and `G2H[0..N]`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
 pub(crate) struct SmpVirtqState {
     pub(crate) h2g: hyperlight_common::virtq::VirtqConsumerState,
     pub(crate) g2h: Vec<hyperlight_common::virtq::VirtqConsumerState>,
@@ -246,7 +245,7 @@ pub(crate) struct SmpVirtqState {
     all(mshv3, target_arch = "x86_64"),
     all(hvf, target_arch = "aarch64")
 ))]
-#[allow(dead_code)]
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 fn smp_pool_bounds(
     layout: &SandboxMemoryLayout,
     pool_gpa: u64,
@@ -269,7 +268,7 @@ fn smp_pool_bounds(
     all(mshv3, target_arch = "x86_64"),
     all(hvf, target_arch = "aarch64")
 ))]
-#[allow(dead_code)]
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 fn h2g_pool_validator(
     layout: &SandboxMemoryLayout,
 ) -> Result<impl Fn(u16, hyperlight_common::virtq::BufferElement) -> bool> {
@@ -296,7 +295,7 @@ fn h2g_pool_validator(
     all(mshv3, target_arch = "x86_64"),
     all(hvf, target_arch = "aarch64")
 ))]
-#[allow(dead_code)]
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 fn g2h_pool_validator(
     layout: &SandboxMemoryLayout,
     id: usize,
@@ -324,7 +323,7 @@ fn g2h_pool_validator(
     all(mshv3, target_arch = "x86_64"),
     all(hvf, target_arch = "aarch64")
 ))]
-#[allow(dead_code)]
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) fn export_smp_queues<'a>(
     layout: &SandboxMemoryLayout,
     h2g: &H2gConsumer,
@@ -353,7 +352,7 @@ pub(crate) fn export_smp_queues<'a>(
     all(mshv3, target_arch = "x86_64"),
     all(hvf, target_arch = "aarch64")
 ))]
-#[allow(dead_code)]
+#[cfg_attr(not(all(kvm, target_arch = "x86_64")), allow(dead_code))]
 pub(crate) fn import_smp_queues<'a>(
     layout: &SandboxMemoryLayout,
     state: &SmpVirtqState,

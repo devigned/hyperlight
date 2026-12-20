@@ -21,7 +21,9 @@ use crate::mem::layout::SandboxMemoryLayout;
 use crate::mem::shared_mem::{
     ExclusiveSharedMemory, GuestSharedMemory, HostSharedMemory, ReadonlySharedMemory, SharedMemory,
 };
-use crate::sandbox::snapshot::paused::decode_scalar_out_bytes;
+use crate::sandbox::snapshot::paused::{
+    SparsePageBlob, SparsePageBuilder, decode_scalar_out_bytes, verify_sparse_readonly_range,
+};
 use crate::{Result, new_error};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +283,92 @@ impl Image {
         Ok((insn_len, expected_gpa))
     }
 
+    /// Stage same-GPA ELF mappings from sparse stopped-machine pages onto a fresh MSHV partition.
+    pub(super) fn attach_paused(
+        &self,
+        mut partition: Partition,
+        live_image: &SparsePageBlob,
+        initrd: Option<&Initrd>,
+    ) -> Result<Partition> {
+        let invalid = |reason| crate::HyperlightError::InvalidPausedMachine { reason };
+        if partition.image.is_some()
+            || partition.scratch.mem_size() != self.layout.get_scratch_size()
+            || partition.count != self.layout.get_transport_arena().num_vcpus()
+            || partition.scratch_gpa != scratch_base_gpa(partition.scratch.mem_size())
+        {
+            return Err(invalid(
+                "incompatible destination MSHV SMP partition for paused image",
+            ));
+        }
+        let source = self.template.as_slice();
+        live_image.validate_with_len(source.len())?;
+        let mut cursor = 0usize;
+        for (range, perms) in &self.segments {
+            if perms.writable {
+                verify_sparse_readonly_range(live_image, source, cursor..range.start)?;
+                cursor = range.end;
+            }
+        }
+        verify_sparse_readonly_range(live_image, source, cursor..source.len())?;
+
+        let writable = Writable::Eager(Vec::new());
+        let mut backing = Backing {
+            template: self.template.clone(),
+            writable,
+        };
+
+        let code_gpa = self.layout.get_guest_code_gpa() as u64;
+        for (r, perms) in &self.segments {
+            let addr = match (&mut backing.writable, perms.writable) {
+                (_, false) => backing.template.base_addr() + r.start,
+                (Writable::Eager(copies), true) => {
+                    let mut copy = ExclusiveSharedMemory::new(r.len())?;
+                    live_image.apply_range_to_fresh_zeroed(r.clone(), copy.as_mut_slice())?;
+                    let (_, guest) = copy.build();
+                    let addr = guest.base_addr();
+                    copies.push(guest);
+                    addr
+                }
+            };
+            let mut flags = 0u8;
+            if perms.writable {
+                flags |= 1 << MSHV_SET_MEM_BIT_WRITABLE;
+            }
+            if perms.executable {
+                flags |= 1 << MSHV_SET_MEM_BIT_EXECUTABLE;
+            }
+            let region = mshv_user_mem_region {
+                guest_pfn: (code_gpa + r.start as u64) / PAGE_SIZE as u64,
+                size: r.len() as u64,
+                userspace_addr: addr as u64,
+                flags,
+                ..Default::default()
+            };
+            partition
+                .vm
+                .map_user_memory(region)
+                .map_err(|e| new_error!("map paused MSHV SMP image span: {e}"))?;
+        }
+        partition.image = Some(backing);
+
+        if let Some(initrd) = initrd {
+            let mem = partition.initrd.insert(initrd.memory.clone());
+            let region = mshv_user_mem_region {
+                guest_pfn: initrd.gpa / PAGE_SIZE as u64,
+                size: mem.mem_size() as u64,
+                userspace_addr: mem.base_addr() as u64,
+                flags: 0,
+                ..Default::default()
+            };
+            partition
+                .vm
+                .map_user_memory(region)
+                .map_err(|e| new_error!("map paused MSHV SMP initrd: {e}"))?;
+        }
+
+        Ok(partition)
+    }
+
     pub(super) fn attach(
         &self,
         mut partition: Partition,
@@ -412,5 +500,41 @@ impl Image {
         }
 
         None
+    }
+}
+
+impl Partition {
+    /// Capture sparse live image pages for a stopped-machine move in a single pass.
+    ///
+    /// # Safety
+    ///
+    /// All vCPU workers and host callbacks must have stopped and joined.
+    pub(super) unsafe fn capture_live_image_sparse(
+        &mut self,
+        image: &Image,
+    ) -> Result<SparsePageBlob> {
+        let template = image.template.as_slice();
+        let mut builder = SparsePageBuilder::new(template.len())?;
+        let backing = self
+            .image
+            .as_mut()
+            .ok_or_else(|| new_error!("missing MSHV image backing"))?;
+        let mut cursor = 0usize;
+        match &mut backing.writable {
+            Writable::Eager(copies) => {
+                let writable_segs = image.segments.iter().filter(|(_, perms)| perms.writable);
+                for ((range, _), copy) in writable_segs.zip(copies.iter_mut()) {
+                    if cursor < range.start {
+                        builder.push_slice(&template[cursor..range.start])?;
+                    }
+                    copy.with_contents(|src| builder.push_slice(src))??;
+                    cursor = range.end;
+                }
+            }
+        }
+        if cursor < template.len() {
+            builder.push_slice(&template[cursor..])?;
+        }
+        builder.finish()
     }
 }

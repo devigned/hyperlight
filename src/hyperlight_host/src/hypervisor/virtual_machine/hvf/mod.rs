@@ -58,8 +58,6 @@
 //! alternative architecture of keeping the sandbox itself on a single
 //! thread and pass data/make RPCs to/from that thread.
 
-#![allow(dead_code)]
-
 use core::cell::RefCell;
 use core::ffi;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -772,6 +770,367 @@ impl HvfCpu {
             self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_ID_AA64MMFR1_EL1)?,
             self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_ID_AA64MMFR2_EL1)?,
         ])
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn capture_paused_vcpu_state(
+        &mut self,
+        id: u32,
+        continuation: crate::sandbox::snapshot::paused::ContinuationTag,
+        ap_percpu_base: Option<u64>,
+    ) -> crate::Result<(
+        crate::sandbox::snapshot::paused::PausedHvfVcpuState,
+        [u64; 8],
+        u64,
+    )> {
+        use bindings::{hv_reg_t, hv_sys_reg_t};
+
+        use crate::sandbox::snapshot::paused::{
+            PausedHvfPacKeys, PausedHvfSysRegs, PausedHvfVcpuState, SCTLR_EL1_PAC_EN_MASK,
+        };
+
+        let invalid = |reason| crate::HyperlightError::InvalidPausedMachine { reason };
+        let map_hv = |e| crate::new_error!("capture HVF vCPU {id}: {e}");
+
+        let (trap_ex, trap_reg) = self.get_trap_debug().map_err(map_hv)?;
+        if trap_ex || trap_reg {
+            return Err(invalid(
+                "HVF vCPU has active host debug traps at stopped cut",
+            ));
+        }
+        let fiq_pending = self.get_fiq_pending().map_err(map_hv)?;
+        let serror_pending = self.get_serror_pending().map_err(map_hv)?;
+        if fiq_pending || serror_pending {
+            return Err(invalid("HVF vCPU has pending FIQ or SError at stopped cut"));
+        }
+        let vtimer_offset = self.get_vtimer_offset().map_err(map_hv)?;
+        let vtimer_masked = self.get_vtimer_mask().map_err(map_hv)?;
+        let id_regs = self.read_id_feature_regs().map_err(map_hv)?;
+
+        let sctlr_el1 = self
+            .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SCTLR_EL1)
+            .map_err(map_hv)?;
+        let sys_regs = PausedHvfSysRegs {
+            ttbr0_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TTBR0_EL1)
+                .map_err(map_hv)?,
+            ttbr1_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TTBR1_EL1)
+                .map_err(map_hv)?,
+            tcr_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TCR_EL1)
+                .map_err(map_hv)?,
+            mair_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_MAIR_EL1)
+                .map_err(map_hv)?,
+            amair_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_AMAIR_EL1)
+                .map_err(map_hv)?,
+            sctlr_el1,
+            cpacr_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_CPACR_EL1)
+                .map_err(map_hv)?,
+            vbar_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_VBAR_EL1)
+                .map_err(map_hv)?,
+            contextidr_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_CONTEXTIDR_EL1)
+                .map_err(map_hv)?,
+            sp_el0: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SP_EL0)
+                .map_err(map_hv)?,
+            sp_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SP_EL1)
+                .map_err(map_hv)?,
+            tpidr_el0: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDR_EL0)
+                .map_err(map_hv)?,
+            tpidr_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDR_EL1)
+                .map_err(map_hv)?,
+            tpidrro_el0: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDRRO_EL0)
+                .map_err(map_hv)?,
+            elr_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_ELR_EL1)
+                .map_err(map_hv)?,
+            spsr_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SPSR_EL1)
+                .map_err(map_hv)?,
+            esr_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_ESR_EL1)
+                .map_err(map_hv)?,
+            far_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_FAR_EL1)
+                .map_err(map_hv)?,
+            par_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_PAR_EL1)
+                .map_err(map_hv)?,
+            afsr0_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_AFSR0_EL1)
+                .map_err(map_hv)?,
+            afsr1_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_AFSR1_EL1)
+                .map_err(map_hv)?,
+            mdscr_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_MDSCR_EL1)
+                .map_err(map_hv)?,
+            cntkctl_el1: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_CNTKCTL_EL1)
+                .map_err(map_hv)?,
+            cntv_ctl_el0: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_CNTV_CTL_EL0)
+                .map_err(map_hv)?,
+            cntv_cval_el0: self
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_CNTV_CVAL_EL0)
+                .map_err(map_hv)?,
+        };
+
+        let pac_keys = if (sctlr_el1 & SCTLR_EL1_PAC_EN_MASK) != 0 {
+            Some(PausedHvfPacKeys {
+                apia_lo: self
+                    .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_APIAKEYLO_EL1)
+                    .map_err(map_hv)?,
+                apia_hi: self
+                    .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_APIAKEYHI_EL1)
+                    .map_err(map_hv)?,
+                apib_lo: self
+                    .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_APIBKEYLO_EL1)
+                    .map_err(map_hv)?,
+                apib_hi: self
+                    .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_APIBKEYHI_EL1)
+                    .map_err(map_hv)?,
+                apda_lo: self
+                    .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_APDAKEYLO_EL1)
+                    .map_err(map_hv)?,
+                apda_hi: self
+                    .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_APDAKEYHI_EL1)
+                    .map_err(map_hv)?,
+                apdb_lo: self
+                    .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_APDBKEYLO_EL1)
+                    .map_err(map_hv)?,
+                apdb_hi: self
+                    .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_APDBKEYHI_EL1)
+                    .map_err(map_hv)?,
+                apga_lo: self
+                    .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_APGAKEYLO_EL1)
+                    .map_err(map_hv)?,
+                apga_hi: self
+                    .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_APGAKEYHI_EL1)
+                    .map_err(map_hv)?,
+            })
+        } else {
+            None
+        };
+
+        let regs = self.get_vcpu_regs().map_err(map_hv)?;
+        let fpu = self.get_vcpu_fpregs().map_err(map_hv)?;
+        let pc = self.hv_vcpu_get_reg(hv_reg_t::HV_REG_PC).map_err(map_hv)?;
+        let cpsr = self
+            .hv_vcpu_get_reg(hv_reg_t::HV_REG_CPSR)
+            .map_err(map_hv)?;
+        let simd_q = fpu.v.map(|q| [q as u64, (q >> 64) as u64]);
+
+        Ok((
+            PausedHvfVcpuState {
+                id,
+                online: true,
+                continuation,
+                ap_percpu_base,
+                x: regs.x,
+                pc,
+                cpsr,
+                simd_q,
+                fpsr: fpu.fpsr,
+                fpcr: fpu.fpcr,
+                sys_regs,
+                pac_keys,
+                vtimer_masked,
+                fiq_pending,
+                serror_pending,
+            },
+            id_regs,
+            vtimer_offset,
+        ))
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn install_paused_vcpu_state(
+        &mut self,
+        vcpu: &crate::sandbox::snapshot::paused::PausedHvfVcpuState,
+        dst_vtimer_offset: u64,
+        expected_ids: [u64; 8],
+    ) -> crate::Result<()> {
+        use bindings::{hv_reg_t, hv_sys_reg_t};
+
+        let invalid = |reason| crate::HyperlightError::InvalidPausedMachine { reason };
+        let id = vcpu.id;
+        let map_hv = |e| crate::new_error!("install HVF vCPU {id}: {e}");
+
+        let dst_ids = self.read_id_feature_regs().map_err(map_hv)?;
+        if dst_ids != expected_ids {
+            return Err(invalid(
+                "destination HVF CPU ID/feature registers differ from paused machine",
+            ));
+        }
+
+        // SAFETY: Called on this `HvfCpu`'s owning OS thread with a live `hv_vcpu_t`.
+        unsafe { bindings::hv_vcpu_set_trap_debug_exceptions(self.id, false) }
+            .is_success()
+            .map_err(map_hv)?;
+        // SAFETY: Called on this `HvfCpu`'s owning OS thread with a live `hv_vcpu_t`.
+        unsafe { bindings::hv_vcpu_set_trap_debug_reg_accesses(self.id, false) }
+            .is_success()
+            .map_err(map_hv)?;
+
+        // Install `dst_vtimer_offset` strictly before `CNTV_CVAL_EL0` and `CNTV_CTL_EL0`.
+        self.set_vtimer_offset(dst_vtimer_offset).map_err(map_hv)?;
+
+        // Install PAC keys before `SCTLR_EL1`, and banked `SP_EL0` / `SP_EL1`
+        // strictly before GPRs so neither stack pointer is clobbered.
+        if let Some(keys) = &vcpu.pac_keys {
+            for (reg, val) in [
+                (hv_sys_reg_t::HV_SYS_REG_APIAKEYLO_EL1, keys.apia_lo),
+                (hv_sys_reg_t::HV_SYS_REG_APIAKEYHI_EL1, keys.apia_hi),
+                (hv_sys_reg_t::HV_SYS_REG_APIBKEYLO_EL1, keys.apib_lo),
+                (hv_sys_reg_t::HV_SYS_REG_APIBKEYHI_EL1, keys.apib_hi),
+                (hv_sys_reg_t::HV_SYS_REG_APDAKEYLO_EL1, keys.apda_lo),
+                (hv_sys_reg_t::HV_SYS_REG_APDAKEYHI_EL1, keys.apda_hi),
+                (hv_sys_reg_t::HV_SYS_REG_APDBKEYLO_EL1, keys.apdb_lo),
+                (hv_sys_reg_t::HV_SYS_REG_APDBKEYHI_EL1, keys.apdb_hi),
+                (hv_sys_reg_t::HV_SYS_REG_APGAKEYLO_EL1, keys.apga_lo),
+                (hv_sys_reg_t::HV_SYS_REG_APGAKEYHI_EL1, keys.apga_hi),
+            ] {
+                self.hv_vcpu_set_sys_reg(reg, val).map_err(map_hv)?;
+            }
+        }
+
+        let sr = &vcpu.sys_regs;
+        for (reg, val) in [
+            (hv_sys_reg_t::HV_SYS_REG_TTBR0_EL1, sr.ttbr0_el1),
+            (hv_sys_reg_t::HV_SYS_REG_TTBR1_EL1, sr.ttbr1_el1),
+            (hv_sys_reg_t::HV_SYS_REG_TCR_EL1, sr.tcr_el1),
+            (hv_sys_reg_t::HV_SYS_REG_MAIR_EL1, sr.mair_el1),
+            (hv_sys_reg_t::HV_SYS_REG_AMAIR_EL1, sr.amair_el1),
+            (hv_sys_reg_t::HV_SYS_REG_CPACR_EL1, sr.cpacr_el1),
+            (hv_sys_reg_t::HV_SYS_REG_VBAR_EL1, sr.vbar_el1),
+            (hv_sys_reg_t::HV_SYS_REG_CONTEXTIDR_EL1, sr.contextidr_el1),
+            (hv_sys_reg_t::HV_SYS_REG_SP_EL0, sr.sp_el0),
+            (hv_sys_reg_t::HV_SYS_REG_SP_EL1, sr.sp_el1),
+            (hv_sys_reg_t::HV_SYS_REG_TPIDR_EL0, sr.tpidr_el0),
+            (hv_sys_reg_t::HV_SYS_REG_TPIDR_EL1, sr.tpidr_el1),
+            (hv_sys_reg_t::HV_SYS_REG_TPIDRRO_EL0, sr.tpidrro_el0),
+            (hv_sys_reg_t::HV_SYS_REG_ELR_EL1, sr.elr_el1),
+            (hv_sys_reg_t::HV_SYS_REG_SPSR_EL1, sr.spsr_el1),
+            (hv_sys_reg_t::HV_SYS_REG_ESR_EL1, sr.esr_el1),
+            (hv_sys_reg_t::HV_SYS_REG_FAR_EL1, sr.far_el1),
+            (hv_sys_reg_t::HV_SYS_REG_PAR_EL1, sr.par_el1),
+            (hv_sys_reg_t::HV_SYS_REG_AFSR0_EL1, sr.afsr0_el1),
+            (hv_sys_reg_t::HV_SYS_REG_AFSR1_EL1, sr.afsr1_el1),
+            (hv_sys_reg_t::HV_SYS_REG_MDSCR_EL1, sr.mdscr_el1),
+            (hv_sys_reg_t::HV_SYS_REG_CNTKCTL_EL1, sr.cntkctl_el1),
+            (hv_sys_reg_t::HV_SYS_REG_CNTV_CVAL_EL0, sr.cntv_cval_el0),
+            (hv_sys_reg_t::HV_SYS_REG_CNTV_CTL_EL0, sr.cntv_ctl_el0),
+            (hv_sys_reg_t::HV_SYS_REG_SCTLR_EL1, sr.sctlr_el1),
+        ] {
+            self.hv_vcpu_set_sys_reg(reg, val).map_err(map_hv)?;
+        }
+
+        let fpu = CommonFpu {
+            v: vcpu
+                .simd_q
+                .map(|[lo, hi]| u128::from(lo) | (u128::from(hi) << 64)),
+            fpsr: vcpu.fpsr,
+            fpcr: vcpu.fpcr,
+        };
+        self.set_vcpu_fpregs(&fpu).map_err(map_hv)?;
+
+        const X_REGS: [hv_reg_t; 31] = [
+            hv_reg_t::HV_REG_X0,
+            hv_reg_t::HV_REG_X1,
+            hv_reg_t::HV_REG_X2,
+            hv_reg_t::HV_REG_X3,
+            hv_reg_t::HV_REG_X4,
+            hv_reg_t::HV_REG_X5,
+            hv_reg_t::HV_REG_X6,
+            hv_reg_t::HV_REG_X7,
+            hv_reg_t::HV_REG_X8,
+            hv_reg_t::HV_REG_X9,
+            hv_reg_t::HV_REG_X10,
+            hv_reg_t::HV_REG_X11,
+            hv_reg_t::HV_REG_X12,
+            hv_reg_t::HV_REG_X13,
+            hv_reg_t::HV_REG_X14,
+            hv_reg_t::HV_REG_X15,
+            hv_reg_t::HV_REG_X16,
+            hv_reg_t::HV_REG_X17,
+            hv_reg_t::HV_REG_X18,
+            hv_reg_t::HV_REG_X19,
+            hv_reg_t::HV_REG_X20,
+            hv_reg_t::HV_REG_X21,
+            hv_reg_t::HV_REG_X22,
+            hv_reg_t::HV_REG_X23,
+            hv_reg_t::HV_REG_X24,
+            hv_reg_t::HV_REG_X25,
+            hv_reg_t::HV_REG_X26,
+            hv_reg_t::HV_REG_X27,
+            hv_reg_t::HV_REG_X28,
+            hv_reg_t::HV_REG_X29,
+            hv_reg_t::HV_REG_X30,
+        ];
+        for (&reg, &val) in X_REGS.iter().zip(&vcpu.x) {
+            self.hv_vcpu_set_reg(reg, val).map_err(map_hv)?;
+        }
+        self.hv_vcpu_set_reg(hv_reg_t::HV_REG_PC, vcpu.pc)
+            .map_err(map_hv)?;
+        self.hv_vcpu_set_reg(hv_reg_t::HV_REG_CPSR, vcpu.cpsr)
+            .map_err(map_hv)?;
+        self.set_vtimer_mask(vcpu.vtimer_masked).map_err(map_hv)?;
+        self.set_pending_irq(false).map_err(map_hv)?;
+        self.invalidate_tlb_all().map_err(map_hv)?;
+
+        // Semantic readback of banked SPs, PC, CPSR, vtimer_offset, and interrupt hygiene.
+        let got_sp0 = self
+            .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SP_EL0)
+            .map_err(map_hv)?;
+        let got_sp1 = self
+            .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SP_EL1)
+            .map_err(map_hv)?;
+        let got_tpidr1 = self
+            .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDR_EL1)
+            .map_err(map_hv)?;
+        let got_tpidrro0 = self
+            .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_TPIDRRO_EL0)
+            .map_err(map_hv)?;
+        let got_pc = self.hv_vcpu_get_reg(hv_reg_t::HV_REG_PC).map_err(map_hv)?;
+        let got_cpsr = self
+            .hv_vcpu_get_reg(hv_reg_t::HV_REG_CPSR)
+            .map_err(map_hv)?;
+        let got_voff = self.get_vtimer_offset().map_err(map_hv)?;
+        if (
+            got_sp0,
+            got_sp1,
+            got_tpidr1,
+            got_tpidrro0,
+            got_pc,
+            got_cpsr,
+            got_voff,
+        ) != (
+            sr.sp_el0,
+            sr.sp_el1,
+            sr.tpidr_el1,
+            sr.tpidrro_el0,
+            vcpu.pc,
+            vcpu.cpsr,
+            dst_vtimer_offset,
+        ) || self.get_fiq_pending().map_err(map_hv)?
+            || self.get_serror_pending().map_err(map_hv)?
+        {
+            return Err(invalid(
+                "staged HVF vCPU register, banked-SP, or vtimer_offset readback mismatch",
+            ));
+        }
+        Ok(())
     }
 
     fn sync_state_from(

@@ -5,8 +5,6 @@
 //! metadata layout, AP start-block validation, port decoding, LAPIC page
 //! initialization, and CPL0 syscall MSR constants used across KVM, MSHV, and WHP.
 
-#![allow(dead_code)]
-
 use std::ops::Range;
 
 use hyperlight_common::layout::{XAPIC_BASE_GPA, scratch_base_gva};

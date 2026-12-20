@@ -25,7 +25,10 @@ use hyperlight_common::vmem;
 use hyperlight_common::vmem::{
     BasicMapping, CowMapping, Mapping, MappingKind, PAGE_SIZE, SpaceAwareMapping, SpaceId, TableOps,
 };
-pub use paused::{FrozenContinuation, KvmSmpExitStats};
+pub use paused::{
+    FrozenContinuation, KvmSmpExitStats, MT_PAUSED_MACHINE_CONFIG_V1,
+    PAUSED_MACHINE_FORMAT_VERSION, PausedBackendKind, PausedMachine, StoppedMoveGuestProfile,
+};
 use tracing::{Span, instrument};
 
 pub(crate) use self::memory::{SnapshotBlob, SnapshotMemory, SnapshotMemoryBacking};

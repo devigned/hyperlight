@@ -243,6 +243,8 @@ pub struct SandboxBuilder {
     mapped_file_cow: Vec<(std::path::PathBuf, u64)>,
     mapped_memory_regions: Vec<MemoryRegion>,
     guest_log_level: Option<LevelFilter>,
+    stopped_move_profile: Option<super::snapshot::StoppedMoveGuestProfile>,
+    external_resources_clean: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl SandboxBuilder {
@@ -277,7 +279,29 @@ impl SandboxBuilder {
             mapped_file_cow: Vec::new(),
             mapped_memory_regions: Vec::new(),
             guest_log_level: None,
+            stopped_move_profile: None,
+            external_resources_clean: None,
         }
+    }
+
+    /// Approve a verified guest ELF SHA-256 profile for 1-to-1 stopped-machine
+    /// live moves (including `CPL0` syscall guests).
+    pub fn stopped_move_profile(
+        mut self,
+        profile: super::snapshot::StoppedMoveGuestProfile,
+    ) -> Self {
+        self.stopped_move_profile = Some(profile);
+        self
+    }
+
+    /// Register a predicate reporting whether external `hostfs`/`hostnet` handles
+    /// and host timers are empty (`true` = zero open handles/timers).
+    pub fn external_resources_quiesced_guard(
+        mut self,
+        guard: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        self.external_resources_clean = Some(guard);
+        self
     }
 
     /// Build a sandbox running the guest binary at `path`, an ELF file.
@@ -340,13 +364,15 @@ impl SandboxBuilder {
             GuestBinary::Buffer(bytes) => bytes,
             GuestBinary::FilePath(path) => std::fs::read(path)?,
         };
-        let smp = SmpSandbox::new(
+        let mut smp = SmpSandbox::new(
             bytes,
             self.cfg,
             self.host_funcs.into_inner(),
             initrd,
             cpl0_syscalls,
         )?;
+        smp.set_approved_stopped_move_profile(self.stopped_move_profile);
+        smp.set_external_resources_clean_guard(self.external_resources_clean);
         Ok(smp)
     }
 
@@ -502,7 +528,9 @@ impl SandboxBuilder {
             GuestBinary::Buffer(bytes) => bytes,
             GuestBinary::FilePath(path) => std::fs::read(path)?,
         };
-        let smp = SmpSandbox::new(bytes, self.cfg, self.host_funcs.into_inner(), initrd)?;
+        let mut smp = SmpSandbox::new(bytes, self.cfg, self.host_funcs.into_inner(), initrd)?;
+        smp.set_approved_stopped_move_profile(self.stopped_move_profile);
+        smp.set_external_resources_clean_guard(self.external_resources_clean);
         Ok(smp)
     }
 
@@ -623,13 +651,15 @@ impl SandboxBuilder {
             GuestBinary::Buffer(bytes) => bytes,
             GuestBinary::FilePath(path) => std::fs::read(path)?,
         };
-        let smp = SmpSandbox::new(
+        let mut smp = SmpSandbox::new(
             bytes,
             self.cfg,
             self.host_funcs.into_inner(),
             initrd,
             cpl0_syscalls,
         )?;
+        smp.set_approved_stopped_move_profile(self.stopped_move_profile);
+        smp.set_external_resources_clean_guard(self.external_resources_clean);
         Ok(smp)
     }
 
@@ -859,6 +889,256 @@ impl SandboxBuilder {
 
     /// Consume a linear 1-to-1 [`PausedMachine`](super::snapshot::PausedMachine)
     /// into a fresh x86-64 KVM SMP sandbox with an optional pre-sealed
+    /// [`SealedKvmSmpInitrd`](crate::SealedKvmSmpInitrd) without bumping `snapshot_generation`.
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    pub fn restore_paused_kvm_smp_with_sealed_initrd(
+        self,
+        paused: super::snapshot::PausedMachine,
+        timeout: std::time::Duration,
+        initrd: Option<(
+            u64,
+            crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd,
+        )>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+
+        if timeout.is_zero() {
+            return Err(crate::new_error!("SMP operation timeout must be positive"));
+        }
+        match get_available_hypervisor() {
+            Some(HypervisorType::Kvm) => {}
+            #[allow(unreachable_patterns)]
+            Some(_) => {
+                return Err(crate::HyperlightError::NotSupported {
+                    reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+                });
+            }
+            None => {
+                return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                    requested: self.cfg.get_num_vcpus(),
+                });
+            }
+        }
+        if paused.backend_kind() != Some(super::snapshot::PausedBackendKind::KvmX86_64) {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "paused machine backend does not match destination KVM hypervisor",
+            });
+        }
+        let config = self.cfg;
+        let mut cpu = self.prepare_smp_reference(initrd, cpl0_syscalls)?;
+        cpu.resume_from_token(paused)?;
+        Ok(Sandbox::from_smp(cpu, config, timeout))
+    }
+
+    /// Consume a linear 1-to-1 [`PausedMachine`](super::snapshot::PausedMachine)
+    /// into a fresh x86-64 KVM SMP sandbox without bumping `snapshot_generation`.
+    pub fn restore_paused_kvm_smp(
+        self,
+        paused: super::snapshot::PausedMachine,
+        timeout: std::time::Duration,
+        initrd: Option<(u64, Vec<u8>)>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        {
+            use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+
+            if timeout.is_zero() {
+                return Err(crate::new_error!("SMP operation timeout must be positive"));
+            }
+            match get_available_hypervisor() {
+                Some(HypervisorType::Kvm) => {}
+                #[allow(unreachable_patterns)]
+                Some(_) => {
+                    return Err(crate::HyperlightError::NotSupported {
+                        reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+                    });
+                }
+                None => {
+                    return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                        requested: self.cfg.get_num_vcpus(),
+                    });
+                }
+            }
+            if paused.backend_kind() != Some(super::snapshot::PausedBackendKind::KvmX86_64) {
+                return Err(crate::HyperlightError::InvalidPausedMachine {
+                    reason: "paused machine backend does not match destination KVM hypervisor",
+                });
+            }
+            let sealed = Self::seal_optional_initrd(initrd)?;
+            self.restore_paused_kvm_smp_with_sealed_initrd(paused, timeout, sealed, cpl0_syscalls)
+        }
+        #[cfg(not(all(kvm, target_arch = "x86_64")))]
+        {
+            let _ = (paused, timeout, initrd, cpl0_syscalls);
+            Err(crate::HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            })
+        }
+    }
+
+    /// Consume a linear 1-to-1 [`PausedMachine`](super::snapshot::PausedMachine) into a
+    /// fresh matching-backend SMP sandbox (`KVM`, `MSHV`, or `HVF`) with an optional
+    /// pre-sealed [`SealedSmpInitrd`] without bumping `snapshot_generation`.
+    pub fn restore_paused_smp_with_sealed_initrd(
+        self,
+        paused: super::snapshot::PausedMachine,
+        timeout: std::time::Duration,
+        initrd: Option<(u64, SealedSmpInitrd)>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        use super::snapshot::PausedBackendKind;
+        #[cfg(smp_backend)]
+        use crate::hypervisor::virtual_machine::HypervisorType;
+        use crate::hypervisor::virtual_machine::get_available_hypervisor;
+
+        if timeout.is_zero() {
+            return Err(crate::new_error!("SMP operation timeout must be positive"));
+        }
+        let Some(kind) = paused.backend_kind() else {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "PausedMachine payload already taken",
+            });
+        };
+
+        match get_available_hypervisor() {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Some(HypervisorType::Kvm) => {
+                if kind != PausedBackendKind::KvmX86_64 {
+                    return Err(crate::HyperlightError::InvalidPausedMachine {
+                        reason: "paused machine backend does not match destination KVM hypervisor",
+                    });
+                }
+                let kvm_initrd = match initrd {
+                    None => None,
+                    Some((gpa, SealedSmpInitrd::Kvm(s))) => Some((gpa, s)),
+                    #[allow(unreachable_patterns)]
+                    Some(_) => {
+                        return Err(crate::HyperlightError::InvalidPausedMachine {
+                            reason: "sealed initrd backend does not match destination KVM hypervisor",
+                        });
+                    }
+                };
+                self.restore_paused_kvm_smp_with_sealed_initrd(
+                    paused,
+                    timeout,
+                    kvm_initrd,
+                    cpl0_syscalls,
+                )
+            }
+            #[cfg(all(mshv3, target_arch = "x86_64"))]
+            Some(HypervisorType::Mshv) => {
+                if kind != PausedBackendKind::MshvX86_64 {
+                    return Err(crate::HyperlightError::InvalidPausedMachine {
+                        reason: "paused machine backend does not match destination MSHV hypervisor",
+                    });
+                }
+                let mshv_initrd = match initrd {
+                    None => None,
+                    Some((gpa, SealedSmpInitrd::Mshv(s))) => Some((gpa, s)),
+                    #[allow(unreachable_patterns)]
+                    Some(_) => {
+                        return Err(crate::HyperlightError::InvalidPausedMachine {
+                            reason: "sealed initrd backend does not match destination MSHV hypervisor",
+                        });
+                    }
+                };
+                let config = self.cfg;
+                let mut cpu = self.prepare_mshv_smp_reference(mshv_initrd, cpl0_syscalls)?;
+                cpu.resume_from_token(paused)?;
+                Ok(Sandbox::from_smp(cpu, config, timeout))
+            }
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Some(HypervisorType::Hvf) => {
+                if kind != PausedBackendKind::HvfAarch64 {
+                    return Err(crate::HyperlightError::InvalidPausedMachine {
+                        reason: "paused machine backend does not match destination HVF hypervisor",
+                    });
+                }
+                if cpl0_syscalls {
+                    return Err(crate::HyperlightError::InvalidPausedMachine {
+                        reason: "AArch64 HVF SMP does not use x86-64 CPL0 syscalls",
+                    });
+                }
+                let hvf_initrd = match initrd {
+                    None => None,
+                    Some((gpa, SealedSmpInitrd::Hvf(s))) => Some((gpa, s)),
+                    #[allow(unreachable_patterns)]
+                    Some(_) => {
+                        return Err(crate::HyperlightError::InvalidPausedMachine {
+                            reason: "sealed initrd backend does not match destination HVF hypervisor",
+                        });
+                    }
+                };
+                let config = self.cfg;
+                let mut cpu = self.prepare_hvf_smp_reference(hvf_initrd)?;
+                cpu.resume_from_token(paused)?;
+                Ok(Sandbox::from_smp(cpu, config, timeout))
+            }
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            Some(HypervisorType::Whp) => {
+                let _ = (initrd, cpl0_syscalls);
+                Err(crate::HyperlightError::NotSupported {
+                    reason: "stopped-machine live move is not supported on WHP",
+                })
+            }
+            _ => {
+                let _ = (initrd, cpl0_syscalls);
+                #[cfg(target_arch = "x86_64")]
+                if kind == PausedBackendKind::HvfAarch64 {
+                    return Err(crate::HyperlightError::InvalidPausedMachine {
+                        reason: "paused machine architecture does not match x86-64 host",
+                    });
+                }
+                #[cfg(target_arch = "aarch64")]
+                if kind != PausedBackendKind::HvfAarch64 {
+                    return Err(crate::HyperlightError::InvalidPausedMachine {
+                        reason: "paused machine architecture does not match AArch64 host",
+                    });
+                }
+                Err(crate::HyperlightError::MultiVcpuUnsupported {
+                    requested: self.cfg.get_num_vcpus(),
+                })
+            }
+        }
+    }
+
+    /// Consume a linear 1-to-1 [`PausedMachine`](super::snapshot::PausedMachine) into a
+    /// fresh matching-backend SMP sandbox (`KVM`, `MSHV`, or `HVF`) without bumping
+    /// `snapshot_generation`.
+    pub fn restore_paused_smp(
+        self,
+        paused: super::snapshot::PausedMachine,
+        timeout: std::time::Duration,
+        initrd: Option<(u64, Vec<u8>)>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        if timeout.is_zero() {
+            return Err(crate::new_error!("SMP operation timeout must be positive"));
+        }
+        if paused.backend_kind().is_none() {
+            return Err(crate::HyperlightError::InvalidPausedMachine {
+                reason: "PausedMachine payload already taken",
+            });
+        }
+        #[cfg(target_os = "windows")]
+        if matches!(
+            crate::hypervisor::virtual_machine::get_available_hypervisor(),
+            Some(crate::hypervisor::virtual_machine::HypervisorType::Whp)
+        ) {
+            let _ = initrd;
+            return Err(crate::HyperlightError::NotSupported {
+                reason: "stopped-machine live move is not supported on WHP",
+            });
+        }
+        let sealed = match initrd {
+            None => None,
+            Some((gpa, bytes)) => Some((gpa, SealedSmpInitrd::for_available_hypervisor(&bytes)?)),
+        };
+        self.restore_paused_smp_with_sealed_initrd(paused, timeout, sealed, cpl0_syscalls)
+    }
+
     /// Create the sandbox.
     #[allow(deprecated)]
     pub fn build(self) -> Result<Sandbox> {
@@ -869,6 +1149,8 @@ impl SandboxBuilder {
             mapped_file_cow,
             mapped_memory_regions,
             guest_log_level,
+            stopped_move_profile: _,
+            external_resources_clean: _,
         } = self;
 
         let mut sandbox = match source {
@@ -1451,6 +1733,117 @@ mod tests {
     }
 
     #[cfg(not(all(kvm, target_arch = "x86_64")))]
+    #[test]
+    #[allow(deprecated)]
+    fn stopped_machine_move_returns_typed_not_supported_off_kvm_smp() {
+        use crate::mem::layout::SandboxMemoryLayout;
+        use crate::mem::shared_mem::ExclusiveSharedMemory;
+        use crate::mem::virtq::{VirtqSnapshot, bind_smp_queues, export_smp_queues};
+        use crate::sandbox::SandboxConfiguration;
+        use crate::sandbox::snapshot::paused::{
+            CAP_EXCEPTION_PAYLOAD, CAP_IMMEDIATE_EXIT, CAP_SIGNAL_MSI, CAP_SPLIT_IRQCHIP,
+            CAP_SREGS2, CAP_SYNC_REGS, CAP_XSAVE2, MT_PAUSED_MACHINE_CONFIG_V1,
+            MT_PAUSED_MACHINE_IMAGE_V1, MT_PAUSED_MACHINE_SCRATCH_V1,
+            PAUSED_MACHINE_FORMAT_VERSION, PausedBackendState, PausedCapabilityProfile,
+            PausedMachine, PausedMachineConfig, PausedMachineInner, SparsePageBlob,
+            StoppedMoveGuestProfile,
+        };
+
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_num_vcpus(2).unwrap();
+        let layout = SandboxMemoryLayout::new(cfg, PAGE_SIZE).unwrap();
+        let size = layout.get_scratch_size();
+        let host = ExclusiveSharedMemory::new(size).unwrap().build().0;
+        VirtqSnapshot::bootstrap(&layout)
+            .unwrap()
+            .write_rings(&layout, |src, off| Ok(host.copy_from_slice(src, off)?))
+            .unwrap();
+        let (g2h, h2g, _sb, _ctls, _m, _u) =
+            bind_smp_queues(&layout, &host, host.acquire_scratch_lease().unwrap()).unwrap();
+        let virtq = export_smp_queues(&layout, &h2g, g2h.iter()).unwrap();
+        drop((g2h, h2g, _sb, _ctls, _m, _u));
+        let scratch = SparsePageBlob::from_slice(&vec![0u8; size]).unwrap();
+        let image = SparsePageBlob::from_slice(&vec![0u8; PAGE_SIZE]).unwrap();
+        let make_kvm_paused = || {
+            PausedMachine::new(PausedMachineInner {
+                config: PausedMachineConfig {
+                    media_type: MT_PAUSED_MACHINE_CONFIG_V1.into(),
+                    image_media_type: MT_PAUSED_MACHINE_IMAGE_V1.into(),
+                    scratch_media_type: MT_PAUSED_MACHINE_SCRATCH_V1.into(),
+                    format_version: PAUSED_MACHINE_FORMAT_VERSION,
+                    guest_features: 1,
+                    elf_sha256: [0; 32],
+                    image_sha256: image.sha256(),
+                    scratch_sha256: scratch.sha256(),
+                    initrd_gpa_and_sha256: None,
+                    scratch_size: size,
+                    transport: [0; 6],
+                    num_vcpus: 0,
+                    wakes: 0,
+                    next_cid: 1,
+                    dispatch: (0x4000, 0x8000),
+                    virtq: virtq.clone(),
+                    backend: PausedBackendState::KvmX86_64 {
+                        cpl0_syscall_entry: None,
+                        has_get_tsc_hz: true,
+                        profile: PausedCapabilityProfile {
+                            signal_msi_cap: CAP_SIGNAL_MSI,
+                            sync_regs_cap: CAP_SYNC_REGS,
+                            split_irqchip_cap: CAP_SPLIT_IRQCHIP,
+                            split_irqchip_routes: 24,
+                            immediate_exit_cap: CAP_IMMEDIATE_EXIT,
+                            exception_payload_cap: CAP_EXCEPTION_PAYLOAD,
+                            sregs2_cap: CAP_SREGS2,
+                            xsave2_cap: CAP_XSAVE2,
+                            xsave2_len: 4096,
+                            disabled_quirks2: 0,
+                            apicv_disabled: true,
+                        },
+                        vcpus: Vec::new(),
+                    },
+                },
+                host_functions: Default::default(),
+                image: image.clone(),
+                scratch: scratch.clone(),
+                continuations: Vec::new(),
+            })
+            .unwrap()
+        };
+
+        let res = SandboxBuilder::from_bytes([])
+            .num_vcpus(2)
+            .unwrap()
+            .stopped_move_profile(StoppedMoveGuestProfile::from_elf_sha256([0; 32]))
+            .external_resources_quiesced_guard(std::sync::Arc::new(|| true))
+            .restore_paused_kvm_smp(
+                make_kvm_paused(),
+                std::time::Duration::from_secs(1),
+                None,
+                false,
+            );
+        assert!(matches!(
+            res,
+            Err(crate::HyperlightError::NotSupported { .. })
+        ));
+
+        #[cfg(all(hvf, target_arch = "aarch64"))]
+        if crate::is_hypervisor_present() {
+            let mismatch = SandboxBuilder::from_bytes([])
+                .num_vcpus(2)
+                .unwrap()
+                .restore_paused_smp(
+                    make_kvm_paused(),
+                    std::time::Duration::from_secs(1),
+                    None,
+                    false,
+                );
+            assert!(matches!(
+                mismatch,
+                Err(crate::HyperlightError::InvalidPausedMachine { .. })
+            ));
+        }
+    }
+
     #[test]
     fn transport_settings_are_normalized() {
         let builder = SandboxBuilder::from_bytes([])

@@ -451,6 +451,317 @@ fn normalize_page_table_roots(roots: Vec<u64>, active_root: u64) -> Vec<u64> {
 }
 
 impl Sandbox {
+    /// Approve a verified guest ELF SHA-256 profile for 1-to-1 stopped-machine
+    /// live moves (including `CPL0` syscall guests).
+    pub fn approve_stopped_move_profile(
+        &mut self,
+        profile: Option<super::snapshot::StoppedMoveGuestProfile>,
+    ) -> Result<()> {
+        #[cfg(smp_backend)]
+        if let Backend::Smp(smp, _) = &mut self.backend {
+            match &mut **smp {
+                #[cfg(all(kvm, target_arch = "x86_64"))]
+                SmpSandboxBackend::Kvm(cpu) => {
+                    cpu.set_approved_stopped_move_profile(profile);
+                    return Ok(());
+                }
+                #[cfg(all(mshv3, target_arch = "x86_64"))]
+                SmpSandboxBackend::Mshv(cpu) => {
+                    cpu.set_approved_stopped_move_profile(profile);
+                    return Ok(());
+                }
+                #[cfg(all(hvf, target_arch = "aarch64"))]
+                SmpSandboxBackend::Hvf(cpu) => {
+                    cpu.set_approved_stopped_move_profile(profile);
+                    return Ok(());
+                }
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                SmpSandboxBackend::Whp(_) => {}
+            }
+        }
+        let _ = profile;
+        Err(HyperlightError::NotSupported {
+            reason: "stopped-machine live move requires a KVM, MSHV, or HVF SMP sandbox",
+        })
+    }
+
+    /// Register a predicate reporting whether external `hostfs`/`hostnet` handles
+    /// and host timers are empty (`true` = zero open handles/timers).
+    pub fn set_external_resources_quiesced_guard(
+        &mut self,
+        guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<()> {
+        #[cfg(smp_backend)]
+        if let Backend::Smp(smp, _) = &mut self.backend {
+            match &mut **smp {
+                #[cfg(all(kvm, target_arch = "x86_64"))]
+                SmpSandboxBackend::Kvm(cpu) => {
+                    cpu.set_external_resources_clean_guard(guard);
+                    return Ok(());
+                }
+                #[cfg(all(mshv3, target_arch = "x86_64"))]
+                SmpSandboxBackend::Mshv(cpu) => {
+                    cpu.set_external_resources_clean_guard(guard);
+                    return Ok(());
+                }
+                #[cfg(all(hvf, target_arch = "aarch64"))]
+                SmpSandboxBackend::Hvf(cpu) => {
+                    cpu.set_external_resources_clean_guard(guard);
+                    return Ok(());
+                }
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                SmpSandboxBackend::Whp(_) => {}
+            }
+        }
+        let _ = guard;
+        Err(HyperlightError::NotSupported {
+            reason: "stopped-machine live move requires a KVM, MSHV, or HVF SMP sandbox",
+        })
+    }
+
+    #[cfg(smp_backend)]
+    fn with_smp_backend_move<T>(
+        &mut self,
+        require_ready: bool,
+        op: impl FnOnce(&mut SmpSandboxBackend) -> Result<T>,
+    ) -> Result<T> {
+        let Backend::Smp(smp, _) = &mut self.backend else {
+            return Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires an SMP sandbox",
+            });
+        };
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if matches!(&**smp, SmpSandboxBackend::Whp(_)) {
+            return Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move is not supported on WHP",
+            });
+        }
+        if require_ready && !self.status.is_ready() {
+            return Err(HyperlightError::UnrecoverableSandbox);
+        }
+        self.status = SandboxStatus::Unrecoverable;
+        let result = op(smp);
+        if !matches!(result, Err(HyperlightError::ExecutionCanceledByHost())) && smp.ready() {
+            self.status = SandboxStatus::Ready;
+        }
+        result
+    }
+
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    fn with_kvm_smp_move<T>(
+        &mut self,
+        require_ready: bool,
+        op: impl FnOnce(&mut crate::hypervisor::virtual_machine::kvm::SmpSandbox) -> Result<T>,
+    ) -> Result<T> {
+        if let Backend::Smp(smp, _) = &mut self.backend
+            && let SmpSandboxBackend::Kvm(cpu) = &mut **smp
+        {
+            if require_ready && !self.status.is_ready() {
+                return Err(HyperlightError::UnrecoverableSandbox);
+            }
+            self.status = SandboxStatus::Unrecoverable;
+            let result = op(cpu);
+            if !matches!(result, Err(HyperlightError::ExecutionCanceledByHost())) && cpu.ready() {
+                self.status = SandboxStatus::Ready;
+            }
+            return result;
+        }
+        Err(HyperlightError::NotSupported {
+            reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+        })
+    }
+
+    /// Capture a linear, single-use 1-to-1 [`PausedMachine`](super::snapshot::PausedMachine)
+    /// from this stopped SMP sandbox (`KVM`, `MSHV`, or `HVF`) and revoke its source VM
+    /// incarnation without bumping `snapshot_generation`.
+    pub fn pause_smp(&mut self) -> Result<super::snapshot::PausedMachine> {
+        #[cfg(smp_backend)]
+        {
+            self.with_smp_backend_move(true, |smp| match smp {
+                #[cfg(all(kvm, target_arch = "x86_64"))]
+                SmpSandboxBackend::Kvm(cpu) => cpu.pause_to_token(),
+                #[cfg(all(mshv3, target_arch = "x86_64"))]
+                SmpSandboxBackend::Mshv(cpu) => cpu.pause_to_token(),
+                #[cfg(all(hvf, target_arch = "aarch64"))]
+                SmpSandboxBackend::Hvf(cpu) => cpu.pause_to_token(),
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                SmpSandboxBackend::Whp(_) => Err(HyperlightError::NotSupported {
+                    reason: "stopped-machine live move is not supported on WHP",
+                }),
+            })
+        }
+        #[cfg(not(smp_backend))]
+        {
+            Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires a KVM, MSHV, or HVF SMP sandbox",
+            })
+        }
+    }
+
+    /// Consume a linear [`PausedMachine`](super::snapshot::PausedMachine) into this
+    /// matching-backend SMP sandbox (`KVM`, `MSHV`, or `HVF`), preserving its persistent
+    /// [`InterruptHandle`] and `snapshot_generation`.
+    pub fn resume_paused_smp(&mut self, paused: super::snapshot::PausedMachine) -> Result<()> {
+        #[cfg(any(
+            all(kvm, target_arch = "x86_64"),
+            all(mshv3, target_arch = "x86_64"),
+            all(hvf, target_arch = "aarch64")
+        ))]
+        {
+            // Check cross-backend mismatch before mutating `self.status` or consuming `self.machine`.
+            match &self.backend {
+                Backend::Single(_) => {
+                    return Err(HyperlightError::NotSupported {
+                        reason: "stopped-machine live move requires an SMP sandbox",
+                    });
+                }
+                Backend::Smp(smp, _) => match &**smp {
+                    #[cfg(all(kvm, target_arch = "x86_64"))]
+                    SmpSandboxBackend::Kvm(_) => {
+                        if paused.backend_kind()
+                            != Some(super::snapshot::PausedBackendKind::KvmX86_64)
+                        {
+                            return Err(HyperlightError::InvalidPausedMachine {
+                                reason: "paused machine backend does not match destination KVM hypervisor",
+                            });
+                        }
+                    }
+                    #[cfg(all(mshv3, target_arch = "x86_64"))]
+                    SmpSandboxBackend::Mshv(_) => {
+                        if paused.backend_kind()
+                            != Some(super::snapshot::PausedBackendKind::MshvX86_64)
+                        {
+                            return Err(HyperlightError::InvalidPausedMachine {
+                                reason: "paused machine backend does not match destination MSHV hypervisor",
+                            });
+                        }
+                    }
+                    #[cfg(all(hvf, target_arch = "aarch64"))]
+                    SmpSandboxBackend::Hvf(_) => {
+                        if paused.backend_kind()
+                            != Some(super::snapshot::PausedBackendKind::HvfAarch64)
+                        {
+                            return Err(HyperlightError::InvalidPausedMachine {
+                                reason: "paused machine backend does not match destination HVF hypervisor",
+                            });
+                        }
+                    }
+                },
+            }
+            self.with_smp_backend_move(false, move |smp| match smp {
+                #[cfg(all(kvm, target_arch = "x86_64"))]
+                SmpSandboxBackend::Kvm(cpu) => cpu.resume_from_token(paused),
+                #[cfg(all(mshv3, target_arch = "x86_64"))]
+                SmpSandboxBackend::Mshv(cpu) => cpu.resume_from_token(paused),
+                #[cfg(all(hvf, target_arch = "aarch64"))]
+                SmpSandboxBackend::Hvf(cpu) => cpu.resume_from_token(paused),
+            })
+        }
+        #[cfg(not(any(
+            all(kvm, target_arch = "x86_64"),
+            all(mshv3, target_arch = "x86_64"),
+            all(hvf, target_arch = "aarch64")
+        )))]
+        {
+            let _ = paused;
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            if matches!(&self.backend, Backend::Smp(_, _)) {
+                return Err(HyperlightError::NotSupported {
+                    reason: "stopped-machine live move is not supported on WHP",
+                });
+            }
+            Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires a KVM, MSHV, or HVF SMP sandbox",
+            })
+        }
+    }
+
+    /// Atomically move this stopped SMP sandbox (`KVM`, `MSHV`, or `HVF`) to a fresh
+    /// destination partition/memory backing under its persistent [`InterruptHandle`]
+    /// without bumping `snapshot_generation`.
+    pub fn move_smp(&mut self) -> Result<()> {
+        #[cfg(smp_backend)]
+        {
+            self.with_smp_backend_move(true, |smp| match smp {
+                #[cfg(all(kvm, target_arch = "x86_64"))]
+                SmpSandboxBackend::Kvm(cpu) => cpu.live_move(),
+                #[cfg(all(mshv3, target_arch = "x86_64"))]
+                SmpSandboxBackend::Mshv(cpu) => cpu.live_move(),
+                #[cfg(all(hvf, target_arch = "aarch64"))]
+                SmpSandboxBackend::Hvf(cpu) => cpu.live_move(),
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                SmpSandboxBackend::Whp(_) => Err(HyperlightError::NotSupported {
+                    reason: "stopped-machine live move is not supported on WHP",
+                }),
+            })
+        }
+        #[cfg(not(smp_backend))]
+        {
+            Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires a KVM, MSHV, or HVF SMP sandbox",
+            })
+        }
+    }
+
+    /// Capture a linear, single-use 1-to-1 [`PausedMachine`](super::snapshot::PausedMachine)
+    /// and revoke this source KVM VM instance without bumping `snapshot_generation`.
+    pub fn pause_kvm_smp(&mut self) -> Result<super::snapshot::PausedMachine> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        {
+            self.with_kvm_smp_move(true, |cpu| cpu.pause_to_token())
+        }
+        #[cfg(not(all(kvm, target_arch = "x86_64")))]
+        {
+            Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            })
+        }
+    }
+
+    /// Consume a linear [`PausedMachine`](super::snapshot::PausedMachine) into this
+    /// KVM SMP sandbox, preserving its persistent [`InterruptHandle`] and `snapshot_generation`.
+    pub fn resume_paused_kvm_smp(&mut self, paused: super::snapshot::PausedMachine) -> Result<()> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        {
+            if !matches!(
+                &self.backend,
+                Backend::Smp(smp, _) if matches!(&**smp, SmpSandboxBackend::Kvm(_))
+            ) {
+                return Err(HyperlightError::NotSupported {
+                    reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+                });
+            }
+            if paused.backend_kind() != Some(super::snapshot::PausedBackendKind::KvmX86_64) {
+                return Err(HyperlightError::InvalidPausedMachine {
+                    reason: "paused machine backend does not match destination KVM hypervisor",
+                });
+            }
+            self.with_kvm_smp_move(false, move |cpu| cpu.resume_from_token(paused))
+        }
+        #[cfg(not(all(kvm, target_arch = "x86_64")))]
+        {
+            let _ = paused;
+            Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            })
+        }
+    }
+
+    /// Atomically move this stopped x86-64 KVM SMP sandbox to an independent KVM VM
+    /// under its persistent [`InterruptHandle`] without bumping `snapshot_generation`.
+    pub fn move_kvm_smp(&mut self) -> Result<()> {
+        #[cfg(all(kvm, target_arch = "x86_64"))]
+        {
+            self.with_kvm_smp_move(true, |cpu| cpu.live_move())
+        }
+        #[cfg(not(all(kvm, target_arch = "x86_64")))]
+        {
+            Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            })
+        }
+    }
+
     /// Return cumulative host call, VM exit, and IPI counters for an x86-64 KVM SMP sandbox.
     pub fn kvm_smp_exit_stats(&self) -> Result<super::snapshot::KvmSmpExitStats> {
         #[cfg(all(kvm, target_arch = "x86_64"))]
@@ -1162,7 +1473,7 @@ impl Sandbox {
     ///         // Restore from snapshot to clear poison
     ///         sandbox.restore(snapshot.clone())?;
     ///         assert!(sandbox.status().is_ready());
-    ///         
+    ///
     ///         // Sandbox is now usable again
     ///         sandbox.call::<String>("Echo", "hello".to_string())?;
     ///     }
@@ -1469,7 +1780,7 @@ impl Sandbox {
     /// // Check if the call failed and poisoned the sandbox
     /// if let Err(e) = result {
     ///     eprintln!("Guest function failed: {}", e);
-    ///     
+    ///
     ///     if sandbox.status().is_poisoned() {
     ///         eprintln!("Sandbox was poisoned, restoring from snapshot");
     ///         sandbox.restore(snapshot.clone())?;
@@ -2030,7 +2341,7 @@ impl Sandbox {
     ///
     /// The sandbox becomes poisoned when guest execution is interrupted:
     /// - **Panics/Aborts** - Guest code panics or calls `abort()`
-    /// - **Invalid Memory Access** - Read/write/execute violations  
+    /// - **Invalid Memory Access** - Read/write/execute violations
     /// - **Stack Overflow** - Guest exhausts stack space
     /// - **Heap Exhaustion** - Guest runs out of heap memory
     /// - **Forced Termination** - [`InterruptHandle::kill()`] called during execution

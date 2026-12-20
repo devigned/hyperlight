@@ -113,7 +113,6 @@ pub(super) fn set_sregs2(fd: &VcpuFd, sregs2: &kvm_sregs2) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 pub(super) fn get_xsave2(fd: &VcpuFd, xsave2_len: usize) -> Result<Vec<u32>> {
     if xsave2_len == 0 || !xsave2_len.is_multiple_of(4) {
         return Err(new_error!(
@@ -139,7 +138,6 @@ pub(super) fn get_xsave2(fd: &VcpuFd, xsave2_len: usize) -> Result<Vec<u32>> {
     Ok(buf)
 }
 
-#[allow(dead_code)]
 pub(super) fn set_xsave_dynamic(fd: &VcpuFd, xsave2_len: usize, words: &[u32]) -> Result<()> {
     let expected = xsave2_len.max(size_of::<kvm_xsave>()) / 4;
     if xsave2_len == 0 || !xsave2_len.is_multiple_of(4) || words.len() != expected {
@@ -165,7 +163,6 @@ pub(super) fn set_xsave_dynamic(fd: &VcpuFd, xsave2_len: usize, words: &[u32]) -
     Ok(())
 }
 
-#[allow(dead_code)]
 pub(super) fn has_vcpu_tsc_offset(fd: &VcpuFd) -> bool {
     let attr = kvm_device_attr {
         flags: 0,
@@ -177,7 +174,6 @@ pub(super) fn has_vcpu_tsc_offset(fd: &VcpuFd) -> bool {
     unsafe { ioctl_with_ref(fd, KVM_HAS_DEVICE_ATTR_IOCTL(), &attr) == 0 }
 }
 
-#[allow(dead_code)]
 pub(super) fn get_vcpu_tsc_offset(fd: &VcpuFd) -> Result<u64> {
     let mut offset = 0u64;
     let attr = kvm_device_attr {
@@ -197,7 +193,6 @@ pub(super) fn get_vcpu_tsc_offset(fd: &VcpuFd) -> Result<u64> {
     Ok(offset)
 }
 
-#[allow(dead_code)]
 pub(super) fn set_vcpu_tsc_offset(fd: &VcpuFd, offset: u64) -> Result<()> {
     let val = offset;
     let attr = kvm_device_attr {
@@ -217,7 +212,6 @@ pub(super) fn set_vcpu_tsc_offset(fd: &VcpuFd, offset: u64) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 pub(super) fn probe_intel_apicv_disabled() -> bool {
     std::fs::read_to_string("/sys/module/kvm_intel/parameters/enable_apicv")
         .is_ok_and(|s| s.trim() == "N")
