@@ -623,7 +623,7 @@ impl Sandbox {
     /// Capture a snapshot whose scratch has `scratch_size` bytes. The sandbox
     /// continues from it.
     fn capture_snapshot(&mut self, scratch_size: usize) -> Result<Arc<Snapshot>> {
-        self.mem_mgr.abort_buffer.clear();
+        self.mem_mgr.clear_abort_buffers();
 
         let mapped_regions_iter = self.vm.get_mapped_regions();
         let mapped_regions_vec: Vec<MemoryRegion> = mapped_regions_iter.cloned().collect();
@@ -1411,7 +1411,7 @@ impl Sandbox {
         op: impl FnOnce(&mut Self) -> std::result::Result<T, GuestExecutionError>,
     ) -> Result<T> {
         let result = op(self);
-        self.mem_mgr.abort_buffer.clear();
+        self.mem_mgr.clear_abort_buffers();
 
         result.map_err(|failure| {
             if failure.poison {
@@ -2091,7 +2091,7 @@ mod tests {
     }
 
     fn assert_virtq_attached(sbox: &Sandbox) {
-        assert!(sbox.mem_mgr.g2h_consumer.is_some());
+        assert!(sbox.mem_mgr.has_g2h_consumer());
         assert!(sbox.mem_mgr.h2g_consumer.is_some());
     }
 
@@ -3262,11 +3262,13 @@ mod tests {
             .unwrap();
 
         sandbox.call::<i32>("AddToStatic", 5i32).unwrap();
-        sandbox.mem_mgr.abort_buffer.extend_from_slice(&[0xAA; 8]);
+        sandbox.mem_mgr.transports[0]
+            .abort_buffer
+            .extend_from_slice(&[0xAA; 8]);
 
         sandbox.snapshot().unwrap();
 
-        assert!(sandbox.mem_mgr.abort_buffer.is_empty());
+        assert!(sandbox.mem_mgr.transports[0].abort_buffer.is_empty());
         assert_eq!(sandbox.status(), SandboxStatus::Ready);
     }
 
@@ -3276,7 +3278,9 @@ mod tests {
             .build()
             .unwrap();
         sandbox.call::<i32>("AddToStatic", 5i32).unwrap();
-        sandbox.mem_mgr.abort_buffer.extend_from_slice(&[0xAA; 8]);
+        sandbox.mem_mgr.transports[0]
+            .abort_buffer
+            .extend_from_slice(&[0xAA; 8]);
 
         let error = sandbox
             .with_guest_execution(|sandbox| {
@@ -3294,7 +3298,7 @@ mod tests {
 
         assert_matches!(error, HyperlightError::ExecutionCanceledByHost());
         assert_eq!(sandbox.status(), SandboxStatus::Poisoned);
-        assert!(sandbox.mem_mgr.abort_buffer.is_empty());
+        assert!(sandbox.mem_mgr.transports[0].abort_buffer.is_empty());
     }
 
     #[test]
@@ -3310,7 +3314,7 @@ mod tests {
         let _shared_registry = sandbox.host_funcs.clone();
         sandbox.call::<()>("RoundTripHostNoOp", ()).unwrap();
 
-        sandbox.mem_mgr.g2h_consumer = None;
+        sandbox.mem_mgr.transports[0].g2h_consumer = None;
 
         assert_matches!(
             sandbox.call::<()>("RoundTripHostNoOp", ()),
@@ -3366,7 +3370,7 @@ mod tests {
         );
 
         writer.close();
-        sandbox.mem_mgr.abort_buffer.push(0xAA);
+        sandbox.mem_mgr.transports[0].abort_buffer.push(0xAA);
 
         assert!(!sandbox.interrupt_handle().kill());
         assert_matches!(
@@ -3374,7 +3378,7 @@ mod tests {
             Err(HyperlightError::ExecutionCanceledByHost())
         );
         assert!(sandbox.status().is_ready());
-        assert!(sandbox.mem_mgr.abort_buffer.is_empty());
+        assert!(sandbox.mem_mgr.transports[0].abort_buffer.is_empty());
 
         let received = sandbox
             .block_on(async {
@@ -3428,11 +3432,13 @@ mod tests {
         ] {
             let retained_len: i32 = sandbox.call(retain, retained.clone()).unwrap();
             assert_eq!(retained_len, 6 * 1024);
-            sandbox.mem_mgr.abort_buffer.extend_from_slice(&[0xAA; 8]);
+            sandbox.mem_mgr.transports[0]
+                .abort_buffer
+                .extend_from_slice(&[0xAA; 8]);
 
             let snapshot = sandbox.snapshot().unwrap();
             assert!(!sandbox.status().is_poisoned());
-            assert!(sandbox.mem_mgr.abort_buffer.is_empty());
+            assert!(sandbox.mem_mgr.transports[0].abort_buffer.is_empty());
 
             assert_eq!(sandbox.call::<i32>(release, ()).unwrap(), retained_len);
 
@@ -3614,7 +3620,7 @@ mod tests {
             .unwrap();
         }
 
-        let _guard = map_mem.lock.try_read().unwrap();
+        let _guard = map_mem.execution_lock().try_read().unwrap();
         let actual: Vec<u8> = sbox
             .call(
                 "ReadMappedBuffer",
@@ -3648,7 +3654,7 @@ mod tests {
             .unwrap();
         }
 
-        let _guard = map_mem.lock.try_read().unwrap();
+        let _guard = map_mem.execution_lock().try_read().unwrap();
 
         // Execute should pass since memory is executable
         let succeed = sbox
@@ -5361,7 +5367,9 @@ mod tests {
             .unwrap();
 
         // Simulate a partial abort
-        sbox.mem_mgr.abort_buffer.extend_from_slice(&[0xAA; 1020]);
+        sbox.mem_mgr.transports[0]
+            .abort_buffer
+            .extend_from_slice(&[0xAA; 1020]);
 
         let res = sbox.call::<String>("Echo", "hello".to_string());
         assert!(
@@ -5372,7 +5380,7 @@ mod tests {
 
         // The buffer should be empty after the call.
         assert!(
-            sbox.mem_mgr.abort_buffer.is_empty(),
+            sbox.mem_mgr.transports[0].abort_buffer.is_empty(),
             "abort_buffer should be empty after a guest call"
         );
     }

@@ -92,6 +92,38 @@ fn scratch_gva(gpa: u64) -> u64 {
         + (gpa - hyperlight_common::layout::scratch_base_gpa(SCRATCH_SIZE))
 }
 
+#[test]
+fn pending_h2g_reply_keeps_the_mapping_reserved() {
+    let case = TestCase::new();
+    let mut consumer = case.h2g_consumer();
+    let (recv, reply) = consumer.poll(0).unwrap().unwrap();
+    drop(consumer);
+    drop(recv);
+    assert!(case.scratch.acquire_scratch_lease().is_err());
+    drop(reply);
+    assert!(case.scratch.acquire_scratch_lease().is_ok());
+}
+
+#[test]
+fn legacy_transport_rejects_smp_arena_before_restoring() {
+    let legacy = memory_layout();
+    let image = VirtqSnapshot::bootstrap(&legacy).unwrap();
+    for n in 2..=8 {
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_num_vcpus(n).unwrap();
+        cfg.set_scratch_size(4 << 20);
+        let layout = SandboxMemoryLayout::new(cfg, 4096).unwrap();
+        let scratch = ExclusiveSharedMemory::new(layout.get_scratch_size())
+            .unwrap()
+            .build()
+            .0;
+        assert_eq!(layout.get_transport_arena().num_vcpus(), n as usize);
+        assert!(create_consumers(&layout, &scratch).is_err());
+        assert!(image.restore(&layout, &scratch).is_err());
+        assert_eq!(scratch.read::<u64>(layout.mbx_scratch_offset()).unwrap(), 0);
+    }
+}
+
 pub(crate) fn memory_layout() -> SandboxMemoryLayout {
     let mut config = SandboxConfiguration::default();
     config.set_scratch_size(SCRATCH_SIZE);
@@ -102,6 +134,135 @@ pub(crate) fn memory_layout() -> SandboxMemoryLayout {
     config.set_h2g_pool_pages(3);
 
     SandboxMemoryLayout::new(config, 4096).unwrap()
+}
+
+#[test]
+fn smp_bootstrap_discards_stale_rings() {
+    for n in [2, 8] {
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_scratch_size(4 << 20);
+        cfg.set_num_vcpus(n).unwrap();
+        let layout = SandboxMemoryLayout::new(cfg, 4096).unwrap();
+        let mut scratch = ExclusiveSharedMemory::new(layout.get_scratch_size()).unwrap();
+        scratch.as_mut_slice().fill(0xa5);
+        VirtqSnapshot::bootstrap(&layout)
+            .unwrap()
+            .write_rings(&layout, |src, offset| {
+                Ok(scratch.copy_from_slice(src, offset)?)
+            })
+            .unwrap();
+        let arena = layout.get_transport_arena();
+        for id in 0..arena.num_vcpus() {
+            let ring = arena.g2h_ring_addr_for(id).unwrap();
+            let start = (ring - scratch_base_gpa(scratch.mem_size())) as usize;
+            let len = layout.get_g2h_queue_dims().ring_len();
+            assert!(
+                scratch.as_slice()[start..start + len]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        }
+        let host = scratch.build().0;
+        let (g2h, mut h2g, _, _, _, _) =
+            bind_smp_queues(&layout, &host, host.acquire_scratch_lease().unwrap()).unwrap();
+        for mut queue in g2h {
+            assert!(queue.poll(0).unwrap().is_none());
+        }
+        let (rx, tx) = h2g.poll(0).unwrap().unwrap();
+        let Ok(mut tx) = tx.into_writable() else {
+            panic!("expected a prefilled H2G buffer");
+        };
+        tx.write_all(&[0x5a]).unwrap();
+        h2g.complete(rx, tx).unwrap();
+        drop(h2g);
+        let pool = arena.h2g_pool_addr();
+        let offset = (pool - scratch_base_gpa(host.mem_size())) as usize;
+        let mut payload = vec![0; layout.get_h2g_queue_dims().pool_len()];
+        host.copy_to_slice(&mut payload, offset).unwrap();
+        assert_eq!(payload.iter().filter(|&&b| b == 0x5a).count(), 1);
+    }
+}
+
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore)]
+#[test]
+fn smp_queues_copy_from_their_own_pools() {
+    for n in 2..=8 {
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_scratch_size(4 << 20);
+        cfg.set_num_vcpus(n).unwrap();
+        let layout = SandboxMemoryLayout::new(cfg, 4096).unwrap();
+        let size = layout.get_scratch_size();
+        let scratch = ExclusiveSharedMemory::new(size).unwrap().build().0;
+        let arena = layout.get_transport_arena();
+        let gva = |addr| scratch_base_gva(size) + (addr - scratch_base_gpa(size));
+        let mem = HostMemOps::new(&scratch);
+        let mut producers = Vec::new();
+        for id in 0..n as usize {
+            let ring = gva(arena.g2h_ring_addr_for(id).unwrap());
+            let pool = gva(arena.g2h_pool_addr_for(id).unwrap());
+            // SAFETY: The arena reserves the full ring in the test mapping.
+            let ring = unsafe { VirtqLayout::from_base(ring, layout.get_g2h_queue_dims().size()) }
+                .unwrap();
+            let mut producer = RingProducer::new(ring, mem.clone());
+            let expected = [id as u8; 8];
+            mem.write(pool, &expected).unwrap();
+            producer.submit_one(pool, 8, false).unwrap();
+            producer
+                .submit_one(gva(arena.h2g_pool_addr()), 8, false)
+                .unwrap();
+            producers.push(producer);
+        }
+        let (g2h, h2g, start_blocks, ipi_ctls, mbx, user_scratch) =
+            bind_smp_queues(&layout, &scratch, scratch.acquire_scratch_lease().unwrap()).unwrap();
+        assert_eq!(g2h.len(), n as usize);
+        assert_eq!(ipi_ctls.len(), n as usize);
+        start_blocks
+            .with_partition_run(|| {
+                let sb_off = (arena.start_block_addr(0).unwrap() - scratch_base_gpa(size)) as usize;
+                start_blocks.write(sb_off, 0xabcd_u64).unwrap();
+                assert_eq!(start_blocks.read::<u64>(sb_off).unwrap(), 0xabcd_u64);
+                user_scratch.write(0, 0x1234_5678u64).unwrap();
+                assert_eq!(user_scratch.read::<u64>(0).unwrap(), 0x1234_5678u64);
+                assert!(
+                    user_scratch
+                        .read::<u8>(layout.arena_scratch_offset())
+                        .is_err()
+                );
+                for (id, ctl) in ipi_ctls.iter().enumerate() {
+                    let ctl_off =
+                        (arena.ipi_control_addr(id).unwrap() - scratch_base_gpa(size)) as usize;
+                    ctl.write(ctl_off, (id as u64) + 1).unwrap();
+                    assert_eq!(ctl.read::<u64>(ctl_off).unwrap(), (id as u64) + 1);
+                    if id + 1 < n as usize {
+                        let next_off = (arena.ipi_control_addr(id + 1).unwrap()
+                            - scratch_base_gpa(size))
+                            as usize;
+                        assert!(ctl.read::<u64>(next_off).is_err());
+                    }
+                }
+            })
+            .unwrap();
+        drop((start_blocks, ipi_ctls, mbx, user_scratch));
+        let mut copies = Vec::new();
+        for mut queue in g2h {
+            let (mut recv, reply) = queue.poll(8).unwrap().unwrap();
+            let mut copy = [0; 8];
+            recv.read_exact(&mut copy).unwrap();
+            queue.complete(recv, reply).unwrap();
+            let (mut recv, _reply) = queue.poll(8).unwrap().unwrap();
+            assert!(recv.read_exact(&mut [0; 8]).is_err());
+            copies.push(copy);
+        }
+        drop(h2g);
+        assert!(scratch.acquire_scratch_lease().is_ok());
+        for (id, producer) in producers.iter_mut().enumerate() {
+            producer.poll_used().unwrap();
+            mem.write(gva(arena.g2h_pool_addr_for(id).unwrap()), &[0xff; 8])
+                .unwrap();
+            assert_eq!(copies[id], [id as u8; 8]);
+        }
+    }
 }
 
 fn host_scratch() -> HostSharedMemory {
@@ -277,4 +438,151 @@ fn malformed_descriptors_fail_when_polled() {
         h2g.poll(0),
         Err(VirtqError::RingError(RingError::BadChain))
     ));
+}
+
+/// A restore that cannot lease scratch leaves the live rings untouched.
+#[test]
+fn leased_restore_fails_before_writing() {
+    let layout = memory_layout();
+    let case = TestCase::new();
+    let (_g2h, _h2g) = create_consumers(&layout, &case.scratch).unwrap();
+    let (g2h_offset, _) = ring_offsets(&layout);
+    let mut before = vec![0; layout.get_g2h_queue_dims().ring_len()];
+    case.scratch.copy_to_slice(&mut before, g2h_offset).unwrap();
+
+    let captured = VirtqSnapshot::bootstrap(&layout).unwrap();
+    assert!(captured.restore(&layout, &case.scratch.clone()).is_err());
+
+    let mut after = vec![0; before.len()];
+    case.scratch.copy_to_slice(&mut after, g2h_offset).unwrap();
+    assert_eq!(before, after);
+}
+
+/// A reservation blocks other leases before any consumer exists and is
+/// released when dropped or when a restore rejects it.
+#[test]
+fn reservation_covers_restore_and_releases() {
+    let layout = memory_layout();
+    let captured = VirtqSnapshot::bootstrap(&layout).unwrap();
+    let case = TestCase::new();
+    let other = host_scratch();
+
+    let token = case.scratch.acquire_scratch_lease().unwrap();
+    assert!(case.scratch.clone().acquire_scratch_lease().is_err());
+
+    // A token for another mapping is rejected before any write.
+    let (g2h_offset, _) = ring_offsets(&layout);
+    let mut before = vec![0; layout.get_g2h_queue_dims().ring_len()];
+    other.copy_to_slice(&mut before, g2h_offset).unwrap();
+    assert!(captured.restore_with(&layout, &other, token).is_err());
+    let mut after = vec![0; before.len()];
+    other.copy_to_slice(&mut after, g2h_offset).unwrap();
+    assert_eq!(before, after);
+    assert!(case.scratch.acquire_scratch_lease().is_ok());
+
+    // A matching token moves into the consumers and holds until they drop.
+    let token = other.acquire_scratch_lease().unwrap();
+    let consumers = captured.restore_with(&layout, &other, token).unwrap();
+    assert!(other.acquire_scratch_lease().is_err());
+    drop(consumers);
+    assert!(other.acquire_scratch_lease().is_ok());
+}
+
+#[test]
+fn smp_queues_stopped_state_round_trip() {
+    use hyperlight_common::virtq::{BufferChainBuilder, ReplyChain, SuppressionKind};
+
+    let mut cfg = SandboxConfiguration::default();
+    cfg.set_num_vcpus(2).unwrap();
+    cfg.set_scratch_size(4 << 20);
+    cfg.set_g2h_queue_size(4);
+    cfg.set_h2g_queue_size(4);
+    let layout = SandboxMemoryLayout::new(cfg, 4096).unwrap();
+    let size = layout.get_scratch_size();
+    let arena = layout.get_transport_arena();
+    let gva = |gpa: u64| scratch_base_gva(size) + (gpa - scratch_base_gpa(size));
+
+    let src = ExclusiveSharedMemory::new(size).unwrap().build().0;
+    VirtqSnapshot::bootstrap(&layout)
+        .unwrap()
+        .write_rings(&layout, |bytes, offset| {
+            Ok(src.copy_from_slice(bytes, offset)?)
+        })
+        .unwrap();
+
+    // Advance G2H[1] and H2G off cursor zero before exporting stopped state.
+    let g2h1_ring_gva = gva(arena.g2h_ring_addr_for(1).unwrap());
+    let g2h1_pool_gva = gva(arena.g2h_pool_addr_for(1).unwrap());
+    // SAFETY: Layout reserves the aligned G2H[1] ring in scratch.
+    let g2h1_layout =
+        unsafe { VirtqLayout::from_base(g2h1_ring_gva, layout.get_g2h_queue_dims().size()) }
+            .unwrap();
+    let src_mem = HostMemOps::new(&src);
+    let mut g2h1_prod = RingProducer::new(g2h1_layout, src_mem.clone());
+    let req_chain = BufferChainBuilder::new()
+        .readable(g2h1_pool_gva, 16)
+        .writable(g2h1_pool_gva + 64, 32)
+        .build()
+        .unwrap();
+    g2h1_prod.submit_available(&req_chain).unwrap();
+
+    let (mut src_g2h, mut src_h2g, src_sb, src_ctls, src_mbx, src_user) =
+        bind_smp_queues(&layout, &src, src.acquire_scratch_lease().unwrap()).unwrap();
+    let (recv, reply) = src_h2g.poll(0).unwrap().unwrap();
+    src_h2g.complete(recv, reply).unwrap();
+    let (recv, reply) = src_g2h[1].poll(64).unwrap().unwrap();
+    let ReplyChain::Writable(mut wc) = reply else {
+        panic!("expected writable G2H reply");
+    };
+    wc.write_all(b"ack1").unwrap();
+    src_g2h[1].complete(recv, wc).unwrap();
+    src_g2h[1]
+        .set_avail_suppression(SuppressionKind::Disable)
+        .unwrap();
+
+    // Detached chain on G2H[0] must block stopped export until completed.
+    drop((src_sb, src_ctls, src_mbx, src_user));
+    let exported = export_smp_queues(&layout, &src_h2g, src_g2h.iter()).unwrap();
+    let json = serde_json::to_vec(&exported).unwrap();
+    let decoded: SmpVirtqState = serde_json::from_slice(&json).unwrap();
+    assert_eq!(decoded, exported);
+    drop((src_g2h, src_h2g));
+
+    // Copy scratch bytes to an independent destination mapping and import stopped queue state.
+    let mut scratch_bytes = vec![0u8; size];
+    src.copy_to_slice(&mut scratch_bytes, 0).unwrap();
+    let mut dst_init = ExclusiveSharedMemory::new(size).unwrap();
+    dst_init.copy_from_slice(&scratch_bytes, 0).unwrap();
+    let dst = dst_init.build().0;
+
+    let (mut dst_g2h, mut dst_h2g, _dst_sb, _dst_ctls, _dst_mbx, _dst_user) =
+        bind_smp_queues(&layout, &dst, dst.acquire_scratch_lease().unwrap()).unwrap();
+    import_smp_queues(&layout, &decoded, &mut dst_h2g, dst_g2h.iter_mut()).unwrap();
+    assert_eq!(dst_h2g.avail_cursor().head(), 1);
+    assert_eq!(dst_g2h[1].avail_cursor().head(), 2);
+
+    // Next H2G poll must continue from descriptor 1 with sequence 1.
+    let (recv, reply) = dst_h2g.poll(0).unwrap().unwrap();
+    assert_eq!(recv.token().seq, 1);
+    dst_h2g.complete(recv, reply).unwrap();
+
+    // Out-of-pool available descriptor in H2G (slot 2, still available) must be rejected on import.
+    let mut at_two = export_smp_queues(&layout, &dst_h2g, dst_g2h.iter()).unwrap();
+    assert_eq!(at_two.h2g.ring.avail_cursor.head, 2);
+    drop((dst_g2h, dst_h2g, _dst_sb, _dst_ctls, _dst_mbx, _dst_user));
+    let h2g_ring_gva = gva(arena.h2g_ring_addr());
+    // SAFETY: Layout reserves the aligned H2G ring in scratch.
+    let h2g_layout =
+        unsafe { VirtqLayout::from_base(h2g_ring_gva, layout.get_h2g_queue_dims().size()) }
+            .unwrap();
+    let dst_mem = HostMemOps::new(&dst);
+    let mut bad = read_desc(&dst_mem, h2g_layout, 2);
+    assert!(bad.is_avail(true));
+    bad.addr = g2h1_pool_gva; // Wrong pool (G2H[1] instead of H2G).
+    write_desc(&dst_mem, h2g_layout, 2, bad);
+    let (mut dst_g2h, mut dst_h2g, _s, _c, _m, _u) =
+        bind_smp_queues(&layout, &dst, dst.acquire_scratch_lease().unwrap()).unwrap();
+    assert!(import_smp_queues(&layout, &at_two, &mut dst_h2g, dst_g2h.iter_mut()).is_err());
+    at_two.h2g.next_token = 99;
+    let _ = at_two;
 }

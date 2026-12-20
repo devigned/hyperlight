@@ -27,6 +27,8 @@ pub enum HandleOutbError {
     InvalidPort(String),
     #[error("Invalid character for debug print: {0}")]
     InvalidDebugPrintChar(u32),
+    #[error("Failed to read guest abort buffer: {0}")]
+    AbortBuffer(String),
     #[cfg(feature = "mem_profile")]
     #[error("Memory profiling error: {0}")]
     MemProfile(String),
@@ -110,7 +112,9 @@ fn outb_abort(
     mem_mgr: &mut SandboxMemoryManager<HostSharedMemory>,
     data: u32,
 ) -> Result<(), HandleOutbError> {
-    let buffer = mem_mgr.get_abort_buffer_mut();
+    let buffer = mem_mgr
+        .get_abort_buffer_mut()
+        .map_err(|e| HandleOutbError::AbortBuffer(e.to_string()))?;
 
     let bytes = data.to_le_bytes(); // [len, b1, b2, b3]
     let len = bytes[0].min(3);

@@ -324,29 +324,17 @@ pub(crate) fn prepare_file_cow(file_path: &Path, guest_base: u64) -> Result<Prep
             ))
         })?;
         let size = size.div_ceil(page_size) * page_size;
-        let base = unsafe {
-            // MSHV's map_user_memory requires host-writable pages (the
-            // kernel module calls get_user_pages with write access).
-            // KVM's KVM_MEM_READONLY slots work with read-only host pages.
-            // PROT_EXEC is never needed — the hypervisor backs guest R+X
-            // pages without requiring host-side execute permission.
-            #[cfg(mshv3)]
-            let prot = libc::PROT_READ | libc::PROT_WRITE;
-            #[cfg(not(mshv3))]
-            let prot = libc::PROT_READ;
+        // MSHV's map_user_memory requires host-writable pages (the
+        // kernel module calls get_user_pages with write access).
+        // KVM's KVM_MEM_READONLY slots work with read-only host pages.
+        // PROT_EXEC is never needed — the hypervisor backs guest R+X
+        // pages without requiring host-side execute permission.
+        #[cfg(mshv3)]
+        let prot = libc::PROT_READ | libc::PROT_WRITE;
+        #[cfg(not(mshv3))]
+        let prot = libc::PROT_READ;
 
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                prot,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            log_then_return!("mmap error: {:?}", std::io::Error::last_os_error());
-        }
+        let base = map_cow_file_for_gpa(file.as_raw_fd(), size, prot, guest_base)?;
 
         Ok(PreparedFileMapping {
             guest_base,
@@ -357,4 +345,79 @@ pub(crate) fn prepare_file_cow(file_path: &Path, guest_base: u64) -> Result<Prep
             }),
         })
     }
+}
+
+#[cfg(unix)]
+fn map_cow_file_for_gpa(
+    fd: std::os::fd::RawFd,
+    size: usize,
+    prot: libc::c_int,
+    guest_base: u64,
+) -> Result<*mut c_void> {
+    #[cfg(any(miri, loom))]
+    let _ = guest_base;
+    #[cfg(all(not(miri), not(loom)))]
+    {
+        use crate::mem::shared_mem::GUEST_MEMORY_ALIGNMENT;
+
+        if size >= GUEST_MEMORY_ALIGNMENT
+            && let Some(reserve_size) = size.checked_add(GUEST_MEMORY_ALIGNMENT)
+        {
+            // SAFETY: Anonymous `PROT_NONE` `mmap` reserves a private virtual range.
+            let raw_base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    reserve_size,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            if raw_base != libc::MAP_FAILED {
+                let target_mod = (guest_base as usize) % GUEST_MEMORY_ALIGNMENT;
+                let head = (target_mod + GUEST_MEMORY_ALIGNMENT
+                    - (raw_base as usize) % GUEST_MEMORY_ALIGNMENT)
+                    % GUEST_MEMORY_ALIGNMENT;
+                // SAFETY: `head < GUEST_MEMORY_ALIGNMENT` and `reserve_size == size + GUEST_MEMORY_ALIGNMENT`,
+                // so `aligned..aligned + size` lies strictly inside `raw_base..raw_base + reserve_size`.
+                let aligned = unsafe { raw_base.byte_add(head) };
+                // SAFETY: `aligned..aligned + size` is owned exclusively by this reservation;
+                // mapping `MAP_FIXED` before trimming `head` and `tail` avoids any concurrent `mmap` race.
+                let mapped = unsafe {
+                    libc::mmap(
+                        aligned,
+                        size,
+                        prot,
+                        libc::MAP_PRIVATE | libc::MAP_FIXED,
+                        fd,
+                        0,
+                    )
+                };
+                if mapped == libc::MAP_FAILED {
+                    let err = std::io::Error::last_os_error();
+                    // SAFETY: `raw_base..raw_base + reserve_size` remains our reservation on failure.
+                    let _ = unsafe { libc::munmap(raw_base, reserve_size) };
+                    log_then_return!("mmap error: {err:?}");
+                }
+                if head != 0 {
+                    // SAFETY: `raw_base..raw_base + head` is the unused prefix of our reservation.
+                    let _ = unsafe { libc::munmap(raw_base, head) };
+                }
+                let tail = reserve_size - head - size;
+                if tail != 0 {
+                    // SAFETY: `aligned + size..raw_base + reserve_size` is the unused suffix of our reservation.
+                    let _ = unsafe { libc::munmap(aligned.byte_add(size), tail) };
+                }
+                return Ok(mapped);
+            }
+        }
+    }
+
+    // SAFETY: `fd` is a valid open file descriptor and `size > 0` is page-aligned.
+    let base = unsafe { libc::mmap(std::ptr::null_mut(), size, prot, libc::MAP_PRIVATE, fd, 0) };
+    if base == libc::MAP_FAILED {
+        log_then_return!("mmap error: {:?}", std::io::Error::last_os_error());
+    }
+    Ok(base)
 }

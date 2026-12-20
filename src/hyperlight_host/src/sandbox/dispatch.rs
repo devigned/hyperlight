@@ -7,16 +7,21 @@ use std::fmt::Display;
 
 use anyhow::{Context, anyhow};
 use hyperlight_common::flatbuffer_wrappers::function_call::FunctionCallType;
-use hyperlight_common::flatbuffer_wrappers::function_types::{FunctionCallResult, Values};
+use hyperlight_common::flatbuffer_wrappers::function_types::{
+    FunctionCallResult, Value, ValueType, Values,
+};
 use hyperlight_common::flatbuffer_wrappers::guest_error::{ErrorCode, GuestError};
-use hyperlight_common::stream::Mux;
+use hyperlight_common::layout::QueueDims;
+use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
 use hyperlight_common::transport::{MsgKind, PendingMessage};
 
 use super::host_funcs::FunctionRegistry;
 use super::outb::emit_guest_log;
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::HostSharedMemory;
-use crate::mem::virtq::{G2hConsumer, G2hReply, RecvMessage, try_write_response};
+use crate::mem::virtq::{
+    G2hConsumer, G2hReply, MAX_RETAINED_G2H_SCRATCH, RecvMessage, try_write_response,
+};
 
 /// Tracks one outstanding guest call across queue polls.
 pub(crate) struct PendingCall {
@@ -28,6 +33,24 @@ impl PendingCall {
     /// Expect one result for the published call.
     pub(crate) fn new(cid: u32) -> Self {
         Self { cid, result: None }
+    }
+}
+
+/// Per-lane reusable G2H decode/encode scratch state for SMP vCPU slots.
+#[cfg_attr(not(smp_backend), allow(dead_code))]
+pub(crate) struct G2hBuffers {
+    pub(crate) mux: Mux,
+    pub(crate) encode: Vec<u8>,
+    pub(crate) rx_scratch: Vec<u8>,
+}
+
+impl Default for G2hBuffers {
+    fn default() -> Self {
+        Self {
+            mux: Mux::new(Side::Host, DEFAULT_WINDOW),
+            encode: Vec::new(),
+            rx_scratch: Vec::new(),
+        }
     }
 }
 
@@ -88,13 +111,17 @@ pub(crate) fn dispatch_guest_requests(
     mut pending: Option<&mut PendingCall>,
 ) -> Result<(), DispatchError> {
     let max_recv_len = mem_mgr.layout.get_g2h_queue_dims().pool_len();
-    let consumer = mem_mgr
-        .g2h_consumer
-        .as_mut()
+    let SandboxMemoryManager {
+        transports,
+        mux,
+        encode_buffer,
+        rx_scratch,
+        ..
+    } = mem_mgr;
+    let consumer = transports
+        .first_mut()
+        .and_then(|t| t.g2h_consumer.as_mut())
         .ok_or(DispatchError::Detached)?;
-
-    let mux = &mut mem_mgr.mux;
-    let encode_buffer = &mut mem_mgr.encode_buffer;
 
     loop {
         let maybe_next = consumer.poll(max_recv_len).context("G2H poll failed")?;
@@ -107,10 +134,19 @@ pub(crate) fn dispatch_guest_requests(
 
         match message.kind() {
             MsgKind::Log | MsgKind::Stream => {
-                recv_one_way(consumer, mux, message, reply)?;
+                recv_one_way(consumer, mux, message, reply, rx_scratch)?;
             }
             MsgKind::Request => {
-                recv_request(consumer, mux, message, reply, encode_buffer, host_funcs)?;
+                recv_request(
+                    consumer,
+                    mux,
+                    message,
+                    reply,
+                    max_recv_len,
+                    encode_buffer,
+                    rx_scratch,
+                    host_funcs,
+                )?;
                 break;
             }
             MsgKind::Response => {
@@ -123,11 +159,12 @@ pub(crate) fn dispatch_guest_requests(
 }
 
 /// Process one G2H `Log` or `Stream` message and complete its chain.
-fn recv_one_way(
+pub(crate) fn recv_one_way(
     consumer: &mut G2hConsumer,
     mux: &mut Mux,
     mut message: RecvMessage,
     reply: G2hReply,
+    rx_scratch: &mut Vec<u8>,
 ) -> Result<(), DispatchError> {
     let kind = message.kind();
 
@@ -144,10 +181,14 @@ fn recv_one_way(
     }
 
     let log = if kind == MsgKind::Log {
-        Some(message.decode_log().context("Invalid G2H log")?)
+        Some(
+            message
+                .decode_log_with(rx_scratch)
+                .context("Invalid G2H log")?,
+        )
     } else {
         message
-            .recv_records(mux)
+            .recv_records_with(mux, rx_scratch)
             .context("Invalid G2H stream message")?;
         None
     };
@@ -165,12 +206,15 @@ fn recv_one_way(
 
 /// Validate the request, call the host and reply on the same chain.
 /// Stream transfers commit only when the guest can see the reply.
+#[allow(clippy::too_many_arguments)]
 fn recv_request(
     consumer: &mut G2hConsumer,
     mux: &mut Mux,
     mut message: RecvMessage,
     reply: G2hReply,
+    pool_limit: usize,
     encode_buffer: &mut Vec<u8>,
+    rx_scratch: &mut Vec<u8>,
     host_funcs: Option<&FunctionRegistry>,
 ) -> Result<(), DispatchError> {
     let host_funcs = host_funcs.context("Unexpected G2H Request message")?;
@@ -186,7 +230,9 @@ fn recv_request(
         );
     };
 
-    let call = message.decode_call(mux).map_err(GuestRequestError::read)?;
+    let call = message
+        .decode_call_with(mux, rx_scratch)
+        .map_err(GuestRequestError::read)?;
 
     if call.function_call_type() != FunctionCallType::Host {
         return Err(GuestRequestError::read("G2H request does not target a host function").into());
@@ -215,7 +261,9 @@ fn recv_request(
             .encode(encode_buffer)
             .map_err(GuestRequestError::write)?;
 
-        try_write_response(&mut resp, &encoded).map_err(GuestRequestError::write)?
+        try_write_response(&mut resp, &encoded, pool_limit, || Ok(()))
+            .map_err(GuestRequestError::write)?
+            .is_some()
     };
 
     if !published {
@@ -233,7 +281,10 @@ fn recv_request(
             .encode(encode_buffer)
             .map_err(GuestRequestError::write)?;
 
-        if !try_write_response(&mut resp, &encoded).map_err(GuestRequestError::write)? {
+        if try_write_response(&mut resp, &encoded, pool_limit, || Ok(()))
+            .map_err(GuestRequestError::write)?
+            .is_none()
+        {
             return Err(GuestRequestError::write(format_args!(
                 "Writable response capacity {resp_capacity} cannot hold a transport error"
             ))
@@ -244,6 +295,168 @@ fn recv_request(
     pending
         .settle(consumer.complete(message.into_chain(), resp))
         .map_err(GuestRequestError::write)?;
+
+    if encode_buffer.capacity() > MAX_RETAINED_G2H_SCRATCH {
+        encode_buffer.clear();
+        encode_buffer.shrink_to(MAX_RETAINED_G2H_SCRATCH);
+    }
+
+    Ok(())
+}
+
+/// Drain logs and serve up to one synchronous G2H host call on an SMP vCPU lane,
+/// acquiring `access` only while reading or writing guest-shared virtqueue memory.
+#[cfg_attr(not(smp_backend), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_smp_g2h<G>(
+    consumer: &mut G2hConsumer,
+    dims: QueueDims,
+    host_funcs: &FunctionRegistry,
+    mux: &mut Mux,
+    encode_buffer: &mut Vec<u8>,
+    rx_scratch: &mut Vec<u8>,
+    mut access: impl FnMut() -> Result<G, GuestRequestError>,
+) -> Result<(), GuestRequestError> {
+    let mut budget = dims.size().get();
+    let (mut message, reply, guard) = loop {
+        if budget == 0 {
+            return Ok(());
+        }
+        budget -= 1;
+
+        let guard = access()?;
+        let maybe_next = consumer
+            .poll(dims.pool_len())
+            .map_err(|error| GuestRequestError::read(format_args!("G2H poll failed: {error}")))?;
+
+        let Some((request, reply)) = maybe_next else {
+            return Ok(());
+        };
+
+        let message = RecvMessage::new(request).map_err(GuestRequestError::read)?;
+
+        match message.kind() {
+            MsgKind::Request => break (message, reply, guard),
+            MsgKind::Stream => {
+                return Err(GuestRequestError::read(
+                    "SMP G2H does not support stream messages",
+                ));
+            }
+            _ => {
+                recv_one_way(consumer, mux, message, reply, rx_scratch)
+                    .map_err(GuestRequestError::read)?;
+                drop(guard);
+            }
+        }
+    };
+
+    let cid = message.cid();
+    if cid == 0 {
+        return Err(GuestRequestError::read(
+            "G2H request has correlation ID zero",
+        ));
+    }
+
+    let mut resp = reply
+        .into_writable()
+        .map_err(|_| GuestRequestError::write("G2H request has no writable response buffers"))?;
+
+    let call = message
+        .decode_call_with(mux, rx_scratch)
+        .map_err(GuestRequestError::read)?;
+
+    if call.function_call_type() != FunctionCallType::Host {
+        return Err(GuestRequestError::read(
+            "G2H request does not target a host function",
+        ));
+    }
+
+    if call
+        .parameters
+        .iter()
+        .any(|v| matches!(v, Value::StreamReader(_)))
+        || call.return_types.contains(&ValueType::StreamReader)
+    {
+        return Err(GuestRequestError::read(
+            "SMP host function calls do not support byte streams",
+        ));
+    }
+
+    let name = call.function_name;
+    let args = call.parameters;
+
+    drop(guard);
+    let result = invoke_host_function(host_funcs, &name, args)
+        .map_err(|err| GuestError::new(ErrorCode::HostFunctionError, err.to_string()));
+
+    let mut result = FunctionCallResult::new(result);
+    if result.readers().next().is_some() {
+        result = FunctionCallResult::new(Err(GuestError::new(
+            ErrorCode::HostFunctionError,
+            "SMP host functions do not support byte streams".into(),
+        )));
+    }
+    let resp_capacity = resp.capacity();
+
+    let mut pending = match PendingMessage::new_result(result, cid, mux) {
+        Ok(pending) => pending,
+        Err(err) => {
+            let inner = GuestError::new(ErrorCode::HostFunctionError, err.to_string());
+            let error = FunctionCallResult::new(Err(inner));
+            PendingMessage::new_result(error, cid, mux).map_err(GuestRequestError::write)?
+        }
+    };
+
+    let guard = {
+        let encoded = pending
+            .encode(encode_buffer)
+            .map_err(GuestRequestError::write)?;
+
+        try_write_response(&mut resp, &encoded, dims.pool_len(), || Ok(access()?)).map_err(
+            |err| match err.downcast::<GuestRequestError>() {
+                Ok(req_err) => req_err,
+                Err(other) => GuestRequestError::write(other),
+            },
+        )?
+    };
+
+    let _guard = if let Some(guard) = guard {
+        guard
+    } else {
+        drop(pending);
+
+        let fallback = FunctionCallResult::new(Err(GuestError::new(
+            ErrorCode::HostFunctionError,
+            "Host response exceeds virtqueue capacity".into(),
+        )));
+
+        pending =
+            PendingMessage::new_result(fallback, cid, mux).map_err(GuestRequestError::write)?;
+
+        let encoded = pending
+            .encode(encode_buffer)
+            .map_err(GuestRequestError::write)?;
+
+        try_write_response(&mut resp, &encoded, dims.pool_len(), || Ok(access()?))
+            .map_err(|err| match err.downcast::<GuestRequestError>() {
+                Ok(req_err) => req_err,
+                Err(other) => GuestRequestError::write(other),
+            })?
+            .ok_or_else(|| {
+                GuestRequestError::write(format_args!(
+                    "Writable response capacity {resp_capacity} cannot hold a transport error"
+                ))
+            })?
+    };
+
+    pending
+        .settle(consumer.complete(message.into_chain(), resp))
+        .map_err(GuestRequestError::write)?;
+
+    if encode_buffer.capacity() > MAX_RETAINED_G2H_SCRATCH {
+        encode_buffer.clear();
+        encode_buffer.shrink_to(MAX_RETAINED_G2H_SCRATCH);
+    }
 
     Ok(())
 }
@@ -306,8 +519,7 @@ mod tests {
     /// Publish each message with the given writable capacity. Zero means ack only.
     fn queued(messages: &[(Vec<u8>, u32)]) -> SandboxMemoryManager<HostSharedMemory> {
         let case = TestCase::new();
-        let mut mgr = manager(&case);
-        mgr.g2h_consumer = Some(case.g2h_consumer());
+        let mgr = manager(&case);
 
         let mut producer = RingProducer::new(case.g2h_layout, case.mem.clone());
         let mut addr = case.g2h_pool_base;
@@ -375,11 +587,11 @@ mod tests {
     fn one_way_error(kind: MsgKind, cid: u32, capacity: u32) -> DispatchError {
         let header = MsgHeader::new(kind, cid, 0, 0);
         let mut mgr = queued(&[(header.as_bytes().to_vec(), capacity)]);
-        let consumer = mgr.g2h_consumer.as_mut().unwrap();
+        let consumer = mgr.transports[0].g2h_consumer.as_mut().unwrap();
         let (recv, reply) = consumer.poll(MsgHeader::SIZE).unwrap().unwrap();
         let message = RecvMessage::new(recv).unwrap();
 
-        recv_one_way(consumer, &mut mgr.mux, message, reply).unwrap_err()
+        recv_one_way(consumer, &mut mgr.mux, message, reply, &mut mgr.rx_scratch).unwrap_err()
     }
 
     #[test]
@@ -429,7 +641,15 @@ mod tests {
         let values = call.result.unwrap().into_inner().unwrap();
         assert_eq!(i32::from_value(values).unwrap(), 7);
         assert_eq!(calls.try_recv().unwrap(), 2);
-        assert_eq!(mgr.g2h_consumer.as_ref().unwrap().used_cursor().head(), 3);
+        assert_eq!(
+            mgr.transports[0]
+                .g2h_consumer
+                .as_ref()
+                .unwrap()
+                .used_cursor()
+                .head(),
+            3
+        );
     }
 
     #[test]
@@ -465,7 +685,15 @@ mod tests {
 
         on_wait(&mut mgr, &funcs).unwrap();
         assert_eq!(calls.try_iter().collect::<Vec<_>>(), [1]);
-        assert_eq!(mgr.g2h_consumer.as_ref().unwrap().used_cursor().head(), 3);
+        assert_eq!(
+            mgr.transports[0]
+                .g2h_consumer
+                .as_ref()
+                .unwrap()
+                .used_cursor()
+                .head(),
+            3
+        );
 
         on_wait(&mut mgr, &funcs).unwrap();
         assert_eq!(calls.try_iter().collect::<Vec<_>>(), [2]);
@@ -494,6 +722,7 @@ mod tests {
     #[test]
     fn detached_consumer_fails_a_wait() {
         let mut mgr = manager(&TestCase::new());
+        mgr.transports[0].g2h_consumer = None;
         let error = on_wait(&mut mgr, &FunctionRegistry::default()).unwrap_err();
 
         assert!(matches!(error, GuestRequestError::ReadHostFunctionCall(_)));
@@ -502,6 +731,7 @@ mod tests {
     #[test]
     fn detached_consumer_at_halt_does_not_poison() {
         let mut mgr = manager(&TestCase::new());
+        mgr.transports[0].g2h_consumer = None;
         let Err(error) = on_call_halt(&mut mgr, 1) else {
             panic!("expected a detached consumer");
         };

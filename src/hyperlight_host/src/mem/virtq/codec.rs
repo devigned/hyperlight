@@ -10,9 +10,9 @@ use hyperlight_common::flatbuffer_wrappers::function_types::FunctionCallResult;
 use hyperlight_common::flatbuffer_wrappers::guest_log_data::GuestLogData;
 use hyperlight_common::stream::Mux;
 use hyperlight_common::transport::{EncodedMessage, MsgHeader, MsgKind};
-use hyperlight_common::virtq::{RecvChain, WritableChain};
+use hyperlight_common::virtq::{MemOps, RecvChain, WritableChain};
 
-use super::mem::HostMemOps;
+use super::mem::SubSliceMemOps;
 
 /// One received G2H message with a validated header.
 ///
@@ -20,12 +20,12 @@ use super::mem::HostMemOps;
 /// Unconsumed trailing bytes are rejected.
 pub(crate) struct RecvMessage {
     header: MsgHeader,
-    chain: RecvChain<HostMemOps>,
+    chain: RecvChain<SubSliceMemOps>,
 }
 
 impl RecvMessage {
     /// Read the header and check its payload length against the chain.
-    pub(crate) fn new(mut chain: RecvChain<HostMemOps>) -> anyhow::Result<Self> {
+    pub(crate) fn new(mut chain: RecvChain<SubSliceMemOps>) -> anyhow::Result<Self> {
         let mut bytes = [0u8; MsgHeader::SIZE];
         chain.read_exact(&mut bytes)?;
 
@@ -49,10 +49,16 @@ impl RecvMessage {
         self.header.cid
     }
 
-    /// Decode a host function call, accepting the readers it moves through `mux`.
-    pub(crate) fn decode_call(&mut self, mux: &mut Mux) -> anyhow::Result<FunctionCall> {
-        let control = self.read_control()?;
-        FunctionCall::decode(&control, &mut self.chain, mux)
+    /// Decode a host function call using caller-supplied `scratch` storage,
+    /// accepting the readers it moves through `mux`.
+    pub(crate) fn decode_call_with(
+        &mut self,
+        mux: &mut Mux,
+        scratch: &mut Vec<u8>,
+    ) -> anyhow::Result<FunctionCall> {
+        let length = self.header.control_len as usize;
+        read_chain_into_scratch(&mut self.chain, scratch, length, "G2H control data")?;
+        FunctionCall::decode(scratch, &mut self.chain, mux)
     }
 
     /// Decode a guest function result, accepting the reader it moves through `mux`.
@@ -62,21 +68,37 @@ impl RecvMessage {
     }
 
     /// Logs carry no external values.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn decode_log(&mut self) -> anyhow::Result<GuestLogData> {
-        let control = self.read_control()?;
-        self.chain.finish()?;
-        GuestLogData::try_from(control.as_slice())
+        let mut scratch = Vec::new();
+        self.decode_log_with(&mut scratch)
     }
 
-    /// Apply a Stream message's records and DATA to `mux`.
-    pub(crate) fn recv_records(&mut self, mux: &mut Mux) -> anyhow::Result<()> {
-        let control = self.read_control()?;
-        mux.recv_records(&control, &mut self.chain)?;
+    /// Decode a guest log message using caller-supplied `scratch` storage.
+    pub(crate) fn decode_log_with(
+        &mut self,
+        scratch: &mut Vec<u8>,
+    ) -> anyhow::Result<GuestLogData> {
+        let length = self.header.control_len as usize;
+        read_chain_into_scratch(&mut self.chain, scratch, length, "G2H control data")?;
+        self.chain.finish()?;
+        GuestLogData::try_from(scratch.as_slice())
+    }
+
+    /// Apply a Stream message's records and DATA to `mux` using `scratch`.
+    pub(crate) fn recv_records_with(
+        &mut self,
+        mux: &mut Mux,
+        scratch: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let length = self.header.control_len as usize;
+        read_chain_into_scratch(&mut self.chain, scratch, length, "G2H control data")?;
+        mux.recv_records(scratch, &mut self.chain)?;
         Ok(())
     }
 
     /// Return the chain for completion.
-    pub(crate) fn into_chain(self) -> RecvChain<HostMemOps> {
+    pub(crate) fn into_chain(self) -> RecvChain<SubSliceMemOps> {
         self.chain
     }
 
@@ -88,22 +110,49 @@ impl RecvMessage {
     }
 }
 
-/// Append a complete response when it fits the remaining writable space.
+/// Append a complete response when it fits `limit` and the remaining writable space.
 ///
-/// `false` leaves the chain unchanged. The caller settles the message after completing the chain.
-pub(crate) fn try_write_response(
-    reply: &mut WritableChain<HostMemOps>,
+/// `None` leaves the chain unchanged. The returned permit covers the write and
+/// subsequent ring completion before the caller settles the message.
+pub(crate) fn try_write_response<M: MemOps, G>(
+    reply: &mut WritableChain<M>,
     message: &EncodedMessage<'_>,
-) -> anyhow::Result<bool> {
-    if message.total_len() > reply.remaining() {
-        return Ok(false);
+    limit: usize,
+    access: impl FnOnce() -> anyhow::Result<G>,
+) -> anyhow::Result<Option<G>> {
+    if message.total_len() > limit.min(reply.remaining()) {
+        return Ok(None);
     }
 
+    let guard = access()?;
     for chunk in message.chunks() {
         reply.write_all(chunk)?;
     }
 
-    Ok(true)
+    Ok(Some(guard))
+}
+
+/// Maximum reusable G2H scratch capacity retained across exits (`64 KiB`).
+pub(crate) const MAX_RETAINED_G2H_SCRATCH: usize = 64 * 1024;
+
+fn read_chain_into_scratch(
+    chain: &mut RecvChain<SubSliceMemOps>,
+    scratch: &mut Vec<u8>,
+    length: usize,
+    what: &str,
+) -> anyhow::Result<()> {
+    scratch.clear();
+    if scratch.capacity() > MAX_RETAINED_G2H_SCRATCH && length <= MAX_RETAINED_G2H_SCRATCH {
+        scratch.shrink_to(MAX_RETAINED_G2H_SCRATCH);
+    }
+    if scratch.capacity() < length {
+        scratch
+            .try_reserve(length - scratch.len())
+            .with_context(|| format!("Failed to allocate {length} bytes for {what}"))?;
+    }
+    scratch.resize(length, 0);
+    chain.read_exact(scratch)?;
+    Ok(())
 }
 
 /// Allocate zeroed host-owned storage without panicking on reserve failure.
@@ -128,7 +177,7 @@ mod tests {
     use crate::mem::virtq::tests::TestCase;
 
     /// Submit `message` as readable descriptors of `lens` bytes and poll it.
-    fn with_message(message: &[u8], lens: &[u32], test: impl FnOnce(RecvChain<HostMemOps>)) {
+    fn with_message(message: &[u8], lens: &[u32], test: impl FnOnce(RecvChain<SubSliceMemOps>)) {
         let case = TestCase::new();
 
         let mut producer = RingProducer::new(case.g2h_layout, case.mem.clone());
@@ -204,6 +253,32 @@ mod tests {
         });
     }
 
+    #[test]
+    fn scratch_reuse_preserves_allocation_and_bounds_retained_capacity() {
+        let mut scratch = Vec::with_capacity(256);
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+
+        let small = message(4, 4, b"ping");
+        with_message(&small, &[small.len() as u32], |request| {
+            let mut msg = RecvMessage::new(request).unwrap();
+            read_chain_into_scratch(&mut msg.chain, &mut scratch, 4, "test").unwrap();
+            assert_eq!(scratch.as_slice(), b"ping");
+            assert_eq!(scratch.as_ptr(), initial_ptr);
+            assert_eq!(scratch.capacity(), initial_cap);
+        });
+
+        // Simulate a transient >64 KiB burst followed by a normal small message:
+        scratch.reserve(MAX_RETAINED_G2H_SCRATCH * 2);
+        assert!(scratch.capacity() > MAX_RETAINED_G2H_SCRATCH);
+        with_message(&small, &[small.len() as u32], |request| {
+            let mut msg = RecvMessage::new(request).unwrap();
+            read_chain_into_scratch(&mut msg.chain, &mut scratch, 4, "test").unwrap();
+            assert_eq!(scratch.as_slice(), b"ping");
+            assert!(scratch.capacity() <= MAX_RETAINED_G2H_SCRATCH);
+        });
+    }
+
     /// The message `try_write_response` writes for call 7 returning 17.
     fn response(mux: &mut Mux) -> Vec<u8> {
         let mut buffer = Vec::new();
@@ -237,7 +312,16 @@ mod tests {
         let addr = queue.h2g_desc(0).addr;
         let before = queue.h2g_buffer(0, addr);
 
-        assert!(!try_write_response(&mut reply, &pending.encode(&mut buffer).unwrap()).unwrap());
+        assert!(
+            try_write_response::<_, ()>(
+                &mut reply,
+                &pending.encode(&mut buffer).unwrap(),
+                usize::MAX,
+                || unreachable!()
+            )
+            .unwrap()
+            .is_none()
+        );
         assert_eq!(reply.written(), prefix.len());
         assert_eq!(queue.h2g_buffer(0, addr), before);
 
@@ -261,7 +345,16 @@ mod tests {
         let prefix = vec![0xa5; reply.capacity() - expected.len()];
         reply.write_all(&prefix).unwrap();
 
-        assert!(try_write_response(&mut reply, &pending.encode(&mut buffer).unwrap()).unwrap());
+        assert!(
+            try_write_response(
+                &mut reply,
+                &pending.encode(&mut buffer).unwrap(),
+                usize::MAX,
+                || Ok(())
+            )
+            .unwrap()
+            .is_some()
+        );
         assert_eq!(reply.remaining(), 0);
 
         let actual = queue.h2g_buffer(0, queue.h2g_desc(0).addr);
@@ -293,7 +386,16 @@ mod tests {
         let result = FunctionCallResult::new(Ok(reader.into_value()));
         let pending = PendingMessage::new_result(result, 7, &mut mux).unwrap();
 
-        assert!(try_write_response(&mut reply, &pending.encode(&mut buffer).unwrap()).unwrap());
+        assert!(
+            try_write_response(
+                &mut reply,
+                &pending.encode(&mut buffer).unwrap(),
+                usize::MAX,
+                || Ok(())
+            )
+            .unwrap()
+            .is_some()
+        );
         drop(pending);
 
         let mut cx = Context::from_waker(Waker::noop());
