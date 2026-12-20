@@ -148,6 +148,8 @@ impl SingleCpu {
 pub(crate) enum SmpSandboxBackend {
     #[cfg(all(kvm, target_arch = "x86_64"))]
     Kvm(crate::hypervisor::virtual_machine::kvm::SmpSandbox),
+    #[cfg(all(hvf, target_arch = "aarch64"))]
+    Hvf(crate::hypervisor::virtual_machine::hvf::smp::SmpSandbox),
 }
 
 #[cfg(all(kvm, target_arch = "x86_64"))]
@@ -157,12 +159,21 @@ impl From<crate::hypervisor::virtual_machine::kvm::SmpSandbox> for SmpSandboxBac
     }
 }
 
+#[cfg(all(hvf, target_arch = "aarch64"))]
+impl From<crate::hypervisor::virtual_machine::hvf::smp::SmpSandbox> for SmpSandboxBackend {
+    fn from(v: crate::hypervisor::virtual_machine::hvf::smp::SmpSandbox) -> Self {
+        Self::Hvf(v)
+    }
+}
+
 #[cfg(smp_backend)]
 impl SmpSandboxBackend {
     fn registry(&self) -> &Arc<FunctionRegistry> {
         match self {
             #[cfg(all(kvm, target_arch = "x86_64"))]
             Self::Kvm(s) => s.registry(),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.registry(),
         }
     }
 
@@ -170,6 +181,8 @@ impl SmpSandboxBackend {
         match self {
             #[cfg(all(kvm, target_arch = "x86_64"))]
             Self::Kvm(s) => s.interrupt_handle(),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.interrupt_handle(),
         }
     }
 
@@ -177,6 +190,8 @@ impl SmpSandboxBackend {
         match self {
             #[cfg(all(kvm, target_arch = "x86_64"))]
             Self::Kvm(s) => s.wake_handle(),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.wake_handle(),
         }
     }
 
@@ -184,6 +199,8 @@ impl SmpSandboxBackend {
         match self {
             #[cfg(all(kvm, target_arch = "x86_64"))]
             Self::Kvm(s) => s.user_scratch_gpa_bounds(),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.user_scratch_gpa_bounds(),
         }
     }
 
@@ -196,6 +213,8 @@ impl SmpSandboxBackend {
         match self {
             #[cfg(all(kvm, target_arch = "x86_64"))]
             Self::Kvm(s) => s.with_stopped_user_scratch(offset, len, f),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.with_stopped_user_scratch(offset, len, f),
         }
     }
 
@@ -203,6 +222,8 @@ impl SmpSandboxBackend {
         match self {
             #[cfg(all(kvm, target_arch = "x86_64"))]
             Self::Kvm(s) => s.exit_stats(),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.exit_stats(),
         }
     }
 
@@ -210,6 +231,8 @@ impl SmpSandboxBackend {
         match self {
             #[cfg(all(kvm, target_arch = "x86_64"))]
             Self::Kvm(s) => s.ready(),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.ready(),
         }
     }
 
@@ -221,6 +244,8 @@ impl SmpSandboxBackend {
         match self {
             #[cfg(all(kvm, target_arch = "x86_64"))]
             Self::Kvm(s) => s.call(call, deadline),
+            #[cfg(all(hvf, target_arch = "aarch64"))]
+            Self::Hvf(s) => s.call(call, deadline),
         }
     }
 }
@@ -386,6 +411,19 @@ impl Sandbox {
         }
         Err(HyperlightError::NotSupported {
             reason: "KVM SMP exit counters require an x86-64 KVM SMP sandbox",
+        })
+    }
+
+    /// Return cumulative host call, VM exit, and IPI counters for a macOS HVF SMP sandbox.
+    pub fn hvf_smp_exit_stats(&self) -> Result<super::snapshot::KvmSmpExitStats> {
+        #[cfg(all(hvf, target_arch = "aarch64"))]
+        if let Backend::Smp(smp, _) = &self.backend
+            && let SmpSandboxBackend::Hvf(cpu) = &**smp
+        {
+            return Ok(cpu.exit_stats());
+        }
+        Err(HyperlightError::NotSupported {
+            reason: "HVF SMP exit counters require an aarch64 macOS HVF SMP sandbox",
         })
     }
 
@@ -1883,8 +1921,10 @@ impl Sandbox {
     #[cfg(crashdump)]
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn generate_crashdump(&mut self) -> Result<()> {
-        let cpu = self.backend.single_mut()?;
-        crate::hypervisor::crashdump::generate_crashdump(&cpu.vm, &mut cpu.mem_mgr, None)
+        {
+            let cpu = self.backend.single_mut()?;
+            crate::hypervisor::crashdump::generate_crashdump(&cpu.vm, &mut cpu.mem_mgr, None)
+        }
     }
 
     /// Generate a crash dump of the current state of the VM, writing to `dir`.
@@ -1896,12 +1936,14 @@ impl Sandbox {
     #[cfg(crashdump)]
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn generate_crashdump_to_dir(&mut self, dir: impl Into<PathBuf>) -> Result<()> {
-        let cpu = self.backend.single_mut()?;
-        crate::hypervisor::crashdump::generate_crashdump(
-            &cpu.vm,
-            &mut cpu.mem_mgr,
-            Some(dir.into()),
-        )
+        {
+            let cpu = self.backend.single_mut()?;
+            crate::hypervisor::crashdump::generate_crashdump(
+                &cpu.vm,
+                &mut cpu.mem_mgr,
+                Some(dir.into()),
+            )
+        }
     }
 
     /// Returns whether the sandbox is poisoned.

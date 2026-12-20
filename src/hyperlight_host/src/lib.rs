@@ -108,6 +108,9 @@ pub(crate) mod testing;
 
 /// The re-export for the `HyperlightError` type
 pub use error::HyperlightError;
+/// Reusable sealed initrd archive for macOS Apple Silicon HVF SMP sandboxes.
+#[cfg(all(hvf, target_arch = "aarch64"))]
+pub use hypervisor::virtual_machine::hvf::SealedHvfSmpInitrd;
 /// The re-export for the `is_hypervisor_present` type
 pub use hypervisor::virtual_machine::is_hypervisor_present;
 /// Reusable sealed initrd archive for Linux x86-64 KVM SMP sandboxes.
