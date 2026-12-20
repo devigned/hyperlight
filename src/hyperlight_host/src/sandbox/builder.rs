@@ -8,8 +8,7 @@ use std::time::Duration;
 use hyperlight_common::func::ValueTuple;
 use tracing_core::LevelFilter;
 
-use crate::func::HostFunction;
-use crate::func::host_functions::IntoConcurrentHostFunction;
+use crate::func::{HostFunction, IntoConcurrentHostFunction};
 use crate::mem::memory_region::MemoryRegion;
 use crate::sandbox::MemoryResetStrategy;
 #[allow(deprecated)]
@@ -23,6 +22,84 @@ use crate::sandbox::host_funcs::FunctionEntry;
 use crate::sandbox::snapshot::Snapshot;
 #[allow(deprecated)]
 use crate::{GuestBinary, HostFunctions, Result, Sandbox, UninitializedSandbox};
+
+/// Backend-tagged reusable sealed initrd archive for multi-vCPU sandboxes.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum SealedSmpInitrd {
+    /// Sealed initrd for Linux x86-64 KVM SMP sandboxes.
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    Kvm(crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd),
+}
+
+#[cfg(all(kvm, target_arch = "x86_64"))]
+impl From<crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd> for SealedSmpInitrd {
+    fn from(v: crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd) -> Self {
+        Self::Kvm(v)
+    }
+}
+
+impl SealedSmpInitrd {
+    /// Seal `bytes` for this host's available SMP hypervisor.
+    pub fn for_available_hypervisor(bytes: &[u8]) -> Result<Self> {
+        #[cfg(smp_backend)]
+        use crate::hypervisor::virtual_machine::HypervisorType;
+        use crate::hypervisor::virtual_machine::get_available_hypervisor;
+
+        match get_available_hypervisor() {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Some(HypervisorType::Kvm) => Ok(Self::Kvm(
+                crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd::new(bytes)?,
+            )),
+            _ => {
+                let _ = bytes;
+                Err(crate::HyperlightError::MultiVcpuUnsupported { requested: 2 })
+            }
+        }
+    }
+
+    /// Stream `path` into a sealed initrd for this host's available SMP hypervisor.
+    pub fn from_file_for_available_hypervisor(path: impl AsRef<Path>) -> Result<Self> {
+        #[cfg(smp_backend)]
+        use crate::hypervisor::virtual_machine::HypervisorType;
+        use crate::hypervisor::virtual_machine::get_available_hypervisor;
+
+        match get_available_hypervisor() {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Some(HypervisorType::Kvm) => Ok(Self::Kvm(
+                crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd::from_file(path)?,
+            )),
+            _ => {
+                let _ = path;
+                Err(crate::HyperlightError::MultiVcpuUnsupported { requested: 2 })
+            }
+        }
+    }
+
+    /// Unpadded archive byte length supplied by the caller.
+    pub fn orig_len(&self) -> usize {
+        match *self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(ref s) => s.orig_len(),
+        }
+    }
+
+    /// Page-aligned Stage-2 mapping byte length.
+    pub fn padded_len(&self) -> usize {
+        match *self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(ref s) => s.padded_len(),
+        }
+    }
+
+    /// SHA-256 digest of the zero-padded archive bytes.
+    pub fn padded_sha256(&self) -> [u8; 32] {
+        match *self {
+            #[cfg(all(kvm, target_arch = "x86_64"))]
+            Self::Kvm(ref s) => s.padded_sha256(),
+        }
+    }
+}
 
 /// What a [`SandboxBuilder`] builds the sandbox from.
 enum Source {
@@ -149,6 +226,170 @@ impl SandboxBuilder {
         Self::with_source(Source::Snapshot(snapshot))
     }
 
+    /// Prepare a fresh SMP partition and its host function registry.
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    #[allow(deprecated)]
+    pub(crate) fn prepare_smp_reference(
+        self,
+        initrd: Option<(
+            u64,
+            crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd,
+        )>,
+        cpl0_syscalls: bool,
+    ) -> Result<crate::hypervisor::virtual_machine::kvm::SmpSandbox> {
+        use crate::hypervisor::virtual_machine::kvm::SmpSandbox;
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+
+        if self.cfg.get_memory_reset_strategy() != MemoryResetStrategy::PlatformDefault
+            || self.cfg.get_interrupt_retry_delay()
+                != SandboxConfiguration::default().get_interrupt_retry_delay()
+        {
+            return Err(crate::new_error!(
+                "SMP execution does not support reset or retry-delay overrides"
+            ));
+        }
+        if !matches!(get_available_hypervisor(), Some(HypervisorType::Kvm)) {
+            return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                requested: self.cfg.get_num_vcpus(),
+            });
+        }
+        if !self.mapped_memory_regions.is_empty()
+            || !self.mapped_file_cow.is_empty()
+            || self.guest_log_level.is_some()
+        {
+            return Err(crate::new_error!(
+                "SMP boot does not support external mappings or guest log overrides"
+            ));
+        }
+        let Source::GuestBinary(bin) = self.source else {
+            return Err(crate::new_error!("SMP boot requires an ELF"));
+        };
+        let bytes = match bin {
+            GuestBinary::Buffer(bytes) => bytes,
+            GuestBinary::FilePath(path) => std::fs::read(path)?,
+        };
+        let smp = SmpSandbox::new(
+            bytes,
+            self.cfg,
+            self.host_funcs.into_inner(),
+            initrd,
+            cpl0_syscalls,
+        )?;
+        Ok(smp)
+    }
+
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    fn seal_optional_initrd(
+        initrd: Option<(u64, Vec<u8>)>,
+    ) -> Result<
+        Option<(
+            u64,
+            crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd,
+        )>,
+    > {
+        initrd
+            .map(|(gpa, bytes)| {
+                Ok((
+                    gpa,
+                    crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd::new(&bytes)?,
+                ))
+            })
+            .transpose()
+    }
+
+    /// Boot an SMP ELF on Linux x86-64 KVM with 2 to 8 vCPUs.
+    ///
+    /// The VM persists across [`Sandbox::call`] operations. `timeout` limits
+    /// guest execution at boot and on each call. Every admitted host callback
+    /// must return before the operation finishes, including after cancellation.
+    /// Dynamic mappings, debugging and crash dumps are unsupported.
+    pub fn build_kvm_smp(self, timeout: std::time::Duration) -> Result<Sandbox> {
+        self.build_smp_boot(timeout, None, false)
+    }
+
+    /// Boot with one immutable archive at GPA `0xFEF00000` or `0x100000000`. The caller
+    /// supplies this address and the original byte length to the guest.
+    /// KVM enforces read-only access. Only the guest page tables enforce NX.
+    pub fn build_kvm_smp_with_initrd(
+        self,
+        timeout: std::time::Duration,
+        gpa: u64,
+        bytes: Vec<u8>,
+    ) -> Result<Sandbox> {
+        self.build_smp_boot(timeout, Some((gpa, bytes)), false)
+    }
+
+    /// Boot an SMP ELF with the x86-64 CPL0 syscall ABI. The original ELF must
+    /// export `_hyperlight_cpl0_syscall_v1` as a sized function in read-only
+    /// executable code. The guest owns GS, thread stacks and the CPL0 return.
+    /// The optional initrd follows [`Self::build_kvm_smp_with_initrd`].
+    pub fn build_kvm_smp_with_cpl0_syscalls(
+        self,
+        timeout: std::time::Duration,
+        initrd: Option<(u64, Vec<u8>)>,
+    ) -> Result<Sandbox> {
+        self.build_smp_boot(timeout, initrd, true)
+    }
+
+    /// Boot an x86-64 KVM SMP ELF with an optional pre-sealed [`SealedKvmSmpInitrd`](crate::SealedKvmSmpInitrd)
+    /// and optional CPL0 syscall entry.
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    pub fn build_kvm_smp_with_sealed_initrd(
+        self,
+        timeout: std::time::Duration,
+        initrd: Option<(
+            u64,
+            crate::hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd,
+        )>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        if timeout.is_zero() {
+            return Err(crate::new_error!("SMP operation timeout must be positive"));
+        }
+        let config = self.cfg;
+        let mut cpu = self.prepare_smp_reference(initrd, cpl0_syscalls)?;
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| crate::new_error!("SMP boot deadline overflows"))?;
+        cpu.boot(deadline)?;
+        Ok(Sandbox::from_smp(cpu, config, timeout))
+    }
+
+    #[cfg(all(kvm, target_arch = "x86_64"))]
+    fn build_smp_boot(
+        self,
+        timeout: std::time::Duration,
+        initrd: Option<(u64, Vec<u8>)>,
+        cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+
+        if timeout.is_zero() {
+            return Err(crate::new_error!("SMP operation timeout must be positive"));
+        }
+        if !matches!(get_available_hypervisor(), Some(HypervisorType::Kvm)) {
+            return Err(crate::HyperlightError::MultiVcpuUnsupported {
+                requested: self.cfg.get_num_vcpus(),
+            });
+        }
+        let sealed = Self::seal_optional_initrd(initrd)?;
+        self.build_kvm_smp_with_sealed_initrd(timeout, sealed, cpl0_syscalls)
+    }
+
+    /// SMP execution requires Linux x86-64 KVM. Other backends never fall back.
+    #[cfg(not(all(kvm, target_arch = "x86_64")))]
+    fn build_smp_boot(
+        self,
+        _timeout: std::time::Duration,
+        _initrd: Option<(u64, Vec<u8>)>,
+        _cpl0_syscalls: bool,
+    ) -> Result<Sandbox> {
+        Err(crate::HyperlightError::MultiVcpuUnsupported {
+            requested: self.cfg.get_num_vcpus(),
+        })
+    }
+
+    /// Prepare a fresh macOS Apple Silicon HVF SMP partition and its host function registry.
     /// Create the sandbox.
     #[allow(deprecated)]
     pub fn build(self) -> Result<Sandbox> {
@@ -292,8 +533,10 @@ impl SandboxBuilder {
         self
     }
 
-    /// Registers a `Fn + Send + Sync` host function that vCPUs can invoke
-    /// concurrently without a per-function mutex.
+    /// Registers a host function that guest calls may run concurrently.
+    ///
+    /// The function is not wrapped in a mutex, so it must synchronize its own
+    /// shared state.
     pub fn concurrent_host_function<Args: ValueTuple, Output: ValueTuple>(
         self,
         name: impl AsRef<str>,
@@ -447,17 +690,6 @@ impl SandboxBuilder {
         self
     }
 
-    /// Set the number of logical vCPUs (`1..=64`).
-    pub fn num_vcpus(mut self, count: u32) -> Result<Self> {
-        self.cfg.set_num_vcpus(count)?;
-        Ok(self)
-    }
-
-    /// The configured number of logical vCPUs.
-    pub fn get_num_vcpus(&self) -> u32 {
-        self.cfg.get_num_vcpus()
-    }
-
     /// Set the guest-to-host pool size in guest pages.
     ///
     /// The configured value is raised to the minimum transport capacity.
@@ -520,6 +752,23 @@ impl SandboxBuilder {
     #[cfg(target_os = "linux")]
     pub fn get_interrupt_vcpu_sigrtmin_offset(&self) -> u8 {
         self.cfg.get_interrupt_vcpu_sigrtmin_offset()
+    }
+
+    /// Set the number of logical vCPUs. The default is 1.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless `1 <= count <= 64`. Counts above 1 also need a
+    /// guest declaring SMP support. Use [`build_kvm_smp`](Self::build_kvm_smp)
+    /// for 2 to 8 vCPUs. [`build`](Self::build) supports one vCPU.
+    pub fn num_vcpus(mut self, count: u32) -> Result<Self> {
+        self.cfg.set_num_vcpus(count)?;
+        Ok(self)
+    }
+
+    /// The configured number of logical vCPUs.
+    pub fn get_num_vcpus(&self) -> u32 {
+        self.cfg.get_num_vcpus()
     }
 
     /// Toggle guest core dump generation.
@@ -669,6 +918,28 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(kvm, target_arch = "x86_64")))]
+    #[test]
+    fn kvm_smp_rejects_other_backends_before_loading_the_guest() {
+        let result = SandboxBuilder::from_bytes([])
+            .num_vcpus(2)
+            .unwrap()
+            .build_kvm_smp(std::time::Duration::from_secs(1));
+        assert!(matches!(
+            result,
+            Err(crate::HyperlightError::MultiVcpuUnsupported { requested: 2 })
+        ));
+        let result = SandboxBuilder::from_bytes([])
+            .num_vcpus(2)
+            .unwrap()
+            .build_kvm_smp_with_initrd(std::time::Duration::from_secs(1), 0xfef0_0000, vec![1]);
+        assert!(matches!(
+            result,
+            Err(crate::HyperlightError::MultiVcpuUnsupported { requested: 2 })
+        ));
+    }
+
+    #[cfg(not(all(mshv3, target_arch = "x86_64")))]
     #[test]
     fn transport_settings_are_normalized() {
         let builder = SandboxBuilder::from_bytes([])
@@ -801,6 +1072,36 @@ mod tests {
             .call::<String>("Echo", "hello".to_string())
             .unwrap();
         assert_eq!(result, "hello");
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn multi_vcpu_request_is_rejected_for_legacy_guest_and_snapshot() {
+        use crate::HyperlightError;
+
+        let path = simple_guest_as_string().unwrap();
+        let err = SandboxBuilder::from_file(&path)
+            .num_vcpus(2)
+            .unwrap()
+            .build()
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            HyperlightError::GuestNotSmpCapable { requested: 2 }
+        ));
+
+        let mut sandbox = SandboxBuilder::from_file(path).build().unwrap();
+        let snapshot = sandbox.snapshot().unwrap();
+        let mut cfg = crate::sandbox::SandboxConfiguration::default();
+        cfg.set_num_vcpus(2).unwrap();
+        let err = crate::Sandbox::from_snapshot(snapshot, Default::default(), Some(cfg))
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            HyperlightError::MultiVcpuUnsupported { requested: 2 }
+        ));
     }
 
     #[test]

@@ -44,11 +44,9 @@ pub(crate) const GUEST_MEMORY_ALIGNMENT: usize = 0x20_0000;
 
 /// Linux `<linux/mman.h>` `MADV_POPULATE_READ` (kernel 5.14+).
 #[cfg(all(kvm, target_arch = "x86_64", not(miri), not(loom)))]
-#[cfg_attr(not(smp_backend), allow(dead_code))]
 const LINUX_MADV_POPULATE_READ: libc::c_int = 22;
 /// Linux `<linux/mman.h>` `MADV_POPULATE_WRITE` (kernel 5.14+).
 #[cfg(all(kvm, target_arch = "x86_64", not(miri), not(loom)))]
-#[cfg_attr(not(smp_backend), allow(dead_code))]
 const LINUX_MADV_POPULATE_WRITE: libc::c_int = 23;
 
 #[cfg(all(target_os = "linux", not(miri), not(loom)))]
@@ -62,7 +60,6 @@ fn hint_hugepages(ptr: *mut u8, len: usize) {
 
 /// Fault read-only host PTEs into `ptr..ptr + len` in one kernel pass on Linux 5.14+.
 #[cfg(all(kvm, target_arch = "x86_64"))]
-#[cfg_attr(not(smp_backend), allow(dead_code))]
 pub(crate) fn populate_read_pages(ptr: *mut u8, len: usize) {
     #[cfg(all(not(miri), not(loom)))]
     if len != 0 {
@@ -76,7 +73,6 @@ pub(crate) fn populate_read_pages(ptr: *mut u8, len: usize) {
 }
 
 #[cfg(all(kvm, target_arch = "x86_64", not(miri), not(loom)))]
-#[cfg_attr(not(smp_backend), allow(dead_code))]
 fn populate_write_pages(ptr: *mut u8, len: usize) {
     if len != 0 {
         // SAFETY: `ptr..ptr + len` is a live private read-write mapping owned
@@ -2522,7 +2518,6 @@ impl<S: SharedMemory> PartialEq<S> for ReadonlySharedMemory {
 }
 
 #[cfg(all(kvm, target_arch = "x86_64"))]
-#[cfg_attr(not(smp_backend), allow(dead_code))]
 impl ReadonlySharedMemory {
     /// Store `contents` in a sealed memfd and map it read-only. The seals
     /// forbid writes, resizing and further sealing, so every private view
@@ -2723,7 +2718,7 @@ unsafe impl Send for PrivateFileView {}
 unsafe impl Sync for PrivateFileView {}
 
 #[cfg(any(all(kvm, target_arch = "x86_64"), all(hvf, target_arch = "aarch64")))]
-#[cfg_attr(not(smp_backend), allow(dead_code))]
+#[allow(dead_code)]
 impl PrivateFileView {
     pub(crate) fn new(file: &std::fs::File, offset: usize, len: usize) -> Result<Self> {
         let page = page_size::get();

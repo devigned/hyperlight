@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+mod smp;
 use hyperlight_common::outb::VmAction;
 #[cfg(gdb)]
 use kvm_bindings::kvm_guest_debug;
@@ -14,6 +15,8 @@ use kvm_ioctls::Cap::UserMemory;
 use kvm_ioctls::{
     Cap, Kvm, MsrFilterDefaultAction, MsrFilterRange, MsrFilterRangeFlags, VcpuExit, VcpuFd, VmFd,
 };
+pub use smp::SealedKvmSmpInitrd;
+pub(crate) use smp::SmpSandbox;
 use tracing::{Span, instrument};
 #[cfg(feature = "trace_guest")]
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -34,7 +37,7 @@ use crate::hypervisor::virtual_machine::{
     CreateVmError, MapMemoryError, RegisterError, RunVcpuError, UnmapMemoryError, Vcpu,
     VirtualMachine, VmExit, VmPartition, validate_guest_msrs,
 };
-use crate::mem::memory_region::MemoryRegion;
+use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
 #[cfg(feature = "trace_guest")]
 use crate::sandbox::trace::TraceContext as SandboxTraceContext;
 
@@ -113,6 +116,9 @@ impl VmPartition for KvmPartition {
     ) -> std::result::Result<(), UnmapMemoryError> {
         let mut kvm_region: kvm_userspace_memory_region = region.into();
         kvm_region.slot = slot;
+        // Setting memory_size to 0 unmaps the slot's region
+        // From https://docs.kernel.org/virt/kvm/api.html
+        // > Deleting a slot is done by passing zero for memory_size.
         kvm_region.memory_size = 0;
         // SAFETY: A zero-sized region only removes the slot.
         unsafe { self.vm_fd.set_user_memory_region(kvm_region) }
@@ -141,6 +147,93 @@ pub(crate) struct KvmVm {
 
 static KVM: LazyLock<std::result::Result<Kvm, CreateVmError>> =
     LazyLock::new(|| Kvm::new().map_err(|e| CreateVmError::HypervisorNotAvailable(e.into())));
+
+/// Linux `<linux/kvm.h>` `KVM_CAP_PRE_FAULT_MEMORY` (kernel 6.8+).
+const KVM_CAP_PRE_FAULT_MEMORY: libc::c_ulong = 236;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KvmPreFaultMemory {
+    gpa: u64,
+    size: u64,
+    flags: u64,
+    padding: [u64; 5],
+}
+const _: () = assert!(size_of::<KvmPreFaultMemory>() == 64);
+
+vmm_sys_util::ioctl_iowr_nr!(
+    KVM_PRE_FAULT_MEMORY_IOCTL,
+    kvm_bindings::KVMIO,
+    0xd5,
+    KvmPreFaultMemory
+);
+
+fn supports_pre_fault_memory() -> bool {
+    static SUPPORTED: LazyLock<bool> = LazyLock::new(|| {
+        KVM.as_ref()
+            .is_ok_and(|kvm| kvm.check_extension_raw(KVM_CAP_PRE_FAULT_MEMORY) > 0)
+    });
+    *SUPPORTED
+}
+
+/// Pre-populate Stage-2 EPT entries for 4 KiB-aligned `[gpa, gpa + size)` on
+/// `vcpu_fd` when the host kernel supports `KVM_CAP_PRE_FAULT_MEMORY`.
+///
+/// Degrades to a no-op on kernels older than 6.8, unaligned inputs, or when
+/// the capability is unavailable. Callers must invoke this only on ranges
+/// whose host backing pages are already present or intentionally faultable so
+/// sparse unallocated regions stay zero-RSS.
+pub(super) fn pre_fault_gpa_range(vcpu_fd: &VcpuFd, gpa: u64, size: usize) {
+    #[cfg(any(miri, loom))]
+    let _ = (vcpu_fd, gpa, size);
+    #[cfg(all(not(miri), not(loom)))]
+    {
+        const KVM_PAGE_SIZE: usize = hyperlight_common::vmem::PAGE_SIZE;
+        if size == 0
+            || !gpa.is_multiple_of(KVM_PAGE_SIZE as u64)
+            || !size.is_multiple_of(KVM_PAGE_SIZE)
+            || !supports_pre_fault_memory()
+        {
+            return;
+        }
+        let mut req = KvmPreFaultMemory {
+            gpa,
+            size: size as u64,
+            flags: 0,
+            padding: [0; 5],
+        };
+        while req.size > 0 {
+            let prev_size = req.size;
+            // SAFETY: `vcpu_fd` is a valid KVM vCPU descriptor with `CPUID2`
+            // `MAXPHYADDR` configured, and `req` matches `struct kvm_pre_fault_memory`.
+            // Linux returns `0` whenever at least one page was faulted, updating
+            // `req.gpa` and `req.size` with any remaining range.
+            let rc = unsafe {
+                vmm_sys_util::ioctl::ioctl_with_mut_ref(
+                    vcpu_fd,
+                    KVM_PRE_FAULT_MEMORY_IOCTL(),
+                    &mut req,
+                )
+            };
+            if rc < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == libc::EINTR || errno == libc::EAGAIN {
+                    continue;
+                }
+                tracing::debug!(
+                    errno,
+                    gpa = req.gpa,
+                    remaining = req.size,
+                    "KVM_PRE_FAULT_MEMORY stopped early"
+                );
+                break;
+            }
+            if req.size >= prev_size {
+                break;
+            }
+        }
+    }
+}
 
 /// KVM allows at most this many MSR filter ranges.
 const KVM_MSR_FILTER_MAX_RANGES: usize = 16;
@@ -236,7 +329,24 @@ impl KvmVm {
             .create_vcpu(0)
             .map_err(|e| CreateVmError::CreateVcpuFd(e.into()))?;
 
-        // Configure the guest CPUID for Hyperlight's supported CPU model.
+        let kvm_cpuid = Self::guest_cpuid(hv)?;
+        vcpu_fd
+            .set_cpuid2(&kvm_cpuid)
+            .map_err(|e| CreateVmError::InitializeVm(e.into()))?;
+
+        Ok(Self {
+            partition: Arc::new(KvmPartition { vm_fd }),
+            vcpu_fd,
+            #[cfg(feature = "hw-interrupts")]
+            timer_irq_eventfd,
+            #[cfg(feature = "hw-interrupts")]
+            timer: None,
+            #[cfg(gdb)]
+            debug_regs: kvm_guest_debug::default(),
+        })
+    }
+
+    fn guest_cpuid(hv: &Kvm) -> std::result::Result<kvm_bindings::CpuId, CreateVmError> {
         let mut kvm_cpuid = hv
             .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
             .map_err(|e| CreateVmError::InitializeVm(e.into()))?;
@@ -268,23 +378,16 @@ impl KvmVm {
                     entry.eax &= !0xff;
                     entry.eax |= hyperlight_common::layout::SCRATCH_TOP_GPA.ilog2() + 1;
                 }
+                // Preserve `KVM_FEATURE_STEAL_TIME` (bit 5) and `KVM_FEATURE_PV_SCHED_YIELD`
+                // (bit 13) from `get_supported_cpuid`, while masking `KVM_FEATURE_PV_UNHALT`
+                // (bit 7) since SMP vCPUs park via `ParkVcpu` rather than `HLT`.
+                0x4000_0001 => {
+                    entry.eax &= !(1 << 7);
+                }
                 _ => {}
             }
         }
-        vcpu_fd
-            .set_cpuid2(&kvm_cpuid)
-            .map_err(|e| CreateVmError::InitializeVm(e.into()))?;
-
-        Ok(Self {
-            partition: Arc::new(KvmPartition { vm_fd }),
-            vcpu_fd,
-            #[cfg(feature = "hw-interrupts")]
-            timer_irq_eventfd,
-            #[cfg(feature = "hw-interrupts")]
-            timer: None,
-            #[cfg(gdb)]
-            debug_regs: kvm_guest_debug::default(),
-        })
+        Ok(kvm_cpuid)
     }
 
     /// Run the vCPU loop with hardware interrupt support.
@@ -451,10 +554,18 @@ impl KvmVm {
 impl VirtualMachine for KvmVm {
     unsafe fn map_memory(
         &mut self,
-        region: (u32, &MemoryRegion),
+        (slot, region): (u32, &MemoryRegion),
     ) -> std::result::Result<(), MapMemoryError> {
-        // SAFETY: Forwarded to `KvmPartition::map_memory` with the same contract.
-        unsafe { self.partition.map_memory(region) }
+        // SAFETY: The caller upholds the `VirtualMachine::map_memory` contract.
+        unsafe { self.partition.map_memory((slot, region)) }?;
+        if !region.flags.contains(MemoryRegionFlags::WRITE)
+            && region.flags.contains(MemoryRegionFlags::READ)
+        {
+            let len = region.guest_region.len();
+            crate::mem::shared_mem::populate_read_pages(region.host_region.start as *mut u8, len);
+            pre_fault_gpa_range(&self.vcpu_fd, region.guest_region.start as u64, len);
+        }
+        Ok(())
     }
 
     fn unmap_memory(

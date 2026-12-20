@@ -3,7 +3,7 @@
 
 //! Single-use admission gate and `AllEffectsSettled` barrier for host vCPU workers.
 
-#![cfg_attr(not(smp_backend), allow(dead_code))]
+#![allow(dead_code)]
 
 use std::time::{Duration, Instant};
 

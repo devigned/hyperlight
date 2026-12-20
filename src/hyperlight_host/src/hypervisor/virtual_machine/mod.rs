@@ -37,8 +37,8 @@ pub(crate) mod mshv;
 #[cfg(target_os = "windows")]
 pub(crate) mod whp;
 
-/// Shared x86-64 helpers for hardware interrupt support (MSHV and WHP)
-#[cfg(feature = "hw-interrupts")]
+/// Shared x86-64 helpers across KVM, MSHV, and WHP
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod x86_64;
 
 #[cfg(all(gdb, target_arch = "aarch64", any(kvm, mshv3)))]

@@ -110,6 +110,9 @@ pub(crate) mod testing;
 pub use error::HyperlightError;
 /// The re-export for the `is_hypervisor_present` type
 pub use hypervisor::virtual_machine::is_hypervisor_present;
+/// Reusable sealed initrd archive for Linux x86-64 KVM SMP sandboxes.
+#[cfg(all(kvm, target_arch = "x86_64"))]
+pub use hypervisor::virtual_machine::kvm::SealedKvmSmpInitrd;
 /// How writable guest memory is cleared during snapshot restore.
 pub use sandbox::MemoryResetStrategy;
 /// Deprecated name for [`Sandbox`].
@@ -131,9 +134,13 @@ pub use sandbox::UninitializedSandbox;
 pub use sandbox::UserScratchHandle;
 /// The re-export for the `SandboxBuilder` type
 pub use sandbox::builder::SandboxBuilder;
+/// Backend-tagged reusable sealed initrd archive for multi-vCPU sandboxes.
+pub use sandbox::builder::SealedSmpInitrd;
 /// A collection of host functions that can be supplied to a sandbox
 /// constructor (e.g. [`Sandbox::from_snapshot`]).
 pub use sandbox::host_funcs::HostFunctions;
+/// Stopped vCPU continuation state and KVM SMP exit counters.
+pub use sandbox::snapshot::{FrozenContinuation, KvmSmpExitStats};
 /// The re-export for the `GuestBinary` type
 pub use sandbox::uninitialized::GuestBinary;
 

@@ -6,6 +6,7 @@ mod file;
 #[allow(deprecated)]
 mod file_tests;
 pub(crate) mod memory;
+pub(crate) mod paused;
 mod tripwires;
 
 use std::cell::{Cell, RefCell};
@@ -24,6 +25,7 @@ use hyperlight_common::vmem;
 use hyperlight_common::vmem::{
     BasicMapping, CowMapping, Mapping, MappingKind, PAGE_SIZE, SpaceAwareMapping, SpaceId, TableOps,
 };
+pub use paused::{FrozenContinuation, KvmSmpExitStats};
 use tracing::{Span, instrument};
 
 pub(crate) use self::memory::{SnapshotBlob, SnapshotMemory, SnapshotMemoryBacking};
