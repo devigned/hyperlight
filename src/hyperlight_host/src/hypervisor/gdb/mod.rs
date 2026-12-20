@@ -3,6 +3,8 @@
 
 pub(crate) mod arch;
 mod event_loop;
+#[cfg(smp_backend)]
+pub(crate) mod smp;
 mod target;
 
 use std::io::{self, ErrorKind};
@@ -99,7 +101,7 @@ impl<'a> DebugMemoryView<'a> {
         self.mem_mgr.layout.get_guest_code_gva() as u64
     }
 
-    #[cfg(all(any(kvm, mshv3), target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     pub(crate) fn translate_gva(&self, gva: u64, root_pt: u64) -> Result<u64, DebugError> {
         self.mem_mgr
             .with_guest_memory(&self.guest_mmap_regions, |memory| {
@@ -199,6 +201,17 @@ impl<'a> DebugMemoryView<'a> {
                 // SAFETY: The range is checked against the live sandbox backing. The vCPU is stopped.
                 unsafe { __clear_cache(range.start as *mut u8, range.end as *mut u8) };
             }
+
+            #[cfg(target_os = "macos")]
+            if !range.is_empty() {
+                unsafe extern "C" {
+                    fn sys_icache_invalidate(start: *mut core::ffi::c_void, len: usize);
+                }
+                // SAFETY: The range is checked against the live sandbox backing while vCPUs are stopped.
+                unsafe {
+                    sys_icache_invalidate(range.start as *mut core::ffi::c_void, range.len());
+                }
+            }
         }
 
         #[cfg(not(target_arch = "aarch64"))]
@@ -209,7 +222,7 @@ impl<'a> DebugMemoryView<'a> {
 }
 
 /// Defines the possible reasons for which a vCPU can be stopped when debugging
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VcpuStopReason {
     Crash,
     DoneStep,
@@ -222,21 +235,44 @@ pub enum VcpuStopReason {
     Unknown,
 }
 
+/// Per-thread resume action requested by GDB (`vCont`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadResumeAction {
+    Continue,
+    Step,
+}
+
 /// Enumerates the possible actions that a debugger can ask from a Hypervisor
 #[derive(Debug)]
 pub(crate) enum DebugMsg {
     AddHwBreakpoint(u64),
     AddSwBreakpoint(u64),
-    Continue,
     DisableDebug,
     GetCodeSectionOffset,
-    ReadAddr(u64, usize),
-    ReadRegisters,
+    ListThreads,
+    ReadAddr {
+        tid: u32,
+        gva: u64,
+        len: usize,
+    },
+    ReadRegisters {
+        tid: u32,
+    },
     RemoveHwBreakpoint(u64),
     RemoveSwBreakpoint(u64),
-    Step,
-    WriteAddr(u64, Vec<u8>),
-    WriteRegisters(Box<(CommonRegisters, CommonFpu)>),
+    Resume {
+        actions: Vec<(u32, ThreadResumeAction)>,
+        scheduler_lock: bool,
+    },
+    WriteAddr {
+        tid: u32,
+        gva: u64,
+        data: Vec<u8>,
+    },
+    WriteRegisters {
+        tid: u32,
+        regs: Box<(CommonRegisters, CommonFpu)>,
+    },
 }
 
 /// Enumerates the possible responses that a hypervisor can provide to a debugger
@@ -244,18 +280,18 @@ pub(crate) enum DebugMsg {
 pub(crate) enum DebugResponse {
     AddHwBreakpoint(bool),
     AddSwBreakpoint(bool),
-    Continue,
     DisableDebug,
     ErrorOccurred,
     GetCodeSectionOffset(u64),
     NotAllowed,
     InterruptHandle(Arc<dyn InterruptHandle>),
+    ListThreads(Vec<u8>),
     ReadAddr(Vec<u8>),
     ReadRegisters(Box<(CommonRegisters, CommonFpu)>),
     RemoveHwBreakpoint(bool),
     RemoveSwBreakpoint(bool),
-    Step,
-    VcpuStopped(VcpuStopReason),
+    Resume,
+    VcpuStopped(u32, VcpuStopReason),
     WriteAddr,
     WriteRegisters,
 }
@@ -390,7 +426,7 @@ pub(crate) fn create_gdb_thread(
 
             // Wait for the architecture-specific initial stop.
             let msg = target.recv()?;
-            if let DebugResponse::VcpuStopped(_) = msg {
+            if let DebugResponse::VcpuStopped(..) = msg {
                 event_loop_thread(debugger, &mut target);
             } else {
                 return Err(GdbTargetError::UnexpectedMessage);
@@ -411,7 +447,7 @@ mod tests {
     fn test_gdb_debug_comm_channel() {
         let (gdb_conn, hyp_conn) = DebugCommChannel::<DebugMsg, DebugResponse>::unbounded();
 
-        let msg = DebugMsg::ReadRegisters;
+        let msg = DebugMsg::ReadRegisters { tid: 1 };
         let res = gdb_conn.send(msg);
         assert!(res.is_ok());
 

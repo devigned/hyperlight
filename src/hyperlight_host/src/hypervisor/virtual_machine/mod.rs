@@ -41,7 +41,7 @@ pub(crate) mod whp;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x86_64;
 
-#[cfg(all(gdb, target_arch = "aarch64", any(kvm, mshv3)))]
+#[cfg(all(gdb, target_arch = "aarch64"))]
 pub(crate) mod aarch64;
 
 static AVAILABLE_HYPERVISOR: OnceLock<Option<HypervisorType>> = OnceLock::new();

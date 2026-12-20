@@ -23,13 +23,12 @@ use tracing_core::LevelFilter;
 #[cfg(gdb)]
 use self::debug::{ProcessDebugRequestError, SoftwareBreakpoints};
 use crate::HyperlightError;
-#[cfg(gdb)]
-use crate::hypervisor::gdb::DebuggableVm;
 #[cfg(all(gdb, target_arch = "x86_64"))]
 use crate::hypervisor::gdb::arch::VcpuStopReasonError;
 #[cfg(gdb)]
 use crate::hypervisor::gdb::{
-    DebugCommChannel, DebugError, DebugMsg, DebugResponse, GdbTargetError, VcpuStopReason,
+    DebugCommChannel, DebugError, DebugMsg, DebugResponse, DebuggableVm, GdbTargetError,
+    VcpuStopReason,
 };
 #[cfg(not(gdb))]
 use crate::hypervisor::virtual_machine::VirtualMachine;
@@ -658,6 +657,8 @@ impl HyperlightVm {
     /// Drops `old` and moves its interrupt and user-scratch handles to this VM,
     /// so handles obtained from `old` control this VM.
     pub(crate) fn adopt_interrupt_handle(&mut self, mut old: HyperlightVm) {
+        // Revoke `old`'s scratch backing before swapping slots so `old` drops the
+        // unused slot while `self.user_scratch_slot` retains caller identity.
         old.user_scratch_slot.revoke(true);
         std::mem::swap(&mut self.user_scratch_slot, &mut old.user_scratch_slot);
         // Redirect kills before `old` tears down its partition.
@@ -783,18 +784,12 @@ impl HyperlightVm {
                     #[cfg(target_arch = "aarch64")]
                     reason,
                 }) => {
-                    // Classify the debug exit. `vcpu_stop_reason` is a
-                    // pure classifier and has no side effects on the VM.
                     #[cfg(target_arch = "x86_64")]
                     let reason = crate::hypervisor::gdb::arch::vcpu_stop_reason(
                         self.vm.as_ref(),
                         dr6,
                         exception,
                     )?;
-                    // Remove the one-shot entry breakpoint installed by
-                    // `HyperlightVm::new` the first time it fires so it
-                    // does not interfere with later user-installed
-                    // breakpoints at the same address.
                     #[cfg(target_arch = "x86_64")]
                     if matches!(reason, VcpuStopReason::HwBp)
                         && let Some(entry_addr) = self.one_shot_entry_bp

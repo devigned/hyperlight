@@ -814,7 +814,7 @@ impl Epoch {
 
     /// Fence external/window host copies and drain in-flight `CopyPermit`s while
     /// servicing GDB all-stop commands over partition memory.
-    #[allow(dead_code)]
+    #[cfg_attr(not(any(test, all(gdb, not(loom)))), allow(dead_code))]
     pub(crate) fn fence_copies_for_debug(&self) -> DebugCopyFence<'_> {
         let mut state = self.state.lock();
         state.debug_copies_fenced += 1;
@@ -1015,7 +1015,6 @@ impl Drop for CopyPermit<'_> {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) struct DebugCopyFence<'a> {
     epoch: &'a Epoch,
 }
@@ -2359,6 +2358,8 @@ pub(crate) struct SmpInterrupt {
     next_op: AtomicU64,
     slot: Mutex<InterruptSlot>,
     wake_slot: std::sync::Arc<SmpWakeSlot>,
+    #[cfg(all(gdb, not(loom), smp_backend))]
+    debug_session: Mutex<Option<std::sync::Weak<crate::hypervisor::gdb::smp::SmpDebugSession>>>,
 }
 
 struct OperationScope<'a> {
@@ -2396,6 +2397,8 @@ impl SmpInterrupt {
             next_op: AtomicU64::new(1),
             slot: Mutex::new(InterruptSlot::Idle),
             wake_slot: SmpWakeSlot::new(),
+            #[cfg(all(gdb, not(loom), smp_backend))]
+            debug_session: Mutex::new(None),
         }
     }
 
@@ -2405,6 +2408,14 @@ impl SmpInterrupt {
 
     pub(crate) fn wake_handle(&self) -> SmpWakeHandle {
         SmpWakeHandle::from_slot(self.wake_slot.clone())
+    }
+
+    #[cfg(all(gdb, not(loom), smp_backend))]
+    pub(crate) fn set_debug_session(
+        &self,
+        session: std::sync::Weak<crate::hypervisor::gdb::smp::SmpDebugSession>,
+    ) {
+        *self.debug_session.lock() = Some(session);
     }
 
     #[cfg(test)]
@@ -2661,6 +2672,10 @@ impl crate::hypervisor::InterruptHandleInternal for SmpInterrupt {
             return true;
         };
         self.wake_slot.clear();
+        #[cfg(all(gdb, not(loom), smp_backend))]
+        if let Some(dbg) = self.debug_session.lock().as_ref().and_then(|w| w.upgrade()) {
+            dbg.release_all_for_epoch_end();
+        }
         match epoch.cancel_runs(Instant::now() + Duration::from_secs(2), |m| {
             kicks.send_kick(m)
         }) {

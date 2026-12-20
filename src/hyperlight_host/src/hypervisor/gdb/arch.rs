@@ -24,7 +24,7 @@ pub(crate) const MAX_NO_OF_HW_BP: usize = 4;
 
 /// Translate `gva` to `gpa` by walking the guest Stage-1 page tables rooted at `root_pt`
 /// using `read_gpa_page` to read 4 KiB physical page-table frames.
-#[allow(dead_code)]
+#[cfg_attr(not(smp_backend), allow(dead_code))]
 pub(crate) fn translate_stage1_gva(
     root_pt: u64,
     gva: u64,

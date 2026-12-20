@@ -4,8 +4,6 @@
 //! ELF segment loading, canonical Stage-1 page tables, per-boot writable
 //! segment privatization, and reusable sealed initrd backings for WHP SMP.
 
-#![allow(dead_code)]
-
 use std::ops::Range;
 
 use hyperlight_common::layout::scratch_base_gpa;
@@ -32,10 +30,16 @@ pub(super) enum Privatization {
     /// Share read-only segments via `ReadonlySharedMemory` (`SurrogateMapping::ReadOnlyFile`)
     /// and copy writable segments into private `GuestSharedMemory` per boot.
     Eager,
+    /// Copy all segments into private host-writable memory so GDB software
+    /// breakpoints (`0xCC`) mutate only this sandbox's private code pages.
+    #[cfg(gdb)]
+    DebugPrivate,
 }
 
 pub(super) struct Image {
     template: ReadonlySharedMemory,
+    #[cfg(gdb)]
+    debug_private_all: bool,
     segments: Vec<(Range<usize>, BasicMapping)>,
     pub(super) base: u64,
     pub(super) entry: u64,
@@ -148,11 +152,16 @@ pub(super) struct Initrd {
     memory: ReadonlySharedMemory,
 }
 
-#[cfg(crashdump)]
+#[cfg(any(crashdump, gdb))]
 impl Initrd {
     #[cfg(crashdump)]
     pub(super) fn byte_len(&self) -> usize {
         self.memory.mem_size()
+    }
+
+    #[cfg(gdb)]
+    pub(super) fn debug_span(&self) -> (u64, usize, usize) {
+        (self.gpa, self.memory.base_addr(), self.memory.mem_size())
     }
 }
 
@@ -163,6 +172,18 @@ pub(super) struct Backing {
 
 enum Writable {
     Eager(Vec<GuestSharedMemory>),
+    #[cfg(gdb)]
+    DebugAll(Vec<GuestSharedMemory>),
+}
+
+#[cfg(gdb)]
+impl Backing {
+    pub(super) fn debug_all_bases(&self) -> Option<Box<[usize]>> {
+        match &self.writable {
+            Writable::DebugAll(copies) => Some(copies.iter().map(|c| c.base_addr()).collect()),
+            _ => None,
+        }
+    }
 }
 
 impl Image {
@@ -189,10 +210,15 @@ impl Image {
         cpl0_syscalls: bool,
     ) -> Result<Self> {
         let parsed = parse_and_stage_x86_smp_elf(bytes, config, cpl0_syscalls)?;
+        #[cfg(gdb)]
+        let debug_private_all = matches!(mode, Privatization::DebugPrivate);
+        #[cfg(not(gdb))]
         let _ = mode;
         let template = parsed.staged.freeze(parsed.staged_len)?;
         Ok(Self {
             template,
+            #[cfg(gdb)]
+            debug_private_all,
             segments: parsed.segments,
             base: parsed.base,
             entry: parsed.entry,
@@ -250,7 +276,20 @@ impl Image {
             return Err(new_error!("incompatible WHP SMP partition for ELF image"));
         }
 
-        let writable = Writable::Eager(Vec::new());
+        let writable = {
+            #[cfg(gdb)]
+            {
+                if self.debug_private_all {
+                    Writable::DebugAll(Vec::with_capacity(self.segments.len()))
+                } else {
+                    Writable::Eager(Vec::new())
+                }
+            }
+            #[cfg(not(gdb))]
+            {
+                Writable::Eager(Vec::new())
+            }
+        };
         partition.image = Some(Backing {
             template: self.template.clone(),
             writable,
@@ -272,6 +311,15 @@ impl Image {
                     .as_mut()
                     .ok_or_else(|| new_error!("missing WHP SMP image backing"))?;
                 match (&mut backing.writable, perms.writable) {
+                    #[cfg(gdb)]
+                    (Writable::DebugAll(copies), _) => {
+                        let mut copy = ExclusiveSharedMemory::new(r.len())?;
+                        copy.copy_from_slice(&self.template.as_slice()[r.clone()], 0)?;
+                        let (_, guest) = copy.build();
+                        let hb = guest.host_region_base();
+                        copies.push(guest);
+                        (hb, 0usize, SurrogateMapping::SandboxMemory)
+                    }
                     (_, false) => (
                         backing.template.host_region_base(),
                         r.start,
@@ -347,6 +395,14 @@ impl Image {
                 .iter()
                 .enumerate()
                 .find(|(_, (r, _))| r.start <= off && off_end <= r.end)?;
+            #[cfg(gdb)]
+            if let Writable::DebugAll(copies) = &backing.writable {
+                let host = copies
+                    .get(seg_idx)?
+                    .base_addr()
+                    .checked_add(off - r.start)?;
+                return Some((host..host.checked_add(len)?, perms.writable));
+            }
             let _ = seg_idx;
             if !perms.writable {
                 let host = backing.template.base_addr().checked_add(off)?;
@@ -358,6 +414,11 @@ impl Image {
                 .take_while(|(sr, _)| sr.start < r.start)
                 .filter(|(_, sp)| sp.writable)
                 .count();
+            #[cfg(gdb)]
+            let Writable::Eager(copies) = &backing.writable else {
+                return None;
+            };
+            #[cfg(not(gdb))]
             let Writable::Eager(copies) = &backing.writable;
             let host = copies
                 .get(writable_idx)?
@@ -371,6 +432,57 @@ impl Image {
             if gpa >= initrd.gpa && end_gpa <= initrd_end {
                 let off = usize::try_from(gpa - initrd.gpa).ok()?;
                 let host = initrd.memory.base_addr().checked_add(off)?;
+                return Some((host..host.checked_add(len)?, false));
+            }
+        }
+
+        None
+    }
+
+    #[cfg(gdb)]
+    pub(super) fn resolve_debug_range(
+        &self,
+        debug_bases: &[usize],
+        scratch_span: (usize, usize),
+        initrd_span: Option<(u64, usize, usize)>,
+        gpa: u64,
+        len: usize,
+        allow_code_bp: bool,
+    ) -> Option<(Range<usize>, bool)> {
+        if len == 0 {
+            return None;
+        }
+        let end_gpa = gpa.checked_add(u64::try_from(len).ok()?)?;
+
+        let (scratch_host_base, scratch_len) = scratch_span;
+        let scratch_base = scratch_base_gpa(scratch_len);
+        let scratch_end = scratch_base.checked_add(scratch_len as u64)?;
+        if gpa >= scratch_base && end_gpa <= scratch_end {
+            let off = usize::try_from(gpa - scratch_base).ok()?;
+            let host = scratch_host_base.checked_add(off)?;
+            return Some((host..host.checked_add(len)?, true));
+        }
+
+        let code_base = self.layout.get_guest_code_gpa() as u64;
+        let code_end = code_base.checked_add(self.template.mem_size() as u64)?;
+        if gpa >= code_base && end_gpa <= code_end {
+            let off = usize::try_from(gpa - code_base).ok()?;
+            let off_end = off.checked_add(len)?;
+            let (seg_idx, (r, perms)) = self
+                .segments
+                .iter()
+                .enumerate()
+                .find(|(_, (r, _))| r.start <= off && off_end <= r.end)?;
+            let host = debug_bases.get(seg_idx)?.checked_add(off - r.start)?;
+            let writable = perms.writable || (allow_code_bp && perms.executable);
+            return Some((host..host.checked_add(len)?, writable));
+        }
+
+        if let Some((initrd_gpa, initrd_host, initrd_len)) = initrd_span {
+            let initrd_end = initrd_gpa.checked_add(initrd_len as u64)?;
+            if gpa >= initrd_gpa && end_gpa <= initrd_end {
+                let off = usize::try_from(gpa - initrd_gpa).ok()?;
+                let host = initrd_host.checked_add(off)?;
                 return Some((host..host.checked_add(len)?, false));
             }
         }

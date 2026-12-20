@@ -1487,7 +1487,7 @@ impl Sandbox {
     ///         // Restore from snapshot to clear poison
     ///         sandbox.restore(snapshot.clone())?;
     ///         assert!(sandbox.status().is_ready());
-    ///
+    ///         
     ///         // Sandbox is now usable again
     ///         sandbox.call::<String>("Echo", "hello".to_string())?;
     ///     }
@@ -1794,7 +1794,7 @@ impl Sandbox {
     /// // Check if the call failed and poisoned the sandbox
     /// if let Err(e) = result {
     ///     eprintln!("Guest function failed: {}", e);
-    ///
+    ///     
     ///     if sandbox.status().is_poisoned() {
     ///         eprintln!("Sandbox was poisoned, restoring from snapshot");
     ///         sandbox.restore(snapshot.clone())?;
@@ -2358,7 +2358,7 @@ impl Sandbox {
     ///
     /// The sandbox becomes poisoned when guest execution is interrupted:
     /// - **Panics/Aborts** - Guest code panics or calls `abort()`
-    /// - **Invalid Memory Access** - Read/write/execute violations
+    /// - **Invalid Memory Access** - Read/write/execute violations  
     /// - **Stack Overflow** - Guest exhausts stack space
     /// - **Heap Exhaustion** - Guest runs out of heap memory
     /// - **Forced Termination** - [`InterruptHandle::kill()`] called during execution
@@ -2655,7 +2655,12 @@ mod tests {
             let vectors = guest.load_info.debug_vectors;
             let (host, memory) = guest.mgr.build().unwrap();
             let (debugger, connection) = DebugCommChannel::unbounded();
-            debugger.send(DebugMsg::Continue).unwrap();
+            debugger
+                .send(DebugMsg::Resume {
+                    actions: vec![(1, crate::hypervisor::gdb::ThreadResumeAction::Continue)],
+                    scheduler_lock: false,
+                })
+                .unwrap();
             let vm = HyperlightVm::new(
                 memory.shared_mem,
                 memory.scratch_mem,
@@ -2685,16 +2690,16 @@ mod tests {
             #[cfg(target_arch = "aarch64")]
             assert!(matches!(
                 initial_stop,
-                DebugResponse::VcpuStopped(VcpuStopReason::Initial)
+                DebugResponse::VcpuStopped(1, VcpuStopReason::Initial)
             ));
             #[cfg(target_arch = "x86_64")]
             assert!(matches!(
                 initial_stop,
-                DebugResponse::VcpuStopped(VcpuStopReason::HwBp)
+                DebugResponse::VcpuStopped(1, VcpuStopReason::HwBp)
             ));
             assert!(matches!(
                 debugger.try_recv().unwrap(),
-                DebugResponse::Continue
+                DebugResponse::Resume
             ));
 
             let bytes = std::fs::read(simple_guest_as_pathbuf()).unwrap();
@@ -2716,7 +2721,7 @@ mod tests {
             cpu.vm.process_dbg_request(message, &memory).unwrap()
         }
 
-        #[cfg(all(target_arch = "aarch64", target_os = "linux", any(kvm, mshv3)))]
+        #[cfg(all(target_arch = "aarch64", any(kvm, mshv3, hvf)))]
         #[test]
         fn debugger_rejects_the_unbacked_io_page() {
             let (mut sandbox, _debugger, _, _) = sandbox_with_debugger();
@@ -2811,15 +2816,20 @@ mod tests {
                 DebugResponse::InterruptHandle(_)
             ));
             assert!(debugger.try_recv().is_err());
-            debugger.send(DebugMsg::Continue).unwrap();
+            debugger
+                .send(DebugMsg::Resume {
+                    actions: vec![(1, crate::hypervisor::gdb::ThreadResumeAction::Continue)],
+                    scheduler_lock: false,
+                })
+                .unwrap();
             restored.call::<()>("NoOp", ()).unwrap();
             assert!(matches!(
                 debugger.try_recv().unwrap(),
-                DebugResponse::VcpuStopped(VcpuStopReason::Initial)
+                DebugResponse::VcpuStopped(1, VcpuStopReason::Initial)
             ));
             assert!(matches!(
                 debugger.try_recv().unwrap(),
-                DebugResponse::Continue
+                DebugResponse::Resume
             ));
             restored.call::<()>("NoOp", ()).unwrap();
             assert!(debugger.try_recv().is_err());
@@ -2895,7 +2905,7 @@ mod tests {
             });
             assert!(matches!(
                 stop,
-                DebugResponse::VcpuStopped(VcpuStopReason::Crash)
+                DebugResponse::VcpuStopped(1, VcpuStopReason::Crash)
             ));
             let response = debugger.try_recv().unwrap();
             assert!(

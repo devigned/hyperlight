@@ -25,13 +25,15 @@ use super::{
 };
 use crate::bindings::*;
 use crate::hypervisor::epoch::{Epoch, EpochKicker, IpiPacer, IpiPrep};
-#[cfg(crashdump)]
+#[cfg(any(crashdump, gdb))]
 use crate::hypervisor::regs::WHP_SREGS_NAMES;
 use crate::hypervisor::regs::{
     Align16, CommonDebugRegs, CommonRegisters, CommonSpecialRegisters, FP_CONTROL_WORD_DEFAULT,
     MSR_TSC_AUX, MXCSR_DEFAULT, WHP_DEBUG_REGS_NAMES_LEN, WHP_REGS_NAMES, WHP_REGS_NAMES_LEN,
     WHP_SREGS_NAMES_LEN,
 };
+#[cfg(gdb)]
+use crate::hypervisor::regs::{CommonFpu, WHP_FPU_NAMES, WHP_FPU_NAMES_LEN};
 use crate::hypervisor::surrogate_process::SurrogateProcess;
 use crate::hypervisor::surrogate_process_manager::{
     get_surrogate_process_manager, surrogates_disabled,
@@ -355,7 +357,12 @@ impl Partition {
         Ok(activated.map(|w| (target as usize, w)))
     }
 
-    fn new(count: usize, scratch: HostSharedMemory, scratch_gpa: u64) -> Result<Self> {
+    fn new(
+        count: usize,
+        scratch: HostSharedMemory,
+        scratch_gpa: u64,
+        #[cfg(gdb)] enable_debug_intercepts: bool,
+    ) -> Result<Self> {
         if !(2..=8).contains(&count) {
             return Err(new_error!("unsupported WHP SMP vCPU count {count}"));
         }
@@ -463,6 +470,37 @@ impl Partition {
             )
             .ok()
             .map_err(|e| new_error!("enable WHP xAPIC emulation: {e}"))?;
+
+            #[cfg(gdb)]
+            if enable_debug_intercepts {
+                let props = [
+                    (
+                        WHvPartitionPropertyCodeExtendedVmExits,
+                        WHV_PARTITION_PROPERTY {
+                            ExtendedVmExits: WHV_EXTENDED_VM_EXITS {
+                                AsUINT64: 1u64 << 2,
+                            },
+                        },
+                    ),
+                    (
+                        WHvPartitionPropertyCodeExceptionExitBitmap,
+                        WHV_PARTITION_PROPERTY {
+                            ExceptionExitBitmap: (1u64 << WHvX64ExceptionTypeDebugTrapOrFault)
+                                | (1u64 << WHvX64ExceptionTypeBreakpointTrap),
+                        },
+                    ),
+                ];
+                for (code, prop) in props {
+                    WHvSetPartitionProperty(
+                        raw_p,
+                        code,
+                        &prop as *const _ as *const c_void,
+                        std::mem::size_of::<WHV_PARTITION_PROPERTY>() as u32,
+                    )
+                    .ok()
+                    .map_err(|e| new_error!("set WHP SMP debug partition property: {e}"))?;
+                }
+            }
 
             WHvSetupPartition(raw_p)
                 .ok()
@@ -584,7 +622,7 @@ fn whp_write_common_regs(handle: WhpHandle, vp: u32, regs: &CommonRegisters) -> 
     whp_set_vp_registers(handle, vp, &pairs)
 }
 
-#[cfg(crashdump)]
+#[cfg(any(crashdump, gdb))]
 fn whp_read_common_sregs(handle: WhpHandle, vp: u32) -> Result<CommonSpecialRegisters> {
     // SAFETY: `WHV_REGISTER_VALUE` is plain integer/vector union data.
     let mut vals: [Align16<WHV_REGISTER_VALUE>; WHP_SREGS_NAMES_LEN] =
@@ -595,6 +633,24 @@ fn whp_read_common_sregs(handle: WhpHandle, vp: u32) -> Result<CommonSpecialRegi
         .as_slice()
         .try_into()
         .map_err(|e| new_error!("convert WHP VP {vp} sregs: {e:?}"))
+}
+
+#[cfg(gdb)]
+fn whp_read_common_fpu(handle: WhpHandle, vp: u32) -> Result<CommonFpu> {
+    // SAFETY: `WHV_REGISTER_VALUE` is plain integer/vector union data.
+    let mut vals: [Align16<WHV_REGISTER_VALUE>; WHP_FPU_NAMES_LEN] = unsafe { std::mem::zeroed() };
+    whp_get_vp_registers(handle, vp, &WHP_FPU_NAMES, &mut vals)?;
+    let pairs: Vec<_> = WHP_FPU_NAMES.into_iter().zip(vals).collect();
+    pairs
+        .as_slice()
+        .try_into()
+        .map_err(|e| new_error!("convert WHP VP {vp} FPU: {e:?}"))
+}
+
+#[cfg(gdb)]
+fn whp_write_common_fpu(handle: WhpHandle, vp: u32, fpu: &CommonFpu) -> Result<()> {
+    let pairs: [(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>); WHP_FPU_NAMES_LEN] = fpu.into();
+    whp_set_vp_registers(handle, vp, &pairs)
 }
 
 fn whp_reset_xsave(WhpHandle(partition): WhpHandle, vp: u32) -> Result<()> {

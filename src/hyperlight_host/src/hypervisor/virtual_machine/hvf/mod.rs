@@ -1251,6 +1251,73 @@ impl HvfCpu {
         Ok(())
     }
 
+    #[cfg(gdb)]
+    pub(super) fn apply_debug_state(
+        &mut self,
+        state: &HvfDebugState,
+    ) -> Result<(), HypervisorError> {
+        use bindings::{hv_reg_t, hv_sys_reg_t};
+
+        unsafe { bindings::hv_vcpu_set_trap_debug_exceptions(self.id, state.enabled) }
+            .is_success()?;
+
+        let bp_regs = [
+            (
+                hv_sys_reg_t::HV_SYS_REG_DBGBVR0_EL1,
+                hv_sys_reg_t::HV_SYS_REG_DBGBCR0_EL1,
+            ),
+            (
+                hv_sys_reg_t::HV_SYS_REG_DBGBVR1_EL1,
+                hv_sys_reg_t::HV_SYS_REG_DBGBCR1_EL1,
+            ),
+            (
+                hv_sys_reg_t::HV_SYS_REG_DBGBVR2_EL1,
+                hv_sys_reg_t::HV_SYS_REG_DBGBCR2_EL1,
+            ),
+            (
+                hv_sys_reg_t::HV_SYS_REG_DBGBVR3_EL1,
+                hv_sys_reg_t::HV_SYS_REG_DBGBCR3_EL1,
+            ),
+        ];
+        let mut any_hw_bp = false;
+        for (slot_addr, (bvr_reg, bcr_reg)) in state.hw_breakpoints.iter().zip(bp_regs) {
+            if state.enabled
+                && let Some(addr) = *slot_addr
+            {
+                any_hw_bp = true;
+                self.hv_vcpu_set_sys_reg(bvr_reg, addr & !0b11)?;
+                self.hv_vcpu_set_sys_reg(bcr_reg, DBGBCR_ENABLE_EL1_EL0)?;
+            } else {
+                self.hv_vcpu_set_sys_reg(bvr_reg, 0)?;
+                self.hv_vcpu_set_sys_reg(bcr_reg, 0)?;
+            }
+        }
+
+        let mut mdscr = self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_MDSCR_EL1)?;
+        mdscr &= !(MDSCR_SS | MDSCR_KDE | MDSCR_MDE);
+        if state.enabled {
+            if any_hw_bp {
+                mdscr |= MDSCR_MDE | MDSCR_KDE;
+            }
+            if state.single_step {
+                mdscr |= MDSCR_SS | MDSCR_KDE;
+            }
+        }
+        self.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_MDSCR_EL1, mdscr)?;
+
+        let mut cpsr = self.hv_vcpu_get_reg(hv_reg_t::HV_REG_CPSR)?;
+        if state.enabled && (any_hw_bp || state.single_step) {
+            cpsr &= !PSTATE_D;
+        }
+        if state.enabled && state.single_step {
+            cpsr |= SPSR_SS;
+        } else {
+            cpsr &= !SPSR_SS;
+        }
+        self.hv_vcpu_set_reg(hv_reg_t::HV_REG_CPSR, cpsr)?;
+        Ok(())
+    }
+
     pub(super) fn run(&mut self) -> Result<VmExit, HypervisorError> {
         let ret = unsafe { bindings::hv_vcpu_run(self.id) };
         if let Some(EpochStamped { ref mut epoch, .. }) = self.current_loaded {
@@ -1264,6 +1331,42 @@ impl HvfCpu {
             hv_exit_reason_t::HV_EXIT_REASON_CANCELED => VmExit::Cancelled(),
             hv_exit_reason_t::HV_EXIT_REASON_EXCEPTION => {
                 let esr = exit.exception.syndrome.0;
+                #[cfg(gdb)]
+                {
+                    use bindings::{hv_reg_t, hv_sys_reg_t};
+
+                    use crate::hypervisor::gdb::VcpuStopReason;
+                    let ec = esr >> 26;
+                    if ec == 0b11_0000 || ec == 0b11_0001 {
+                        return Ok(VmExit::Debug {
+                            reason: VcpuStopReason::HwBp,
+                        });
+                    }
+                    if ec == 0b11_0010 || ec == 0b11_0011 {
+                        let mdscr = self.hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_MDSCR_EL1)?;
+                        self.hv_vcpu_set_sys_reg(
+                            hv_sys_reg_t::HV_SYS_REG_MDSCR_EL1,
+                            mdscr & !MDSCR_SS,
+                        )?;
+                        let cpsr = self.hv_vcpu_get_reg(hv_reg_t::HV_REG_CPSR)?;
+                        self.hv_vcpu_set_reg(hv_reg_t::HV_REG_CPSR, cpsr & !SPSR_SS)?;
+                        return Ok(VmExit::Debug {
+                            reason: VcpuStopReason::DoneStep,
+                        });
+                    }
+                    if ec == 0b11_1100 && (esr & 0xffff) == 0 {
+                        let mut trapped = false;
+                        unsafe {
+                            bindings::hv_vcpu_get_trap_debug_exceptions(self.id, &raw mut trapped)
+                        }
+                        .is_success()?;
+                        if trapped {
+                            return Ok(VmExit::Debug {
+                                reason: VcpuStopReason::SwBp,
+                            });
+                        }
+                    }
+                }
                 // Paravirtualized IRQ EOI (`hvc #0x484d`, 'HM'): exiting to EL2 clears
                 // HVF's virtual IRQ line (`HCR_EL2.VI`), and `HVC` already advanced `PC`.
                 if esr == 0x5a00_484d {
@@ -1359,8 +1462,66 @@ pub(crate) struct HvfVm {
     regs: EpochStamped<CommonRegisters>,
     fpu: EpochStamped<CommonFpu>,
     sregs: EpochStamped<CommonSpecialRegisters>,
+    #[cfg(gdb)]
+    debug_state: HvfDebugState,
     memory_space: MemorySpace,
     interrupt_handle: Arc<dyn InterruptHandleImpl>,
+}
+
+#[cfg(gdb)]
+const MDSCR_SS: u64 = 1 << 0;
+#[cfg(gdb)]
+const MDSCR_KDE: u64 = 1 << 13;
+#[cfg(gdb)]
+const MDSCR_MDE: u64 = 1 << 15;
+#[cfg(gdb)]
+const PSTATE_D: u64 = 1 << 9;
+#[cfg(gdb)]
+const SPSR_SS: u64 = 1 << 21;
+#[cfg(gdb)]
+const DBGBCR_ENABLE_EL1_EL0: u64 = (0b1111 << 5) | (0b11 << 1) | 1;
+
+#[cfg(gdb)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct HvfDebugState {
+    pub(super) enabled: bool,
+    pub(super) single_step: bool,
+    pub(super) hw_breakpoints: [Option<u64>; 4],
+}
+
+#[cfg(gdb)]
+impl HvfDebugState {
+    pub(super) fn add_hw_breakpoint(
+        &mut self,
+        addr: u64,
+    ) -> Result<(), crate::hypervisor::gdb::DebugError> {
+        use crate::hypervisor::gdb::arch::MAX_NO_OF_HW_BP;
+        let aligned = addr & !0b11;
+        if self.hw_breakpoints.contains(&Some(aligned)) {
+            return Ok(());
+        }
+        let slot = self.hw_breakpoints.iter_mut().find(|s| s.is_none()).ok_or(
+            crate::hypervisor::gdb::DebugError::TooManyHwBreakpoints(MAX_NO_OF_HW_BP),
+        )?;
+        *slot = Some(aligned);
+        Ok(())
+    }
+
+    pub(super) fn remove_hw_breakpoint(
+        &mut self,
+        addr: u64,
+    ) -> Result<(), crate::hypervisor::gdb::DebugError> {
+        let aligned = addr & !0b11;
+        let slot = self
+            .hw_breakpoints
+            .iter_mut()
+            .find(|s| **s == Some(aligned))
+            .ok_or(crate::hypervisor::gdb::DebugError::HwBreakpointNotFound(
+                addr,
+            ))?;
+        *slot = None;
+        Ok(())
+    }
 }
 
 /// This lock only ever goes from false to true, so there are probably
@@ -1398,6 +1559,8 @@ impl HvfVm {
             regs: Default::default(),
             fpu: Default::default(),
             sregs: Default::default(),
+            #[cfg(gdb)]
+            debug_state: HvfDebugState::default(),
             memory_space: MemorySpace::new(),
             interrupt_handle,
         })
@@ -1518,6 +1681,26 @@ impl LoadedMemorySpace {
         let orig_sctlr_el1 = cpu
             .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_SCTLR_EL1)
             .itme()?;
+        #[cfg(gdb)]
+        let (orig_mdscr_el1, orig_trap_dbg) = {
+            let mdscr = cpu
+                .hv_vcpu_get_sys_reg(hv_sys_reg_t::HV_SYS_REG_MDSCR_EL1)
+                .itme()?;
+            let mut trap_dbg = false;
+            unsafe { bindings::hv_vcpu_get_trap_debug_exceptions(cpu.id, &raw mut trap_dbg) }
+                .is_success()
+                .itme()?;
+            if trap_dbg {
+                unsafe { bindings::hv_vcpu_set_trap_debug_exceptions(cpu.id, false) }
+                    .is_success()
+                    .itme()?;
+            }
+            if mdscr != 0 {
+                cpu.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_MDSCR_EL1, 0)
+                    .itme()?;
+            }
+            (mdscr, trap_dbg)
+        };
 
         let rgn: MemoryRegion = self.get_tlbi_region().itme()?.into();
         let tlbi_pc = rgn.guest_region.start as u64;
@@ -1557,6 +1740,16 @@ impl LoadedMemorySpace {
             })();
 
             let unmap_ret = Self::do_unmap(&rgn).itme();
+            #[cfg(gdb)]
+            {
+                cpu.hv_vcpu_set_sys_reg(hv_sys_reg_t::HV_SYS_REG_MDSCR_EL1, orig_mdscr_el1)
+                    .itme()?;
+                if orig_trap_dbg {
+                    unsafe { bindings::hv_vcpu_set_trap_debug_exceptions(cpu.id, true) }
+                        .is_success()
+                        .itme()?;
+                }
+            }
             cpu.hv_vcpu_set_reg(hv_reg_t::HV_REG_CPSR, orig_pstate)
                 .itme()?;
             cpu.hv_vcpu_set_reg(hv_reg_t::HV_REG_PC, orig_pc).itme()?;
@@ -1814,6 +2007,10 @@ impl Vcpu for HvfVm {
                         .map_err(HvfSyncError::MemorySpace)
                         .map_err(RunVcpuError::HvfSync)?;
 
+                #[cfg(gdb)]
+                vcpu.apply_debug_state(&self.debug_state)
+                    .map_err(RunVcpuError::Unknown)?;
+
                 let _qos_guard = InteractiveQosGuard::enter();
                 let exit = loop {
                     match vcpu.run().map_err(RunVcpuError::Unknown) {
@@ -1822,6 +2019,15 @@ impl Vcpu for HvfVm {
                     }
                 };
                 drop(_qos_guard);
+                #[cfg(gdb)]
+                if matches!(
+                    exit,
+                    Ok(VmExit::Debug {
+                        reason: crate::hypervisor::gdb::VcpuStopReason::DoneStep
+                    })
+                ) {
+                    self.debug_state.single_step = false;
+                }
                 drop(space_installed_guard);
                 // Do a little dance to make sure that we call
                 // sync_state_to_vm even if vcpu.run() has reported an
@@ -1896,6 +2102,51 @@ impl Vcpu for HvfVm {
 
     fn set_interrupt_handle(&mut self, handle: Arc<dyn InterruptHandleImpl>) {
         self.interrupt_handle = handle;
+    }
+}
+
+#[cfg(gdb)]
+impl crate::hypervisor::gdb::DebuggableVm for HvfVm {
+    fn translate_gva(
+        &self,
+        gva: u64,
+        memory: &crate::hypervisor::gdb::DebugMemoryView<'_>,
+    ) -> std::result::Result<u64, crate::hypervisor::gdb::DebugError> {
+        let root_pt = self.sregs.value.ttbr0_el1 & 0x0000_ffff_ffff_f000;
+        memory.translate_gva(gva, root_pt)
+    }
+
+    fn set_debug(
+        &mut self,
+        enable: bool,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        self.debug_state.enabled = enable;
+        if !enable {
+            self.debug_state.single_step = false;
+        }
+        Ok(())
+    }
+
+    fn set_single_step(
+        &mut self,
+        enable: bool,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        self.debug_state.single_step = enable;
+        Ok(())
+    }
+
+    fn add_hw_breakpoint(
+        &mut self,
+        addr: u64,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        self.debug_state.add_hw_breakpoint(addr)
+    }
+
+    fn remove_hw_breakpoint(
+        &mut self,
+        addr: u64,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        self.debug_state.remove_hw_breakpoint(addr)
     }
 }
 

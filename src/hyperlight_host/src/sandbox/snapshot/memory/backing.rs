@@ -185,11 +185,25 @@ impl SnapshotMemoryBacking<HostSharedMemory> {
         offset: usize,
         slice: &[u8],
     ) -> Result<()> {
-        self.backings
+        let backing = self
+            .backings
             .get(layer_index)
-            .ok_or_else(|| new_error!("snapshot layer index is out of bounds"))?
-            .copy_from_slice(slice, offset)
-            .map_err(Into::into)
+            .ok_or_else(|| new_error!("snapshot layer index is out of bounds"))?;
+        backing.copy_from_slice(slice, offset)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if !slice.is_empty() {
+            unsafe extern "C" {
+                fn sys_icache_invalidate(start: *mut core::ffi::c_void, len: usize);
+            }
+            // SAFETY: `copy_from_slice` verified `[offset, offset + slice.len())` lies inside `backing`.
+            unsafe {
+                sys_icache_invalidate(
+                    (backing.base_addr() + offset) as *mut core::ffi::c_void,
+                    slice.len(),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn page_table_bytes(&self) -> &[u8] {

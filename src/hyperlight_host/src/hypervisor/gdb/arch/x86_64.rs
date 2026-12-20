@@ -17,9 +17,8 @@ pub(crate) const DB_EX_ID: u32 = 1;
 pub(crate) const BP_EX_ID: u32 = 3;
 pub(crate) const SW_BP_SIZE: usize = 1;
 pub(crate) const SW_BP: [u8; SW_BP_SIZE] = [0xCC];
-
-const DR6_BS_FLAG_MASK: u64 = 1 << 14;
-const DR6_HW_BP_FLAGS_MASK: u64 = 0x0F;
+pub(crate) const DR6_BS_FLAG_MASK: u64 = 1 << 14;
+pub(crate) const DR6_HW_BP_FLAGS_MASK: u64 = 0x0F;
 
 pub(crate) fn valid_sw_breakpoint_address(_addr: u64) -> bool {
     true

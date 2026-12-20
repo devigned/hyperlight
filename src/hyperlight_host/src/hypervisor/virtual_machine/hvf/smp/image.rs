@@ -4,8 +4,6 @@
 //! ARM64 SMP ELF loading, 4 KiB Stage-1 page tables, 16 KiB host-page `HostCow` backing,
 //! and reusable sealed initrd archives for macOS Apple Silicon HVF.
 
-#![allow(dead_code)]
-
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -36,6 +34,9 @@ pub(super) enum Privatization {
     #[cfg_attr(not(all(test, not(loom))), allow(dead_code))]
     Eager,
     /// Copy all Stage-2 spans into private host-writable memory so GDB software
+    /// breakpoints mutate only this sandbox's private code pages.
+    #[cfg(gdb)]
+    DebugPrivate,
     /// Map an unlinked read-only baseline file via `MAP_PRIVATE` so untouched pages
     /// stay shared across sandboxes and fault private copies on first write.
     HostCow,
@@ -53,6 +54,8 @@ pub(super) struct Image {
     pub(super) stopped_move_capable: bool,
     template: ReadonlySharedMemory,
     baseline: Option<std::fs::File>,
+    #[cfg(gdb)]
+    debug_private_all: bool,
     segments: Vec<(Range<usize>, BasicMapping)>,
     stage2_spans: Vec<(Range<usize>, Stage2Perms)>,
     pub(super) base: u64,
@@ -203,6 +206,11 @@ impl Initrd {
     pub(super) fn byte_len(&self) -> usize {
         self.memory.mem_size()
     }
+
+    #[cfg(gdb)]
+    pub(super) fn debug_span(&self) -> (u64, usize, usize) {
+        (self.gpa, self.memory.base_addr(), self.memory.mem_size())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -222,7 +230,19 @@ pub(in crate::hypervisor::virtual_machine::hvf) struct Backing {
 
 enum Writable {
     Eager(Vec<GuestSharedMemory>),
+    #[cfg(gdb)]
+    DebugAll(Vec<GuestSharedMemory>),
     HostCow(Vec<PrivateFileView>),
+}
+
+#[cfg(gdb)]
+impl Backing {
+    pub(super) fn debug_all_bases(&self) -> Option<Box<[usize]>> {
+        match &self.writable {
+            Writable::DebugAll(copies) => Some(copies.iter().map(|c| c.base_addr()).collect()),
+            _ => None,
+        }
+    }
 }
 
 fn host_memory_region(
@@ -376,8 +396,12 @@ impl Image {
         let stopped_move_capable = elf.guest_features().is_some_and(|f| f.smp_stopped_move());
         let mut staged = ExclusiveSharedMemory::new(len)?;
         elf.load_at(base, staged.as_mut_slice())?;
+        #[cfg(gdb)]
+        let debug_private_all = matches!(mode, Privatization::DebugPrivate);
         let sealed = match mode {
             Privatization::Eager => None,
+            #[cfg(gdb)]
+            Privatization::DebugPrivate => None,
             Privatization::HostCow => {
                 match ReadonlySharedMemory::unlinked_file_padded(staged.as_slice(), len) {
                     Ok(sealed) => Some(sealed),
@@ -400,6 +424,8 @@ impl Image {
             stopped_move_capable,
             template,
             baseline,
+            #[cfg(gdb)]
+            debug_private_all,
             segments,
             stage2_spans,
             base,
@@ -586,6 +612,16 @@ impl Image {
         let mut backing = Backing {
             template: self.template.clone(),
             writable: {
+                #[cfg(gdb)]
+                if self.debug_private_all {
+                    Writable::DebugAll(Vec::with_capacity(self.stage2_spans.len()))
+                } else {
+                    match &self.baseline {
+                        Some(_) => Writable::HostCow(Vec::new()),
+                        None => Writable::Eager(Vec::new()),
+                    }
+                }
+                #[cfg(not(gdb))]
                 match &self.baseline {
                     Some(_) => Writable::HostCow(Vec::new()),
                     None => Writable::Eager(Vec::new()),
@@ -603,6 +639,16 @@ impl Image {
                 flags |= MemoryRegionFlags::EXECUTE;
             }
             let host_addr = match (&mut backing.writable, &self.baseline, perms.writable) {
+                #[cfg(gdb)]
+                (Writable::DebugAll(copies), _, _) => {
+                    let mut copy = ExclusiveSharedMemory::new(r.len())?;
+                    copy.copy_from_slice(&self.template.as_slice()[r.clone()], 0)?;
+                    let (_, guest) = copy.build();
+                    let addr = guest.base_addr();
+                    flush_icache_if_executable(addr, r.len(), perms.executable);
+                    copies.push(guest);
+                    addr
+                }
                 (_, _, false) => backing.template.base_addr() + r.start,
                 (Writable::HostCow(views), Some(file), true) => {
                     let view = PrivateFileView::new(file, r.start, r.len())?;
@@ -708,6 +754,16 @@ impl Image {
                     cursor = r.end;
                 }
             }
+            #[cfg(gdb)]
+            Writable::DebugAll(copies) => {
+                for ((r, _), copy) in self.stage2_spans.iter().zip(copies.iter_mut()) {
+                    if cursor < r.start {
+                        builder.push_slice(&template[cursor..r.start])?;
+                    }
+                    copy.with_contents(|src| builder.push_slice(src))??;
+                    cursor = r.end;
+                }
+            }
         }
         if cursor < template.len() {
             builder.push_slice(&template[cursor..])?;
@@ -761,6 +817,16 @@ impl Image {
         let mut backing = Backing {
             template: self.template.clone(),
             writable: {
+                #[cfg(gdb)]
+                if self.debug_private_all {
+                    Writable::DebugAll(Vec::with_capacity(self.stage2_spans.len()))
+                } else {
+                    match &self.baseline {
+                        Some(_) => Writable::HostCow(Vec::new()),
+                        None => Writable::Eager(Vec::new()),
+                    }
+                }
+                #[cfg(not(gdb))]
                 match &self.baseline {
                     Some(_) => Writable::HostCow(Vec::new()),
                     None => Writable::Eager(Vec::new()),
@@ -779,6 +845,16 @@ impl Image {
                 flags |= MemoryRegionFlags::EXECUTE;
             }
             let host_addr = match (&mut backing.writable, &self.baseline, perms.writable) {
+                #[cfg(gdb)]
+                (Writable::DebugAll(copies), _, _) => {
+                    let mut copy = ExclusiveSharedMemory::new(r.len())?;
+                    live_image.apply_range_to_fresh_zeroed(r.clone(), copy.as_mut_slice())?;
+                    let (_, guest) = copy.build();
+                    let addr = guest.base_addr();
+                    flush_icache_if_executable(addr, r.len(), perms.executable);
+                    copies.push(guest);
+                    addr
+                }
                 (_, _, false) => backing.template.base_addr() + r.start,
                 (Writable::HostCow(views), Some(file), true) => {
                     let mut view = PrivateFileView::new(file, r.start, r.len())?;
@@ -872,6 +948,14 @@ impl Image {
                 .iter()
                 .enumerate()
                 .find(|(_, (r, _))| r.start <= off && off_end <= r.end)?;
+            #[cfg(gdb)]
+            if let Writable::DebugAll(copies) = &backing.writable {
+                let host = copies
+                    .get(span_idx)?
+                    .base_addr()
+                    .checked_add(off - r.start)?;
+                return Some((host..host.checked_add(len)?, perms.writable));
+            }
             let _ = span_idx;
             if !perms.writable {
                 let host = backing.template.base_addr().checked_add(off)?;
@@ -887,6 +971,8 @@ impl Image {
             let base = match &backing.writable {
                 Writable::HostCow(views) => views.get(writable_idx)?.base_addr(),
                 Writable::Eager(copies) => copies.get(writable_idx)?.base_addr(),
+                #[cfg(gdb)]
+                Writable::DebugAll(_) => unreachable!(),
             };
             let host = base.checked_add(rel)?;
             return Some((host..host.checked_add(len)?, true));
@@ -897,6 +983,57 @@ impl Image {
             if gpa >= initrd.gpa && end_gpa <= initrd_end {
                 let off = usize::try_from(gpa - initrd.gpa).ok()?;
                 let host = initrd.memory.base_addr().checked_add(off)?;
+                return Some((host..host.checked_add(len)?, false));
+            }
+        }
+
+        None
+    }
+
+    #[cfg(gdb)]
+    pub(super) fn resolve_debug_range(
+        &self,
+        debug_bases: &[usize],
+        scratch_span: (usize, usize),
+        initrd_span: Option<(u64, usize, usize)>,
+        gpa: u64,
+        len: usize,
+        allow_code_bp: bool,
+    ) -> Option<(Range<usize>, bool)> {
+        if len == 0 {
+            return None;
+        }
+        let end_gpa = gpa.checked_add(u64::try_from(len).ok()?)?;
+
+        let (scratch_host_base, scratch_len) = scratch_span;
+        let scratch_base = scratch_base_gpa(scratch_len);
+        let scratch_end = scratch_base.checked_add(scratch_len as u64)?;
+        if gpa >= scratch_base && end_gpa <= scratch_end {
+            let off = usize::try_from(gpa - scratch_base).ok()?;
+            let host = scratch_host_base.checked_add(off)?;
+            return Some((host..host.checked_add(len)?, true));
+        }
+
+        let code_base = self.layout.get_guest_code_gpa() as u64;
+        let code_end = code_base.checked_add(self.template.mem_size() as u64)?;
+        if gpa >= code_base && end_gpa <= code_end {
+            let off = usize::try_from(gpa - code_base).ok()?;
+            let off_end = off.checked_add(len)?;
+            let (span_idx, (r, perms)) = self
+                .stage2_spans
+                .iter()
+                .enumerate()
+                .find(|(_, (r, _))| r.start <= off && off_end <= r.end)?;
+            let host = debug_bases.get(span_idx)?.checked_add(off - r.start)?;
+            let writable = perms.writable || (allow_code_bp && perms.executable);
+            return Some((host..host.checked_add(len)?, writable));
+        }
+
+        if let Some((initrd_gpa, initrd_host, initrd_len)) = initrd_span {
+            let initrd_end = initrd_gpa.checked_add(initrd_len as u64)?;
+            if gpa >= initrd_gpa && end_gpa <= initrd_end {
+                let off = usize::try_from(gpa - initrd_gpa).ok()?;
+                let host = initrd_host.checked_add(off)?;
                 return Some((host..host.checked_add(len)?, false));
             }
         }
@@ -938,6 +1075,22 @@ impl Image {
                     std::slice::from_raw_parts(
                         copies[writable_idx].base_addr() as *const u8,
                         copies[writable_idx].mem_size(),
+                    )
+                };
+                u64::from_le_bytes(slice[rel..rel + 8].try_into().unwrap())
+            }
+            #[cfg(gdb)]
+            Writable::DebugAll(copies) => {
+                let span_idx = self
+                    .stage2_spans
+                    .iter()
+                    .position(|(sr, _)| sr == r)
+                    .unwrap();
+                // SAFETY: Test helper called only while all vCPUs are stopped between epochs.
+                let slice = unsafe {
+                    std::slice::from_raw_parts(
+                        copies[span_idx].base_addr() as *const u8,
+                        copies[span_idx].mem_size(),
                     )
                 };
                 u64::from_le_bytes(slice[rel..rel + 8].try_into().unwrap())

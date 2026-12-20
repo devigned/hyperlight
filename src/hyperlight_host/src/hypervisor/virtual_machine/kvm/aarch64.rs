@@ -395,3 +395,34 @@ impl Vcpu for KvmVm {
         Ok(())
     }
 }
+
+#[cfg(gdb)]
+impl crate::hypervisor::gdb::DebuggableVm for KvmVm {
+    fn translate_gva(
+        &self,
+        gva: u64,
+        memory: &crate::hypervisor::gdb::DebugMemoryView<'_>,
+    ) -> std::result::Result<u64, crate::hypervisor::gdb::DebugError> {
+        use crate::hypervisor::virtual_machine::Vcpu;
+        let root_pt = self.sregs()?.ttbr0_el1 & 0x0000_ffff_ffff_f000;
+        memory.translate_gva(gva, root_pt)
+    }
+
+    fn set_debug(
+        &mut self,
+        _enable: bool,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        Err(crate::hypervisor::gdb::DebugError::Unsupported(
+            "KVM AArch64 GDB stub",
+        ))
+    }
+
+    fn set_single_step(
+        &mut self,
+        _enable: bool,
+    ) -> std::result::Result<(), crate::hypervisor::gdb::DebugError> {
+        Err(crate::hypervisor::gdb::DebugError::Unsupported(
+            "KVM AArch64 GDB stub",
+        ))
+    }
+}

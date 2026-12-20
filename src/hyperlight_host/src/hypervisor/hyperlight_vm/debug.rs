@@ -11,6 +11,7 @@ use super::{
 use crate::hypervisor::gdb::arch::{SW_BP, SW_BP_SIZE, valid_sw_breakpoint_address};
 use crate::hypervisor::gdb::{
     DebugError, DebugMemoryAccessError, DebugMemoryView, DebugMsg, DebugResponse,
+    ThreadResumeAction,
 };
 
 #[derive(Debug, Default)]
@@ -58,6 +59,8 @@ pub enum ProcessDebugRequestError {
     UnalignedSwBreakpoint { address: u64, alignment: usize },
     #[error("Address {0:#x} is not a software breakpoint")]
     SwBreakpointNotFound(u64),
+    #[error("Invalid debugger thread id {0}")]
+    InvalidThread(u32),
     #[error("Failed to read memory: {0}")]
     ReadMemory(#[from] DebugMemoryAccessError),
     #[error("Failed to write memory: {0}")]
@@ -88,7 +91,7 @@ impl HyperlightVm {
 
         match stop_reason {
             VcpuStopReason::Crash => {
-                self.send_dbg_msg(DebugResponse::VcpuStopped(stop_reason))?;
+                self.send_dbg_msg(DebugResponse::VcpuStopped(1, stop_reason))?;
 
                 loop {
                     tracing::debug!("Debug wait for event to resume vCPU");
@@ -104,6 +107,7 @@ impl HyperlightVm {
                                 Ok(response) => response,
                                 Err(error) => {
                                     tracing::error!("Failed to clean up after detach: {error}");
+                                    let _ = self.vm.set_single_step(false);
                                     self.vm
                                         .set_debug(false)
                                         .map_err(ProcessDebugRequestError::from)?;
@@ -114,11 +118,7 @@ impl HyperlightVm {
                             #[cfg(not(target_arch = "aarch64"))]
                             DebugResponse::DisableDebug
                         }
-                        DebugMsg::Continue => {
-                            deny_continue = true;
-                            DebugResponse::NotAllowed
-                        }
-                        DebugMsg::Step => {
+                        DebugMsg::Resume { .. } => {
                             deny_continue = true;
                             DebugResponse::NotAllowed
                         }
@@ -126,8 +126,8 @@ impl HyperlightVm {
                         | DebugMsg::AddSwBreakpoint(_)
                         | DebugMsg::RemoveHwBreakpoint(_)
                         | DebugMsg::RemoveSwBreakpoint(_)
-                        | DebugMsg::WriteAddr(_, _)
-                        | DebugMsg::WriteRegisters(_) => DebugResponse::NotAllowed,
+                        | DebugMsg::WriteAddr { .. }
+                        | DebugMsg::WriteRegisters { .. } => DebugResponse::NotAllowed,
                         _ => match self.process_dbg_request(req, &mem_access) {
                             Ok(response) => response,
                             Err(ProcessDebugRequestError::ReadMemory(
@@ -146,22 +146,33 @@ impl HyperlightVm {
                     self.send_dbg_msg(response)?;
 
                     if deny_continue {
-                        self.send_dbg_msg(DebugResponse::VcpuStopped(VcpuStopReason::Crash))?;
+                        self.send_dbg_msg(DebugResponse::VcpuStopped(1, VcpuStopReason::Crash))?;
                     }
 
                     if detach {
+                        self.gdb_conn = None;
                         break;
                     }
                 }
             }
             _ => {
-                self.send_dbg_msg(DebugResponse::VcpuStopped(stop_reason))?;
+                self.send_dbg_msg(DebugResponse::VcpuStopped(1, stop_reason))?;
 
                 loop {
                     tracing::debug!("Debug wait for event to resume vCPU");
-                    let req = self.recv_dbg_msg()?;
-                    let resume_requested = matches!(&req, DebugMsg::Continue);
-                    let resume_requested = resume_requested || matches!(&req, DebugMsg::Step);
+                    let req = match self.recv_dbg_msg() {
+                        Ok(req) => req,
+                        Err(_) => {
+                            for address in self.sw_breakpoints.addresses() {
+                                let _ = self.remove_sw_breakpoint(address, &mem_access);
+                            }
+                            let _ = self.vm.set_single_step(false);
+                            let _ = self.vm.set_debug(false);
+                            self.gdb_conn = None;
+                            break;
+                        }
+                    };
+                    let resume_requested = matches!(&req, DebugMsg::Resume { .. });
                     let disable_requested = matches!(&req, DebugMsg::DisableDebug);
 
                     let response = match self.process_dbg_request(req, &mem_access) {
@@ -184,17 +195,28 @@ impl HyperlightVm {
                         Err(e) => return Err(HandleDebugError::ProcessRequest(e)),
                     };
 
+                    let is_disable = matches!(response, DebugResponse::DisableDebug);
                     let resume = matches!(
                         response,
-                        DebugResponse::Continue | DebugResponse::DisableDebug
+                        DebugResponse::Resume | DebugResponse::DisableDebug
                     );
-                    let resume = resume || matches!(response, DebugResponse::Step);
                     let denied_resume =
                         resume_requested && matches!(response, DebugResponse::NotAllowed);
-                    self.send_dbg_msg(response)?;
+                    if self.send_dbg_msg(response).is_err() {
+                        for address in self.sw_breakpoints.addresses() {
+                            let _ = self.remove_sw_breakpoint(address, &mem_access);
+                        }
+                        let _ = self.vm.set_single_step(false);
+                        let _ = self.vm.set_debug(false);
+                        self.gdb_conn = None;
+                        break;
+                    }
 
                     if denied_resume {
-                        self.send_dbg_msg(DebugResponse::VcpuStopped(stop_reason))?;
+                        self.send_dbg_msg(DebugResponse::VcpuStopped(1, stop_reason))?;
+                    }
+                    if is_disable {
+                        self.gdb_conn = None;
                     }
                     if resume {
                         break;
@@ -227,16 +249,13 @@ impl HyperlightVm {
                     .inspect_err(|e| tracing::error!("Failed to add sw breakpoint: {:?}", e))
                     .is_ok(),
             )),
-            DebugMsg::Continue => {
-                self.vm
-                    .set_single_step(false)
-                    .inspect_err(|e| tracing::error!("Failed to continue execution: {:?}", e))?;
-                Ok(DebugResponse::Continue)
-            }
             DebugMsg::DisableDebug => {
                 for address in self.sw_breakpoints.addresses() {
                     self.remove_sw_breakpoint(address, mem_access)?;
                 }
+                self.vm
+                    .set_single_step(false)
+                    .inspect_err(|e| tracing::error!("Failed to clear single-step: {:?}", e))?;
                 self.vm
                     .set_debug(false)
                     .inspect_err(|e| tracing::error!("Failed to disable debugging: {:?}", e))?;
@@ -245,13 +264,20 @@ impl HyperlightVm {
             DebugMsg::GetCodeSectionOffset => Ok(DebugResponse::GetCodeSectionOffset(
                 mem_access.code_section_offset(),
             )),
-            DebugMsg::ReadAddr(addr, len) => {
+            DebugMsg::ListThreads => Ok(DebugResponse::ListThreads(vec![1])),
+            DebugMsg::ReadAddr { tid, gva, len } => {
+                if tid != 1 {
+                    return Ok(DebugResponse::ErrorOccurred);
+                }
                 let mut data = vec![0u8; len];
-                self.read_addrs(addr, &mut data, mem_access)
+                self.read_addrs(gva, &mut data, mem_access)
                     .inspect_err(|e| tracing::error!("Failed to read from address: {:?}", e))?;
                 Ok(DebugResponse::ReadAddr(data))
             }
-            DebugMsg::ReadRegisters => {
+            DebugMsg::ReadRegisters { tid } => {
+                if tid != 1 {
+                    return Ok(DebugResponse::ErrorOccurred);
+                }
                 let regs = self.vm.regs().map_err(VmError::Register)?;
                 let fpu = self.vm.fpu().map_err(VmError::Register)?;
                 Ok(DebugResponse::ReadRegisters(Box::new((regs, fpu))))
@@ -267,18 +293,40 @@ impl HyperlightVm {
                     .inspect_err(|e| tracing::error!("Failed to remove sw breakpoint: {:?}", e))
                     .is_ok(),
             )),
-            DebugMsg::Step => {
-                self.vm.set_single_step(true).inspect_err(|e| {
-                    tracing::error!("Failed to enable step instruction: {:?}", e)
-                })?;
-                Ok(DebugResponse::Step)
+            DebugMsg::Resume {
+                actions,
+                scheduler_lock,
+            } => {
+                let action = actions
+                    .iter()
+                    .find(|(tid, _)| *tid == 1)
+                    .map(|(_, a)| *a)
+                    .or((!scheduler_lock).then_some(ThreadResumeAction::Continue));
+                let Some(action) = action else {
+                    return Err(ProcessDebugRequestError::InvalidThread(0));
+                };
+                self.vm
+                    .set_single_step(matches!(action, ThreadResumeAction::Step))
+                    .inspect_err(|e| {
+                        tracing::error!("Failed to configure step mode on resume: {:?}", e)
+                    })?;
+                Ok(DebugResponse::Resume)
             }
-            DebugMsg::WriteAddr(addr, data) => {
-                self.write_addrs(addr, &data, mem_access)
+            DebugMsg::WriteAddr { tid, gva, data } => {
+                if tid != 1 {
+                    return Ok(DebugResponse::ErrorOccurred);
+                }
+                self.write_addrs(gva, &data, mem_access)
                     .inspect_err(|e| tracing::error!("Failed to write to address: {:?}", e))?;
                 Ok(DebugResponse::WriteAddr)
             }
-            DebugMsg::WriteRegisters(boxed_regs) => {
+            DebugMsg::WriteRegisters {
+                tid,
+                regs: boxed_regs,
+            } => {
+                if tid != 1 {
+                    return Ok(DebugResponse::ErrorOccurred);
+                }
                 let (regs, fpu) = boxed_regs.as_ref();
                 self.vm.set_regs(regs).map_err(VmError::Register)?;
                 self.vm.set_fpu(fpu).map_err(VmError::Register)?;
@@ -436,12 +484,13 @@ mod tests {
         );
     }
 
-    #[cfg(all(any(kvm, mshv3), target_arch = "aarch64"))]
+    #[cfg(all(any(kvm, mshv3, hvf), target_arch = "aarch64"))]
+    #[allow(deprecated)]
     mod memory_access_tests {
         use hyperlight_common::vmem::PAGE_SIZE;
 
         use super::super::*;
-        use crate::hypervisor::gdb::DebugCommChannel;
+        use crate::hypervisor::gdb::{DebugCommChannel, ThreadResumeAction};
         use crate::mem::layout::SandboxMemoryLayout;
         use crate::mem::mgr::SandboxMemoryManager;
         use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory};
@@ -513,7 +562,14 @@ mod tests {
             let access = DebugMemoryView::new(&memory, Vec::new());
             let address = (2 * PAGE_SIZE - 3) as u64;
             let DebugResponse::ReadAddr(data) = vm
-                .process_dbg_request(DebugMsg::ReadAddr(address, PAGE_SIZE + 8), &access)
+                .process_dbg_request(
+                    DebugMsg::ReadAddr {
+                        tid: 1,
+                        gva: address,
+                        len: PAGE_SIZE + 8,
+                    },
+                    &access,
+                )
                 .unwrap()
             else {
                 panic!("missing memory read response");
@@ -530,7 +586,11 @@ mod tests {
             let address = (2 * PAGE_SIZE - 3) as u64;
             assert!(matches!(
                 vm.process_dbg_request(
-                    DebugMsg::WriteAddr(address, vec![0xab; PAGE_SIZE + 8]),
+                    DebugMsg::WriteAddr {
+                        tid: 1,
+                        gva: address,
+                        data: vec![0xab; PAGE_SIZE + 8],
+                    },
                     &access,
                 )
                 .unwrap(),
@@ -575,8 +635,15 @@ mod tests {
                     .unwrap(),
                 DebugResponse::AddSwBreakpoint(true)
             ));
-            for message in [DebugMsg::Continue, DebugMsg::Step] {
-                vm.process_dbg_request(message, &access).unwrap();
+            for action in [ThreadResumeAction::Continue, ThreadResumeAction::Step] {
+                vm.process_dbg_request(
+                    DebugMsg::Resume {
+                        actions: vec![(1, action)],
+                        scheduler_lock: false,
+                    },
+                    &access,
+                )
+                .unwrap();
                 let mut instruction = [0; SW_BP_SIZE];
                 access
                     .read(&mut instruction, root + 4 * PAGE_SIZE as u64)

@@ -265,6 +265,7 @@ impl Partition {
         scratch: HostSharedMemory,
         scratch_gpa: u64,
         config: &crate::sandbox::SandboxConfiguration,
+        #[cfg(gdb)] enable_debug_intercepts: bool,
     ) -> Result<(Self, Vec<VcpuFd>)> {
         if !(2..=8).contains(&count) {
             return Err(new_error!("unsupported MSHV SMP vCPU count {count}"));
@@ -291,6 +292,27 @@ impl Partition {
         .map_err(|e| new_error!("set MSHV SMP synthetic features: {e}"))?;
         vm.initialize()
             .map_err(|e| new_error!("initialize MSHV SMP partition: {e}"))?;
+
+        #[cfg(gdb)]
+        if enable_debug_intercepts {
+            use mshv_bindings::{
+                HV_INTERCEPT_ACCESS_MASK_EXECUTE, hv_intercept_parameters,
+                hv_intercept_type_HV_INTERCEPT_TYPE_EXCEPTION, mshv_install_intercept,
+            };
+
+            use crate::hypervisor::gdb::arch::{BP_EX_ID, DB_EX_ID};
+
+            for vector in [DB_EX_ID, BP_EX_ID] {
+                vm.install_intercept(mshv_install_intercept {
+                    access_type_mask: HV_INTERCEPT_ACCESS_MASK_EXECUTE,
+                    intercept_type: hv_intercept_type_HV_INTERCEPT_TYPE_EXCEPTION,
+                    intercept_parameter: hv_intercept_parameters {
+                        exception_vector: vector as u16,
+                    },
+                })
+                .map_err(|e| new_error!("install MSHV SMP debug intercept ({vector}): {e}"))?;
+            }
+        }
 
         let scratch_region = mshv_user_mem_region {
             guest_pfn: scratch_gpa / hyperlight_common::vmem::PAGE_SIZE as u64,

@@ -4,8 +4,6 @@
 //! Inline BSP + persistent `ApPool` execution engine, `SmpDeadlineWatchdog`,
 //! multi-vCPU `crashdump`, and `SmpDebugSession` all-stop GDB for WHP SMP.
 
-#![allow(dead_code)]
-
 use std::os::raw::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -17,23 +15,33 @@ use hyperlight_common::layout::{SCRATCH_TOP_EXN_STACK_OFFSET, SCRATCH_TOP_GVA, s
 use hyperlight_common::outb::VmAction;
 
 use super::image::{Image, Initrd, Privatization, SealedWhpSmpInitrd};
-#[cfg(crashdump)]
+#[cfg(any(crashdump, all(gdb, not(loom))))]
 use super::whp_read_common_sregs;
 use super::{
     Partition, VcpuExitStats, WhpHandle, WhpKicks, boot_long_mode, whp_read_common_regs,
     whp_set_vp_registers, whp_write_common_regs,
 };
+#[cfg(all(gdb, not(loom)))]
+use super::{whp_get_vp_registers, whp_read_common_fpu, whp_write_common_fpu};
 use crate::bindings::*;
 use crate::hypervisor::InterruptHandle;
 use crate::hypervisor::epoch::{
     ApPool, ApPoolHandle, ApRunOutcome, Epoch, ParkExit, SmpEpochWaker, SmpInterrupt,
     SmpWakeHandle, SmpWakeSlot, Worker,
 };
+#[cfg(gdb)]
+use crate::hypervisor::gdb::VcpuStopReason;
+#[cfg(all(gdb, not(loom)))]
+use crate::hypervisor::gdb::smp::{
+    SmpDebugMemOps, SmpDebugSession, SmpDebugVcpuOps, VcpuDebugSnapshot,
+};
 use crate::hypervisor::regs::{Align16, CommonRegisters};
+#[cfg(all(gdb, not(loom)))]
+use crate::hypervisor::regs::{CommonDebugRegs, CommonFpu, WHP_DEBUG_REGS_NAMES_LEN};
 use crate::hypervisor::virtual_machine::x86_64::smp_common::{
     FORBIDDEN_PIO_PORT, SmpDeadlineWatchdog, SmpWatchdogArmGuard, decode_x86_smp_port_value,
 };
-#[cfg(crashdump)]
+#[cfg(any(crashdump, all(gdb, not(loom))))]
 use crate::mem::shared_mem::SharedMemory;
 use crate::mem::shared_mem::{ExclusiveSharedMemory, HostSharedMemory};
 use crate::mem::virtq::{G2hConsumer, H2gConsumer, bind_smp_queues};
@@ -45,6 +53,8 @@ use crate::{Result, new_error};
 
 enum Action {
     Continue,
+    #[cfg(gdb)]
+    Debug(VcpuStopReason),
     Halt(CommonRegisters),
     Start(usize, [u64; 8]),
     Park(Option<Instant>),
@@ -98,10 +108,19 @@ struct VcpuSlot {
     g2h_bufs: crate::sandbox::dispatch::G2hBuffers,
     ap: Option<ApState>,
     stats: VcpuExitStats,
+    #[cfg(all(gdb, not(loom)))]
+    debug_armed: bool,
 }
 
 type ApWorkerPool = ApPool<VcpuSlot, Arc<EpochContext>, ApContinuation>;
 type ApWorkerPoolHandle = ApPoolHandle<VcpuSlot, Arc<EpochContext>, ApContinuation>;
+
+#[cfg(all(gdb, not(loom)))]
+struct WhpDebugMem {
+    bases: Box<[usize]>,
+    scratch_span: (usize, usize),
+    initrd_span: Option<(u64, usize, usize)>,
+}
 
 struct EpochContext {
     image: Arc<Image>,
@@ -116,6 +135,8 @@ struct EpochContext {
     startup: bool,
     online: AtomicU8,
     deadline: Instant,
+    #[cfg(all(gdb, not(loom)))]
+    debug: Option<(Arc<SmpDebugSession>, WhpDebugMem)>,
 }
 
 impl SmpEpochWaker for EpochContext {
@@ -165,6 +186,169 @@ impl EpochContext {
     }
 }
 
+#[cfg(all(gdb, not(loom)))]
+impl SmpDebugMemOps for EpochContext {
+    fn code_section_offset(&self) -> u64 {
+        self.image.base
+    }
+
+    fn default_root_pt(&self) -> u64 {
+        self.image.layout.get_pt_base_gpa()
+    }
+
+    fn resolve_gpa(
+        &self,
+        gpa: u64,
+        len: usize,
+        allow_code_bp: bool,
+    ) -> Option<(std::ops::Range<usize>, bool)> {
+        let (_, mem) = self.debug.as_ref()?;
+        self.image.resolve_debug_range(
+            &mem.bases,
+            mem.scratch_span,
+            mem.initrd_span,
+            gpa,
+            len,
+            allow_code_bp,
+        )
+    }
+
+    fn user_scratch(&self) -> Option<(u64, usize, HostSharedMemory)> {
+        let (_, mem) = self.debug.as_ref()?;
+        let us = self.user_scratch.lock().clone();
+        Some((
+            hyperlight_common::layout::scratch_base_gpa(mem.scratch_span.1),
+            self.image.layout.arena_scratch_offset(),
+            us,
+        ))
+    }
+}
+
+#[cfg(all(gdb, not(loom)))]
+struct WhpDebugVcpu<'a> {
+    handle: WhpHandle,
+    vp: u32,
+    debug_armed: &'a mut bool,
+}
+
+#[cfg(all(gdb, not(loom)))]
+impl SmpDebugVcpuOps for WhpDebugVcpu<'_> {
+    fn read_state(&mut self) -> Result<(CommonRegisters, CommonFpu, u64)> {
+        let regs = whp_read_common_regs(self.handle, self.vp)?;
+        let fpu = whp_read_common_fpu(self.handle, self.vp)?;
+        let sregs = whp_read_common_sregs(self.handle, self.vp)?;
+        Ok((regs, fpu, sregs.cr3 & 0x000f_ffff_ffff_f000))
+    }
+
+    fn write_state(&mut self, regs: &CommonRegisters, fpu: &CommonFpu) -> Result<()> {
+        whp_write_common_regs(self.handle, self.vp, regs)?;
+        whp_write_common_fpu(self.handle, self.vp, fpu)
+    }
+
+    fn apply_debug(
+        &mut self,
+        enabled: bool,
+        single_step: bool,
+        hw_breakpoints: &[Option<u64>; 4],
+    ) -> Result<()> {
+        let want_armed = enabled && (single_step || hw_breakpoints.iter().any(Option::is_some));
+        if !want_armed && !*self.debug_armed {
+            return Ok(());
+        }
+        let mut dregs = CommonDebugRegs::default();
+        if enabled {
+            for (i, slot) in hw_breakpoints.iter().enumerate() {
+                if let Some(addr) = *slot {
+                    *[
+                        &mut dregs.dr0,
+                        &mut dregs.dr1,
+                        &mut dregs.dr2,
+                        &mut dregs.dr3,
+                    ][i] = addr;
+                    dregs.dr7 |= 1 << (i * 2);
+                }
+            }
+        }
+        let dreg_pairs: [(WHV_REGISTER_NAME, Align16<WHV_REGISTER_VALUE>);
+            WHP_DEBUG_REGS_NAMES_LEN] = (&dregs).into();
+        whp_set_vp_registers(self.handle, self.vp, &dreg_pairs)?;
+
+        let mut rflags_out = [Align16(WHV_REGISTER_VALUE::default())];
+        whp_get_vp_registers(
+            self.handle,
+            self.vp,
+            &[WHvX64RegisterRflags],
+            &mut rflags_out,
+        )?;
+        // SAFETY: WHP populated `Reg64` for `WHvX64RegisterRflags`.
+        let mut rflags = unsafe { rflags_out[0].0.Reg64 };
+        if enabled && single_step {
+            rflags |= 1 << 8;
+        } else {
+            rflags &= !(1 << 8);
+        }
+        whp_set_vp_registers(
+            self.handle,
+            self.vp,
+            &[(
+                WHvX64RegisterRflags,
+                Align16(WHV_REGISTER_VALUE { Reg64: rflags }),
+            )],
+        )?;
+        *self.debug_armed = want_armed;
+        Ok(())
+    }
+}
+
+#[cfg(all(gdb, not(loom)))]
+struct DebugLoopGuard<'a> {
+    dbg: Option<&'a SmpDebugSession>,
+    id: usize,
+}
+
+#[cfg(all(gdb, not(loom)))]
+impl<'a> DebugLoopGuard<'a> {
+    fn enter(dbg: Option<&'a SmpDebugSession>, id: usize) -> Self {
+        if let Some(d) = dbg {
+            d.enter_run_loop(id);
+        }
+        Self { dbg, id }
+    }
+}
+
+#[cfg(all(gdb, not(loom)))]
+impl Drop for DebugLoopGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(d) = self.dbg {
+            d.leave_run_loop(self.id);
+        }
+    }
+}
+
+#[cfg(all(gdb, not(loom)))]
+fn build_whp_parked_ap_snapshot(
+    handle: WhpHandle,
+    id: u8,
+    ap: &ApState,
+    default_root_pt: u64,
+) -> VcpuDebugSnapshot {
+    let vp = u32::from(id);
+    let mut regs = whp_read_common_regs(handle, vp).unwrap_or_default();
+    regs.rip = ap.resume;
+    regs.rsp = ap.stack;
+    regs.rdi = u64::from(id);
+    regs.rsi = ap.argument;
+    regs.rflags = 2;
+    let fpu = whp_read_common_fpu(handle, vp).unwrap_or_default();
+    let root_pt = whp_read_common_sregs(handle, vp)
+        .map(|s| {
+            let masked = s.cr3 & 0x000f_ffff_ffff_f000;
+            if masked != 0 { masked } else { default_root_pt }
+        })
+        .unwrap_or(default_root_pt);
+    VcpuDebugSnapshot { regs, fpu, root_pt }
+}
+
 impl EpochContext {
     #[expect(non_upper_case_globals, reason = "Windows API constants use CamelCase")]
     fn step<'w, 'q>(
@@ -180,6 +364,7 @@ impl EpochContext {
             ),
         >,
         stats: &mut VcpuExitStats,
+        #[cfg(all(gdb, not(loom)))] debug_armed: &mut bool,
     ) -> Result<Action> {
         let vp = id as u32;
         let layout = &self.image.layout;
@@ -190,6 +375,18 @@ impl EpochContext {
             usize::try_from(gpa.ok_or_else(|| new_error!("missing SMP arena slot"))? - base)
                 .map_err(|_| new_error!("SMP arena offset overflows usize"))
         };
+
+        #[cfg(all(gdb, not(loom)))]
+        if let Some((dbg, _)) = self.debug.as_ref()
+            && (dbg.is_enabled() || *debug_armed || dbg.has_dirty_regs(id))
+        {
+            let mut vcpu_dbg = WhpDebugVcpu {
+                handle: self.handle,
+                vp,
+                debug_armed,
+            };
+            let _ = dbg.before_vcpu_enter(id, &mut vcpu_dbg, &self.epoch, self, &*self.kicks)?;
+        }
 
         enum RunExit<M> {
             Msg(M),
@@ -205,6 +402,12 @@ impl EpochContext {
                     let _active = self.kicks.arm_active(id);
                     if self.epoch.is_closed() {
                         return Ok(RunExit::Closed);
+                    }
+                    #[cfg(all(gdb, not(loom)))]
+                    if let Some((dbg, _)) = self.debug.as_ref()
+                        && dbg.should_yield_to_barrier(id)
+                    {
+                        return Ok(RunExit::KickCancelled);
                     }
 
                     let mut exit_context: WHV_RUN_VP_EXIT_CONTEXT = Default::default();
@@ -413,7 +616,33 @@ impl EpochContext {
                             "unexpected WHP SMP port {port} value {value:#x} on VP {id}"
                         ))
                     }
-                                        WHvRunVpExitReasonX64Halt => {
+                    #[cfg(gdb)]
+                    WHvRunVpExitReasonException => {
+                        // SAFETY: `ExitReason == WHvRunVpExitReasonException`
+                        // guarantees `Anonymous.VpException` is the active union arm.
+                        let ex = unsafe { exit_context.Anonymous.VpException };
+                        let mut dr6_out = [Align16(WHV_REGISTER_VALUE::default())];
+                        whp_get_vp_registers(self.handle, vp, &[WHvX64RegisterDr6], &mut dr6_out)?;
+                        // SAFETY: WHP populated `Reg64` for `WHvX64RegisterDr6`.
+                        let dr6 = unsafe { dr6_out[0].0.Reg64 };
+                        let exception = u32::from(ex.ExceptionType);
+                        let reason = if exception == crate::hypervisor::gdb::arch::DB_EX_ID {
+                            if dr6 & crate::hypervisor::gdb::arch::DR6_BS_FLAG_MASK != 0 {
+                                VcpuStopReason::DoneStep
+                            } else if dr6 & crate::hypervisor::gdb::arch::DR6_HW_BP_FLAGS_MASK != 0
+                            {
+                                VcpuStopReason::HwBp
+                            } else {
+                                VcpuStopReason::Unknown
+                            }
+                        } else if exception == crate::hypervisor::gdb::arch::BP_EX_ID {
+                            VcpuStopReason::SwBp
+                        } else {
+                            VcpuStopReason::Unknown
+                        };
+                        Ok(Action::Debug(reason))
+                    }
+                    WHvRunVpExitReasonX64Halt => {
                         Err(new_error!("unexpected HLT instruction on WHP SMP VP {id}"))
                     }
                     WHvRunVpExitReasonMemoryAccess => {
@@ -450,11 +679,33 @@ impl EpochContext {
         >,
         ap: &mut ApState,
         stats: &mut VcpuExitStats,
+        #[cfg(all(gdb, not(loom)))] debug_armed: &mut bool,
     ) -> Result<ApContinuation> {
         let id_idx = usize::from(id);
+        #[cfg(all(gdb, not(loom)))]
+        let default_pt = self.image.layout.get_pt_base_gpa();
+        #[cfg(all(gdb, not(loom)))]
+        let _dbg_guard =
+            DebugLoopGuard::enter(self.debug.as_ref().map(|(d, _)| d.as_ref()), id_idx);
         let abort = self.epoch.arm_abort_guard();
 
         if let ApContinuation::Parked { deadline } = ap.continuation {
+            #[cfg(all(gdb, not(loom)))]
+            if *debug_armed {
+                WhpDebugVcpu {
+                    handle: self.handle,
+                    vp: u32::from(id),
+                    debug_armed,
+                }
+                .apply_debug(false, false, &[None; 4])?;
+            }
+            #[cfg(all(gdb, not(loom)))]
+            if let Some((dbg, _)) = self.debug.as_ref() {
+                dbg.leave_for_park(
+                    id_idx,
+                    build_whp_parked_ap_snapshot(self.handle, id, ap, default_pt),
+                );
+            }
             match worker.wait_parked(deadline)? {
                 ParkExit::Closed => {
                     worker.settle_and_stop_or_cancel(abort, || self.fence_all_non_kill())?;
@@ -467,20 +718,83 @@ impl EpochContext {
                         worker.settle_and_stop_or_cancel(abort, || self.fence_all_non_kill())?;
                         return Ok(ApContinuation::RunningOrInterrupted);
                     }
+                    #[cfg(all(gdb, not(loom)))]
+                    if let Some((dbg, _)) = self.debug.as_ref() {
+                        let mut vcpu_dbg = WhpDebugVcpu {
+                            handle: self.handle,
+                            vp: u32::from(id),
+                            debug_armed,
+                        };
+                        if let Err(err) = dbg.reenter_from_park(
+                            id_idx,
+                            &mut vcpu_dbg,
+                            &self.epoch,
+                            self,
+                            &*self.kicks,
+                        ) {
+                            if matches!(err, crate::HyperlightError::ExecutionCanceledByHost()) {
+                                worker.settle_and_stop_or_cancel(abort, || {
+                                    self.fence_all_non_kill()
+                                })?;
+                                return Ok(ApContinuation::RunningOrInterrupted);
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
             }
         }
 
         loop {
-            match self.step(id_idx, control, None, &mut worker, stats) {
+            match self.step(
+                id_idx,
+                control,
+                None,
+                &mut worker,
+                stats,
+                #[cfg(all(gdb, not(loom)))]
+                debug_armed,
+            ) {
                 Ok(Action::Continue) => {
                     if self.epoch.is_closed() {
                         worker.settle_and_stop_or_cancel(abort, || self.fence_all_non_kill())?;
                         return Ok(ApContinuation::RunningOrInterrupted);
                     }
                 }
+                #[cfg(gdb)]
+                Ok(Action::Debug(reason)) => {
+                    #[cfg(not(loom))]
+                    if let Some((dbg, _)) = self.debug.as_ref()
+                        && dbg.is_enabled()
+                    {
+                        dbg.on_debug_exit(id_idx, reason, &*self.kicks);
+                        if self.epoch.is_closed() {
+                            worker
+                                .settle_and_stop_or_cancel(abort, || self.fence_all_non_kill())?;
+                            return Ok(ApContinuation::RunningOrInterrupted);
+                        }
+                        continue;
+                    }
+                    return Err(new_error!("unexpected WHP AP {id} debug exit: {reason:?}"));
+                }
                 Ok(Action::Park(deadline)) => {
                     ap.continuation = ApContinuation::Parked { deadline };
+                    #[cfg(all(gdb, not(loom)))]
+                    if *debug_armed {
+                        WhpDebugVcpu {
+                            handle: self.handle,
+                            vp: u32::from(id),
+                            debug_armed,
+                        }
+                        .apply_debug(false, false, &[None; 4])?;
+                    }
+                    #[cfg(all(gdb, not(loom)))]
+                    if let Some((dbg, _)) = self.debug.as_ref() {
+                        dbg.leave_for_park(
+                            id_idx,
+                            build_whp_parked_ap_snapshot(self.handle, id, ap, default_pt),
+                        );
+                    }
                     match worker.wait_parked(deadline)? {
                         ParkExit::Closed => {
                             worker
@@ -496,6 +810,32 @@ impl EpochContext {
                                 })?;
                                 return Ok(ApContinuation::RunningOrInterrupted);
                             }
+                            #[cfg(all(gdb, not(loom)))]
+                            if let Some((dbg, _)) = self.debug.as_ref() {
+                                let mut vcpu_dbg = WhpDebugVcpu {
+                                    handle: self.handle,
+                                    vp: u32::from(id),
+                                    debug_armed,
+                                };
+                                if let Err(err) = dbg.reenter_from_park(
+                                    id_idx,
+                                    &mut vcpu_dbg,
+                                    &self.epoch,
+                                    self,
+                                    &*self.kicks,
+                                ) {
+                                    if matches!(
+                                        err,
+                                        crate::HyperlightError::ExecutionCanceledByHost()
+                                    ) {
+                                        worker.settle_and_stop_or_cancel(abort, || {
+                                            self.fence_all_non_kill()
+                                        })?;
+                                        return Ok(ApContinuation::RunningOrInterrupted);
+                                    }
+                                    return Err(err);
+                                }
+                            }
                         }
                     }
                 }
@@ -507,6 +847,18 @@ impl EpochContext {
                     return Ok(ApContinuation::RunningOrInterrupted);
                 }
                 Err(err) => {
+                    #[cfg(all(gdb, not(loom)))]
+                    if !matches!(err, crate::HyperlightError::ExecutionCanceledByHost())
+                        && let Some((dbg, _)) = self.debug.as_ref()
+                    {
+                        let mut vcpu_dbg = WhpDebugVcpu {
+                            handle: self.handle,
+                            vp: u32::from(id),
+                            debug_armed,
+                        };
+                        dbg.on_crash(id_idx, &mut vcpu_dbg, &self.epoch, self, &*self.kicks);
+                        dbg.release_all_for_epoch_end();
+                    }
                     return Err(err);
                 }
             }
@@ -525,7 +877,15 @@ fn ap_worker_entry(
         .as_mut()
         .ok_or_else(|| new_error!("missing WHP AP {id} state"))?;
     let bound = worker.with_lease((&mut slot.queue, &mut slot.g2h_bufs));
-    let cont = ctx.run_ap(id, &slot.scratch, bound, ap, &mut slot.stats)?;
+    let cont = ctx.run_ap(
+        id,
+        &slot.scratch,
+        bound,
+        ap,
+        &mut slot.stats,
+        #[cfg(all(gdb, not(loom)))]
+        &mut slot.debug_armed,
+    )?;
     ap.continuation = cont;
     Ok(cont)
 }
@@ -666,6 +1026,8 @@ impl Machine {
         image: &Arc<Image>,
         registry: &Arc<FunctionRegistry>,
         deadline: Instant,
+        #[cfg(all(gdb, not(loom)))] initrd: Option<&Initrd>,
+        #[cfg(all(gdb, not(loom)))] debug_session: Option<&Arc<SmpDebugSession>>,
     ) -> Result<CommonRegisters> {
         let startup = self.dispatch.is_none();
         let partition = &mut self.partition;
@@ -687,6 +1049,43 @@ impl Machine {
             .enumerate()
             .fold(1u8, |mask, (id, s)| mask | (u8::from(s.ap.is_some()) << id));
 
+        #[cfg(all(gdb, not(loom)))]
+        let debug_ctx = if let Some(dbg) = debug_session {
+            if startup {
+                dbg.reset_for_boot(image.layout.get_pt_base_gpa());
+            }
+            dbg.begin_epoch(Arc::downgrade(&dyn_kicks))?;
+            if let Some(bases) = partition.image.as_ref().and_then(|b| b.debug_all_bases()) {
+                if dbg.is_enabled() {
+                    for (id, slot) in self.cpus.iter().enumerate().skip(1) {
+                        if let Some(ap) = slot.ap.as_ref()
+                            && matches!(ap.continuation, ApContinuation::Parked { .. })
+                        {
+                            dbg.record_ap_initialized(
+                                id,
+                                build_whp_parked_ap_snapshot(
+                                    handle,
+                                    id as u8,
+                                    ap,
+                                    image.layout.get_pt_base_gpa(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                let mem = WhpDebugMem {
+                    bases,
+                    scratch_span: (self.host.base_addr(), self.host.mem_size()),
+                    initrd_span: initrd.map(Initrd::debug_span),
+                };
+                Some((dbg.clone(), mem))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let ctx = Arc::new(EpochContext {
             image: image.clone(),
             epoch: epoch.clone(),
@@ -700,6 +1099,8 @@ impl Machine {
             startup,
             online: AtomicU8::new(online),
             deadline,
+            #[cfg(all(gdb, not(loom)))]
+            debug: debug_ctx,
         });
 
         struct EpochRunGuard<'a> {
@@ -802,6 +1203,19 @@ impl Machine {
             ap_panic: None,
         };
 
+        #[cfg(all(gdb, not(loom)))]
+        struct EpochDebugReset<'a>(Option<&'a SmpDebugSession>);
+        #[cfg(all(gdb, not(loom)))]
+        impl Drop for EpochDebugReset<'_> {
+            fn drop(&mut self) {
+                if let Some(dbg) = self.0 {
+                    dbg.release_all_for_epoch_end();
+                }
+            }
+        }
+        #[cfg(all(gdb, not(loom)))]
+        let _epoch_dbg_reset = EpochDebugReset(debug_session.map(|d| d.as_ref()));
+
         let root = image.layout.get_pt_base_gpa();
         let bsp_result = (|| -> Result<CommonRegisters> {
             for id in 1..count {
@@ -837,6 +1251,9 @@ impl Machine {
                 }
             }
 
+            #[cfg(all(gdb, not(loom)))]
+            let arm_watchdog = ctx.debug.as_ref().is_none_or(|(d, _)| !d.is_enabled());
+            #[cfg(not(all(gdb, not(loom))))]
             let arm_watchdog = true;
             if arm_watchdog {
                 guard.watchdog_arm = Some(self.watchdog.arm(deadline, &epoch, &partition.kicks)?);
@@ -870,6 +1287,8 @@ impl Machine {
             }
 
             let mut worker = epoch.admit(0, (&mut bsp_slot.queue, &mut bsp_slot.g2h_bufs))?;
+            #[cfg(all(gdb, not(loom)))]
+            let _bsp_dbg_loop = DebugLoopGuard::enter(debug_session.map(|d| d.as_ref()), 0);
             let bsp_abort = epoch.arm_abort_guard();
 
             loop {
@@ -879,9 +1298,22 @@ impl Machine {
                     Some(&partition.scratch),
                     &mut worker,
                     &mut bsp_slot.stats,
+                    #[cfg(all(gdb, not(loom)))]
+                    &mut bsp_slot.debug_armed,
                 ) {
                     Ok(action) => action,
                     Err(err) => {
+                        #[cfg(all(gdb, not(loom)))]
+                        if !matches!(err, crate::HyperlightError::ExecutionCanceledByHost())
+                            && let Some((dbg, _)) = ctx.debug.as_ref()
+                        {
+                            let mut vcpu_dbg = WhpDebugVcpu {
+                                handle,
+                                vp: 0,
+                                debug_armed: &mut bsp_slot.debug_armed,
+                            };
+                            dbg.on_crash(0, &mut vcpu_dbg, &ctx.epoch, &*ctx, &*ctx.kicks);
+                        }
                         return Err(err);
                     }
                 };
@@ -890,6 +1322,10 @@ impl Machine {
                         epoch.finish_runs(Instant::now() + Duration::from_secs(2), |mask| {
                             ctx.kicks.send(mask)
                         })?;
+                        #[cfg(all(gdb, not(loom)))]
+                        if let Some((dbg, _)) = ctx.debug.as_ref() {
+                            dbg.release_all_for_epoch_end();
+                        }
                         let settled = worker.settle_effects(|| ctx.fence_all_non_kill())?;
                         settled.mark_stopped()?;
                         bsp_abort.disarm();
@@ -897,6 +1333,17 @@ impl Machine {
                         break Ok(regs);
                     }
                     Action::Continue => {}
+                    #[cfg(gdb)]
+                    Action::Debug(reason) => {
+                        #[cfg(not(loom))]
+                        if let Some((dbg, _)) = ctx.debug.as_ref()
+                            && dbg.is_enabled()
+                        {
+                            dbg.on_debug_exit(0, reason, &*ctx.kicks);
+                            continue;
+                        }
+                        return Err(new_error!("unexpected WHP BSP debug exit: {reason:?}"));
+                    }
                     Action::Start(id, block) => {
                         ctx.pool.start_offline(
                             id,
@@ -919,22 +1366,76 @@ impl Machine {
                                     argument: start.argument,
                                     continuation: ApContinuation::RunningOrInterrupted,
                                 };
+                                #[cfg(all(gdb, not(loom)))]
+                                if let Some((dbg, _)) = ap_ctx.debug.as_ref() {
+                                    dbg.record_ap_initialized(
+                                        id,
+                                        VcpuDebugSnapshot {
+                                            regs: init_regs,
+                                            fpu: CommonFpu::default(),
+                                            root_pt: image.layout.get_pt_base_gpa(),
+                                        },
+                                    );
+                                }
                                 slot.ap = Some(ap_state);
                                 ap_ctx.online.fetch_or(1 << id, Ordering::Release);
                                 Ok(ap_worker)
                             },
                         )?;
                     }
-                    Action::Park(deadline) => match worker.wait_parked(deadline)? {
-                        ParkExit::Closed => {
-                            return Err(crate::HyperlightError::ExecutionCanceledByHost());
+                    Action::Park(deadline) => {
+                        #[cfg(all(gdb, not(loom)))]
+                        if let Some((dbg, _)) = ctx.debug.as_ref()
+                            && (dbg.is_enabled() || bsp_slot.debug_armed)
+                        {
+                            let mut vcpu_dbg = WhpDebugVcpu {
+                                handle,
+                                vp: 0,
+                                debug_armed: &mut bsp_slot.debug_armed,
+                            };
+                            vcpu_dbg.apply_debug(false, false, &[None; 4])?;
+                            let (regs, fpu, rpt) = vcpu_dbg.read_state().unwrap_or((
+                                CommonRegisters::default(),
+                                CommonFpu::default(),
+                                root,
+                            ));
+                            dbg.leave_for_park(
+                                0,
+                                VcpuDebugSnapshot {
+                                    regs,
+                                    fpu,
+                                    root_pt: if rpt != 0 { rpt } else { root },
+                                },
+                            );
                         }
-                        ParkExit::Woken | ParkExit::Deadline => {
-                            if epoch.is_closed() {
+                        match worker.wait_parked(deadline)? {
+                            ParkExit::Closed => {
                                 return Err(crate::HyperlightError::ExecutionCanceledByHost());
                             }
+                            ParkExit::Woken | ParkExit::Deadline => {
+                                if epoch.is_closed() {
+                                    return Err(crate::HyperlightError::ExecutionCanceledByHost());
+                                }
+                                #[cfg(all(gdb, not(loom)))]
+                                if let Some((dbg, _)) = ctx.debug.as_ref()
+                                    && dbg.is_enabled()
+                                {
+                                    let mut vcpu_dbg = WhpDebugVcpu {
+                                        handle,
+                                        vp: 0,
+                                        debug_armed: &mut bsp_slot.debug_armed,
+                                    };
+                                    dbg.reenter_from_park(
+                                        0,
+                                        &mut vcpu_dbg,
+                                        &ctx.epoch,
+                                        &*ctx,
+                                        &*ctx.kicks,
+                                    )?;
+                                }
+                            }
                         }
-                    },
+                    }
                 }
             }
         })();
@@ -982,7 +1483,11 @@ impl Machine {
 }
 
 impl Image {
-    fn prepare_machine(&self, initrd: Option<&Initrd>) -> Result<Machine> {
+    fn prepare_machine(
+        &self,
+        initrd: Option<&Initrd>,
+        #[cfg(gdb)] enable_debug_intercepts: bool,
+    ) -> Result<Machine> {
         let size = self.layout.get_scratch_size();
         let count = self.layout.get_transport_arena().num_vcpus();
         let gpa = scratch_base_gpa(size);
@@ -993,7 +1498,13 @@ impl Image {
         let (g2h, h2g, start_blocks, ipi_controls, mailbox, user_scratch) =
             bind_smp_queues(&self.layout, &host, token)?;
 
-        let partition = Partition::new(count, start_blocks, gpa)?;
+        let partition = Partition::new(
+            count,
+            start_blocks,
+            gpa,
+            #[cfg(gdb)]
+            enable_debug_intercepts,
+        )?;
         let partition = self.attach(partition, initrd)?;
 
         let cpus = g2h
@@ -1005,6 +1516,8 @@ impl Image {
                 g2h_bufs: crate::sandbox::dispatch::G2hBuffers::default(),
                 ap: None,
                 stats: VcpuExitStats::default(),
+                #[cfg(all(gdb, not(loom)))]
+                debug_armed: false,
             })
             .collect();
 
@@ -1030,6 +1543,8 @@ pub(crate) struct SmpSandbox {
     registry: Arc<FunctionRegistry>,
     #[cfg(crashdump)]
     last_crashdump: Option<RetainedCrashDump>,
+    #[cfg(all(gdb, not(loom)))]
+    debug_session: Option<Arc<SmpDebugSession>>,
     retired_stats: KvmSmpExitStats,
     // Drop `machine` before `image`.
     machine: Option<Machine>,
@@ -1042,6 +1557,10 @@ pub(crate) struct SmpSandbox {
 
 impl Drop for SmpSandbox {
     fn drop(&mut self) {
+        #[cfg(all(gdb, not(loom)))]
+        if let Some(dbg) = self.debug_session.as_ref() {
+            dbg.mark_dropped();
+        }
         self.interrupt.mark_dropped();
     }
 }
@@ -1055,6 +1574,13 @@ impl SmpSandbox {
         initrd: Option<(u64, SealedWhpSmpInitrd)>,
         cpl0_syscalls: bool,
     ) -> Result<Self> {
+        #[cfg(gdb)]
+        let mode = if cfg.get_guest_debug_info().is_some() {
+            Privatization::DebugPrivate
+        } else {
+            Privatization::Eager
+        };
+        #[cfg(not(gdb))]
         let mode = Privatization::Eager;
 
         let image = Image::load(bytes, cfg, mode, cpl0_syscalls)?;
@@ -1062,12 +1588,21 @@ impl SmpSandbox {
             .map(|(gpa, sealed)| image.attach_sealed_initrd(gpa, sealed))
             .transpose()?;
         let interrupt = Arc::new(SmpInterrupt::new());
+        #[cfg(all(gdb, not(loom)))]
+        let debug_session = cfg.get_guest_debug_info().and_then(|info| {
+            let count = image.layout.get_transport_arena().num_vcpus();
+            let session = SmpDebugSession::bind(info.port, count, image.layout.get_pt_base_gpa())?;
+            interrupt.set_debug_session(Arc::downgrade(&session));
+            Some(session)
+        });
 
         Ok(Self {
             initrd,
             registry: Arc::new(registry),
             #[cfg(crashdump)]
             last_crashdump: None,
+            #[cfg(all(gdb, not(loom)))]
+            debug_session,
             retired_stats: KvmSmpExitStats::default(),
             machine: None,
             image: Arc::new(image),
@@ -1210,14 +1745,26 @@ impl SmpSandbox {
             self.last_crashdump = None;
         }
         let mut crashed_machine = None;
+        #[cfg(all(gdb, not(loom)))]
+        let enable_debug_intercepts = self.debug_session.is_some();
+        #[cfg(all(gdb, loom))]
+        let enable_debug_intercepts = false;
         let outcome = self.interrupt.operation(|op_id| {
-            let mut machine = self.image.prepare_machine(self.initrd.as_ref())?;
+            let mut machine = self.image.prepare_machine(
+                self.initrd.as_ref(),
+                #[cfg(gdb)]
+                enable_debug_intercepts,
+            )?;
             let run_res = (|| -> Result<CommonRegisters> {
                 let regs = machine.run(
                     (&self.interrupt, op_id),
                     &self.image,
                     &self.registry,
                     deadline,
+                    #[cfg(all(gdb, not(loom)))]
+                    self.initrd.as_ref(),
+                    #[cfg(all(gdb, not(loom)))]
+                    self.debug_session.as_ref(),
                 )?;
                 self.image
                     .validate_bsp_init(&machine.mailbox, regs.rax, regs.rsp)?;
@@ -1284,6 +1831,10 @@ impl SmpSandbox {
                 &self.image,
                 &self.registry,
                 deadline,
+                #[cfg(all(gdb, not(loom)))]
+                self.initrd.as_ref(),
+                #[cfg(all(gdb, not(loom)))]
+                self.debug_session.as_ref(),
             )?;
             crate::mem::mgr::read_bsp_result(
                 &mut machine.cpus[0].queue,
