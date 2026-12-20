@@ -25,6 +25,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `ChainBuilder::keep_free(n)`. `build` leaves `n` ring descriptors and pool slots free for later single-slot chains, or reports `Backpressure`.
 * Add virtqueue `SlotPool::max_free_slot_size()`, the size of the largest free slot.
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
+* Add `SandboxBuilder::build_kvm_smp`, `build_kvm_smp_with_initrd`, `build_kvm_smp_with_cpl0_syscalls`, `build_kvm_smp_with_sealed_initrd`, and `SealedKvmSmpInitrd` to run 2 to 8 vCPU SMP ELF guests on Linux x86-64 KVM with split irqchip, sealed `memfd` copy-on-write image backings, reusable read-only initrd apertures, optional same-privilege `syscall` entry, and `Sandbox::kvm_smp_exit_stats` (`KvmSmpExitStats`) telemetry. See [SMP ABI](docs/smp-abi.md).
+* Add `Sandbox::smp_wake_handle` (`SmpWakeHandle`), `Sandbox::user_scratch_handle` (`UserScratchHandle`), and `Sandbox::with_stopped_user_scratch` for thread-safe host paravirtualized interrupt signaling and bounded `[0 .. arena_scratch_offset)` user-scratch access across active and stopped sandboxes.
+* Add linear single-use 1-to-1 stopped-machine live move (`PausedMachine` v3, `StoppedMoveGuestProfile`, `FrozenContinuation`, `Sandbox::{pause_smp, resume_paused_smp, move_smp}`, and `SandboxBuilder::{restore_paused_smp, restore_paused_smp_with_sealed_initrd}`, plus `*_kvm_smp` wrappers) across Linux x86-64 KVM, Linux x86-64 MSHV, and macOS Apple Silicon HVF, with unpopulated-page residency skip, sparse 4 KiB zero-page elision, memoized SHA-256 verification, and persistent `InterruptHandle` cancellation. See [SMP ABI](docs/smp-abi.md).
+* Add `register_concurrent_host_function` and `SandboxBuilder::concurrent_host_function` to run `Fn + Send + Sync` host functions concurrently across vCPUs while keeping `FnMut` registrations serialized per function.
+* Add `SandboxBuilder::build_hvf_smp`, `build_hvf_smp_with_initrd`, `build_hvf_smp_with_sealed_initrd`, `SealedHvfSmpInitrd`, and `Sandbox::hvf_smp_exit_stats` to run 2 to 8 vCPU AArch64 SMP ELF guests on macOS Apple Silicon HVF with `TPIDRRO_EL0` vCPU identity, `VcpuIpiControl` paravirtualized IPIs, and file-backed copy-on-write image segments. See [SMP ABI](docs/smp-abi.md).
+* Add `SandboxBuilder::build_mshv_smp`, `build_mshv_smp_with_initrd`, `build_mshv_smp_with_cpl0_syscalls`, `build_mshv_smp_with_sealed_initrd`, `SealedMshvSmpInitrd`, `SandboxBuilder::build_whp_smp`, `build_whp_smp_with_initrd`, `build_whp_smp_with_cpl0_syscalls`, `build_whp_smp_with_sealed_initrd`, `SealedWhpSmpInitrd`, and `Sandbox::{mshv_smp_exit_stats, whp_smp_exit_stats, smp_exit_stats}` to run 2 to 8 vCPU x86-64 SMP ELF guests on Linux MSHV and Windows WHP. See [SMP ABI](docs/smp-abi.md).
+* Add multi-vCPU ELF `ET_CORE` crashdumps (`crashdump` feature) and multi-thread all-stop GDB debugging (`gdb` feature in debug builds) across x86-64 and AArch64, covering single-vCPU sandboxes as well as 2 to 8 vCPU Linux x86-64 KVM, Linux x86-64 MSHV, Windows x86-64 WHP, and macOS Apple Silicon HVF SMP sandboxes. See [SMP ABI](docs/smp-abi.md).
 
 ### Changed
 * **Breaking:** `hyperlight_common::outb::VmAction::Wait` replaces
@@ -65,6 +72,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Compacting without a base clears ancestry.
 * Saves reject nonregular or wrong-length memory blobs. Ordinary saves trust
   declared digests. Checked saves reject content mismatches without repair.
+* `SharedMemory::with_exclusivity` lends a mutable byte slice for the duration of the callback, and `GuestSharedMemory::execution_lock` exposes the guest execution lock.
+* Windows `SurrogateProcessManager` defaults `HYPERLIGHT_INITIAL_SURROGATES` to `0`, spawning `hyperlight_surrogate.exe` processes lazily on demand up to `HYPERLIGHT_MAX_SURROGATES` instead of pre-spawning `512` processes at first initialization. WHP guest memory mappings also advise `WHvAdviseGpaRange` (`WHvAdviseGpaRangeCodePopulate`) when supported by the host OS to populate SLAT entries up front and avoid per-page first-touch hypervisor exits.
+* Linux x86-64 KVM stages `SealedKvmSmpInitrd` in 2 MiB-aligned `PROT_READ` anonymous THP memory (`MADV_HUGEPAGE`, `MADV_POPULATE_WRITE`, `mprotect(PROT_READ)`), aligns Unix `map_file_cow` and macOS HVF guest mappings modulo `2 MiB`, and pre-populates Stage-2 EPT entries via `KVM_PRE_FAULT_MEMORY` (Linux 6.8+) across read-only image/initrd slots, cold-boot page-table and transport/metadata scratch windows, and non-zero `PausedMachine` restore runs.
 
 ### Removed
 * **Breaking:** The `TryFrom<ParameterValue>` and `TryFrom<ReturnValue>` impls of value types such as `i32` and `String`. Use `SupportedType::from_value`.
@@ -78,6 +88,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Component bindings return an error instead of panicking when a guest sends a malformed value, such as a truncated buffer, invalid UTF-8, an unknown enum or variant case, or an invalid resource handle.
 * A mapping the hypervisor rejects in `Sandbox::map_region` or `Sandbox::map_file_cow` no longer uses up a memory slot.
 * `Sandbox::restore` no longer poisons the sandbox for a snapshot with incompatible MSRs or APIC base.
+* ARM64 `CommonSpecialRegisters` preserves banked `SP_EL0`, `SP_EL1`, `TPIDR_EL0`, `TPIDR_EL1`, `TPIDRRO_EL0`, `ELR_EL1`, and `SPSR_EL1` without shadowing `SP_EL0` and `SP_EL1` when `SPSel == 1`.
+* x86-64 GDB register serialization maps `rbx` (`regs[1]`) and `rbp` (`regs[6]`) to their architectural RSP slots instead of duplicating `rbp`.
 
 ## [v0.20.0] - 2026-12-09
 

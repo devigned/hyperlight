@@ -3,8 +3,6 @@
 
 //! Multi-vCPU KVM boot and call execution loop across `Epoch` workers.
 
-#![allow(dead_code)]
-
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -55,6 +53,11 @@ enum Action {
     Start(usize, [u64; 8]),
     Park(Option<Instant>),
 }
+
+#[cfg(test)]
+mod debug_e2e;
+#[cfg(test)]
+mod paused_e2e;
 
 struct ArmedEpoch {
     seq: u64,

@@ -3,8 +3,6 @@
 
 //! Multi-vCPU Apple Silicon HVF boot and call engine over dedicated per-vCPU owner threads.
 
-#![allow(dead_code)]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -51,6 +49,9 @@ use crate::sandbox::snapshot::paused::{
     verify_no_open_external_resources,
 };
 use crate::{Result, new_error};
+
+#[cfg(all(test, not(loom)))]
+mod paused_e2e;
 
 /// `EL1h` (`SPSel = 1`) with `D | A | I | F` masked (`0b1111 << 6 | 0b0101`).
 const PSTATE_EL1H_MASKED: u64 = 0x3c5;

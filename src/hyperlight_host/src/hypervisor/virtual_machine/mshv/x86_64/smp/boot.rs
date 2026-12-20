@@ -4,8 +4,6 @@
 //! Inline BSP + persistent `ApPool` execution engine, `SmpDeadlineWatchdog`,
 //! multi-vCPU `crashdump`, and `SmpDebugSession` all-stop GDB for MSHV SMP.
 
-#![allow(dead_code)]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -27,8 +25,6 @@ use mshv_bindings::{
     hv_register_name_HV_X64_REGISTER_TSC, hv_register_name_HV_X64_REGISTER_TSC_ADJUST,
     hv_register_value, set_gp_regs_field_ptr,
 };
-#[cfg(gdb)]
-use mshv_bindings::{FloatingPointUnit, hv_message_type_HVMSG_X64_EXCEPTION_INTERCEPT};
 use mshv_ioctls::{Mshv, VcpuFd, VmFd};
 
 use super::image::{Image, Initrd, Privatization, SealedMshvSmpInitrd};
@@ -70,6 +66,12 @@ use crate::sandbox::snapshot::paused::{
     verify_scalar_out_hygiene,
 };
 use crate::{Result, new_error};
+
+#[cfg(all(test, not(loom)))]
+mod paused_e2e;
+
+#[cfg(gdb)]
+use mshv_bindings::{FloatingPointUnit, hv_message_type_HVMSG_X64_EXCEPTION_INTERCEPT};
 
 enum Action {
     Continue,
